@@ -1,0 +1,29 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the verdict core promises. This file and the contracts in src/ are the
+-- claim; proofs/ only shows that the code meets it.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, cond, ◌||◌, ◌&&◌
+from RattleGenerated.Prelude use List, None, Option, Some, [], ◌∷◌
+from Rattle.verdict.types use Allow, Deny, Verdict
+
+-- Whether a policy lists a method.
+abbrev pub listed : ℕ → List ℕ → Bool
+listed _ [] = false
+listed method (rule ∷ rest) = eqb rule method || listed method rest
+
+-- The method that a frame asks for: exactly three bytes, version 1, and a
+-- number below the agent's 42 methods.
+abbrev pub request : List ℕ → Option ℕ
+request (version ∷ high ∷ low ∷ []) =
+  cond (eqb version 1 && ltb (high * 256 + low) 42) (Some (high * 256 + low)) None
+request _ = None
+
+-- Deny by default.
+abbrev pub judge : List ℕ → List ℕ → Verdict
+judge policy frame = elim (request frame) [
+    None ↦ Deny
+  | Some method ↦ cond (listed method policy) Allow Deny
+  ]

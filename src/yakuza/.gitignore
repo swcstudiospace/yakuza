@@ -1,0 +1,5 @@
+/.rattle
+/bazel-*
+/user.bazelrc
+/local/
+/MODULE.bazel.lock

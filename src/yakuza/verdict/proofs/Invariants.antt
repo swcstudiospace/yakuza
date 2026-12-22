@@ -1,0 +1,14 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.verdict.crate.given use lists-given
+from Rattle.verdict.specs use listed
+from RattleGenerated.Prelude use ◌||◌, ◌≡◌
+
+-- What has been seen, or what is left to see, names the method exactly when the whole policy does.
+abbrev pub lists {𝓁} : lists-given {𝓁, _}
+lists = record {
+  loop-rule = λ now. (now.found || listed now.method now.rule-iterator) ≡ listed now.method now.policy.now;
+}

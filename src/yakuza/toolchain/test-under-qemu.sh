@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs a crate's tests on a host without AVX2. `bazel test --run_under` cannot help there, because
+# Rattle's test script starts the harness executables itself.
+#   toolchain/test-under-qemu.sh verdict verdict_test
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+package="${1:?package}" name="${2:?rattle_test name}"
+bazel build "//$package:$name"
+runfiles="$(realpath "bazel-bin/$package/$name.sh.runfiles")"
+out="$(realpath "bazel-bin/$package")"
+wrappers="$(mktemp -d)"
+trap 'rm -rf -- "$wrappers"' EXIT
+for harness in "${name}_harness" "${name}_io_harness"; do
+	printf '#!/bin/sh\nexec qemu-x86_64 -cpu max "%s" "$@"\n' "$out/$harness" >"$wrappers/$harness"
+	chmod +x "$wrappers/$harness"
+done
+list="$(find "$out" -maxdepth 1 -name '*.test-list' | head -n 1)"
+bash "$runfiles/rattle+/bazel/run_tests.sh" "$wrappers/${name}_harness" "$wrappers/${name}_io_harness" "$list"

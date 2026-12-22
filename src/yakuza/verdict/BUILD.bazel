@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "verdict",
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "verdict_test",
+    crate = ":verdict",
+    proved = False,
+)
