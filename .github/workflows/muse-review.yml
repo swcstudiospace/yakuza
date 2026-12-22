@@ -3,7 +3,10 @@
 #   long-lived credentials beside the write token;
 # - no panel, Substrate or OpenRouter secrets;
 # - coordinates are resolved from the API and only authors with write access
-#   are reviewed.
+#   are reviewed;
+# - no host-facts step: Yakuza has no such script, and on workflow_dispatch it
+#   would run from the dispatched ref before the pull request is verified;
+# - the embedded Python runs isolated (-I).
 #
 # Owner reversal (2026-12-08): the review job is back on
 # ubuntu-24.04 - GitHub-hosted runners are free and unlimited for
@@ -32,21 +35,18 @@
 #     under this read-only top level (ultrathink policy W-R2/W-R4).
 # (2) Job timeout-minutes is 120 (never 360).
 # (3) The job carries the same-repo fork-PR guard in its `if:`.
-# (4) Steps open with an actions/checkout (fetch-depth 0), then a
-#     host-facts step running scripts/ci_host_facts.sh, then Resolve, then
-#     the pinned-SHA checkout. The host-facts step is guarded by
-#     hashFiles('scripts/ci_host_facts.sh') != '' so caller repos without
-#     that script do not break.
+# (4) Steps open with an actions/checkout (fetch-depth 0), then Resolve, then
+#     the pinned-SHA checkout.
 # (5) No pull-request code runs beside the write token and the model
 #     credentials before the driver decides to run it:
 #     - the opening checkout takes the base revision and keeps no
-#       credentials, so host-facts is the reviewed script, never the PR's;
+#       credentials;
 #     - Resolve refuses a fork PR named through workflow_dispatch (the
 #       job-level guard reads only the pull_request payload);
 #     - the driver starts with an empty Bun config and no env file, because
 #       its working directory is the PR tree and Bun would otherwise load
 #       that tree's bunfig.toml (`preload` is code execution) and .env.
-#     (4)'s guard and (5) are the deliberate deviations from agent-swarm's
+#     (4) and (5) are the deliberate deviations from agent-swarm's
 #     literal caller shape.
 name: Muse Review
 
@@ -107,15 +107,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The base revision, not the default PR merge commit: the host-facts
-          # step below executes a script from this tree.
+          # The base revision, not the default PR merge commit: no pull-request
+          # code may be in the tree before the pull request is verified.
           ref: ${{ github.event.pull_request.base.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Host facts
-        if: hashFiles('scripts/ci_host_facts.sh') != ''
-        run: scripts/ci_host_facts.sh
 
       # Every coordinate comes from the API, never from dispatch inputs: a supplied
       # value that differs from the pull request's real head is refused, as are
@@ -141,13 +137,11 @@ jobs:
             supplied="${pair%%|*}"
             [ -z "$supplied" ] || [ "$supplied" = "${pair#*|}" ] || { echo "supplied head does not match PR #$pr" >&2; exit 1; }
           done
-          if [ "$author" != "muse-code-review[bot]" ]; then
-            permission="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$author/permission" --jq .permission)"
-            case "$permission" in
-              admin | write) ;;
-              *) echo "author $author has no write access: not reviewed beside this job's secrets" >&2; exit 1 ;;
-            esac
-          fi
+          permission="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$author/permission" --jq .permission)"
+          case "$permission" in
+            admin | write) ;;
+            *) echo "author $author has no write access: not reviewed beside this job's secrets" >&2; exit 1 ;;
+          esac
           { echo "number=$pr"; echo "ref=$ref"; echo "sha=$sha"; echo "author=$author"; } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -193,7 +187,9 @@ jobs:
           set -euo pipefail
           base="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=manifest.json"
           curl -fsSL "$base" -o manifest.json
-          python3 - <<'PY'
+          # Isolated mode: the working directory is the pull request tree, and a
+          # json.py or urllib.py there must not load in place of the standard library.
+          python3 -I - <<'PY'
           import json, os, sys, urllib.request
           from pathlib import Path
           manifest = json.loads(Path("manifest.json").read_text())
