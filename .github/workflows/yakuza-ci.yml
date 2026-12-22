@@ -1,0 +1,36 @@
+# Yakuza's required CI. It reuses upstream Kata's build-checks matrix unchanged
+# (check, test and root test for each component) so upstream merges stay clean.
+# Branch protection requires the single "Yakuza CI" job at the end.
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # A newer push to a pull request cancels its superseded run; pushes to main each run.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-checks:
+    uses: ./.github/workflows/build-checks.yaml
+    with:
+      instance: ubuntu-24.04
+
+  gate:
+    name: Yakuza CI
+    needs: build-checks
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every build check to pass
+        env:
+          RESULT: ${{ needs.build-checks.result }}
+        run: test "$RESULT" = success
