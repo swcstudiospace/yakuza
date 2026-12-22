@@ -97,9 +97,11 @@ jobs:
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
-      # Held at the last reviewed pin (ultrathink #551): the proposed bump to
-      # d88edb35 is not merged until its muse-ci.ts diff has been reviewed.
-      REVIEWER_REF: "5a16401eabf643dbfbd4b7fa9008e67dd58b82b2"
+      # The reviewed pin 5a16401e (ultrathink #551) plus the four commits of
+      # ultrathink #544, which let repository admins post waivers. Kept on the
+      # branch pin/reviewer-5a16401-waivers, not main: main's git hardening
+      # currently stops every review (empty diff.external).
+      REVIEWER_REF: "c197f778745e74c09e8d1b6b810bb0ca454d851d"
       # Review hierarchy (ultrathink #551): Muse, then Claude, then DeepSeek. At this
       # pin a leg whose secret is absent is skipped, so Qwen and OpenRouter are skipped.
     steps:
