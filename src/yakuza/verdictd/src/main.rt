@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The verdict server: `verdictd <policy-file> <socket>`.
+//!
+//! A client connects, sends one frame (see the `verdict` crate), shuts down its writing half and
+//! reads one byte. It may run the request only if that byte is 1 and the connection then ends.
+//! Anything else is a denial: no connection, no answer, another byte, more bytes or too slow.
+//!
+//! This file is the I/O around the proved core. It is in the Rust dialect, which is checked for
+//! memory safety but has no contract, so only its tests say what it does. Every answer it sends
+//! comes from `verdict::answer`, or is 0.
+
+#![dialect(Rust)]
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::time::Duration;
+use std::{env, fs, process, thread};
+
+/// How long one read or write may wait for the peer.
+const TIMEOUT: Duration = Duration::from_secs(1);
+/// The largest policy file that is read.
+const POLICY_LIMIT: u64 = 64 * 1024;
+
+/// Reads one request to its end and answers it.
+///
+/// A request that can't be read whole is denied. The buffer has one byte more than a frame, so
+/// that a longer request is seen as longer and denied. Its length also bounds how many reads, and
+/// so how long, one peer can take.
+fn handle(policy: &[u16], mut stream: UnixStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    let mut frame = [0; 4];
+    let mut len = 0;
+    let whole = loop {
+        if len == frame.len() {
+            break true;
+        }
+        match stream.read(&mut frame[len..]) {
+            Ok(0) => break true,
+            Ok(count) => len += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break false,
+        }
+    };
+    let reply = if whole { verdict::answer(policy, &frame[..len]) } else { 0 };
+    stream.write_all(&[reply])
+}
+
+/// Reads and checks the policy file. A file that is not understood is an error, not a policy.
+fn load(path: &Path) -> io::Result<Vec<u16>> {
+    let mut text = Vec::new();
+    fs::File::open(path)?.take(POLICY_LIMIT + 1).read_to_end(&mut text)?;
+    if text.len() as u64 > POLICY_LIMIT {
+        return Err(io::Error::new(ErrorKind::InvalidData, "the policy file is too large"));
+    }
+    verdict::policy(&text)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "a line of the policy is not understood"))
+}
+
+/// Binds the socket, readable and writable by its owner alone.
+///
+/// The socket exists for a moment before its mode is set, so its directory must be private too.
+/// A socket left by an earlier run is replaced. One that still answers, or anything that is not a
+/// socket, stays and makes this fail.
+fn listen(path: &Path) -> io::Result<UnixListener> {
+    if fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket()) {
+        if UnixStream::connect(path).is_ok() {
+            return Err(io::Error::new(ErrorKind::AddrInUse, "another server answers there"));
+        }
+        fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Answers one connection at a time, for as long as the process runs.
+fn serve(policy: &[u16], listener: &UnixListener) {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if let Err(error) = handle(policy, stream) {
+                    eprintln!("verdictd: a peer got no answer: {error}");
+                }
+            }
+            // Out of descriptors, for one. Waiting keeps the loop from spinning.
+            Err(error) => {
+                eprintln!("verdictd: accept: {error}");
+                thread::sleep(TIMEOUT);
+            }
+        }
+    }
+}
+
+fn main() {
+    let arguments: Vec<_> = env::args_os().collect();
+    if arguments.len() != 3 {
+        eprintln!("usage: verdictd <policy-file> <socket>");
+        process::exit(2);
+    }
+    let started = load(Path::new(&arguments[1]))
+        .and_then(|policy| listen(Path::new(&arguments[2])).map(|listener| (policy, listener)));
+    match started {
+        Ok((policy, listener)) => serve(&policy, &listener),
+        Err(error) => {
+            eprintln!("verdictd: {error}");
+            process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Shutdown;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// A fresh private directory for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let directory = env::temp_dir().join(format!("verdictd-{}-{name}", process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        directory
+    }
+
+    /// Sends `request` to a server that allows method 0, and returns all that comes back.
+    fn ask(name: &str, request: &[u8], finish: bool) -> Vec<u8> {
+        let directory = scratch(name);
+        let listener = listen(&directory.join("socket")).unwrap();
+        let mut client = UnixStream::connect(directory.join("socket")).unwrap();
+        client.write_all(request).unwrap();
+        if finish {
+            client.shutdown(Shutdown::Write).unwrap();
+        }
+        let (stream, _) = listener.accept().unwrap();
+        handle(&[0], stream).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        reply
+    }
+
+    #[test]
+    fn a_listed_method_is_allowed() {
+        assert!(ask("listed", &[1, 0, 0], true) == [1]);
+    }
+
+    #[test]
+    fn another_method_is_denied() {
+        assert!(ask("unlisted", &[1, 0, 1], true) == [0]);
+    }
+
+    #[test]
+    fn a_longer_request_is_denied() {
+        assert!(ask("longer", &[1, 0, 0, 0], true) == [0]);
+    }
+
+    #[test]
+    fn a_request_that_never_ends_is_denied() {
+        assert!(ask("stalled", &[1, 0, 0], false) == [0]);
+    }
+
+    #[test]
+    fn a_stale_socket_is_replaced_and_a_live_one_kept() {
+        let directory = scratch("socket");
+        let path = directory.join("socket");
+        let first = listen(&path).unwrap();
+        assert!(listen(&path).is_err());
+        drop(first);
+        let second = listen(&path).unwrap();
+        assert!(fs::metadata(&path).unwrap().permissions().mode() & 0o777 == 0o600);
+        drop(second);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_socket_stays() {
+        let directory = scratch("file");
+        let path = directory.join("socket");
+        fs::write(&path, b"keep").unwrap();
+        assert!(listen(&path).is_err());
+        assert!(fs::read(&path).unwrap() == b"keep");
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_bad_policy_file_is_refused() {
+        let directory = scratch("policy");
+        let path = directory.join("policy");
+        fs::write(&path, b"0\nallow all\n").unwrap();
+        assert!(load(&path).is_err());
+        fs::write(&path, b"# CreateContainer\n0\n").unwrap();
+        assert!(load(&path).unwrap() == [0]);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+}

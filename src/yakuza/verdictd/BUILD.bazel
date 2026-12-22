@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+rattle_binary(
+    name = "verdictd",
+    const_eval = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//verdict",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "verdictd_test",
+    crate = ":verdictd",
+    proved = False,
+)
