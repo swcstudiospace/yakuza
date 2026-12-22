@@ -84,9 +84,9 @@ jobs:
     # The driver's write grants, job-scoped: push fix-loop commits, post the
     # verdict check run, arm auto-merge. Everything else stays read/none.
     permissions:
-      contents: write
-      checks: write
-      pull-requests: write
+      contents: write # push fix-loop commits to the pull request branch
+      checks: write # post the review verdict as a check run
+      pull-requests: write # comment the verdict and arm auto-merge
     env:
       # Pinned reviewer source: a 40-hex commit of swcstudiospace/ultrathink
       # whose src/ship/muse-ci.ts grades this repository. Never a branch.
