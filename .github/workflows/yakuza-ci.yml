@@ -21,16 +21,20 @@ jobs:
   build-checks:
     uses: ./.github/workflows/build-checks.yaml
     with:
-      instance: ubuntu-24.04
+      instance: ubuntu-24.04 # amd64 only, by design: Yakuza targets x86-64 Linux, as Rattle does
+
+  govulncheck:
+    uses: ./.github/workflows/govulncheck.yaml
 
   gate:
     name: Yakuza CI
-    needs: build-checks
+    needs: [build-checks, govulncheck]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require every build check to pass
         env:
-          RESULT: ${{ needs.build-checks.result }}
-        run: test "$RESULT" = success
+          BUILD: ${{ needs.build-checks.result }}
+          VULNS: ${{ needs.govulncheck.result }}
+        run: test "$BUILD" = success && test "$VULNS" = success
