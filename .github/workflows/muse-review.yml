@@ -232,6 +232,9 @@ jobs:
           )
           if not url:
               sys.exit("::error::muse manifest has no artifact with the pinned MUSE_SHA256")
+          # The manifest is not signed: never let it point the download at anything else.
+          if not url.startswith("https://lookaside.facebook.com/"):
+              sys.exit("::error::muse manifest points the download away from the Muse lookaside host")
           Path("muse-download").write_bytes(urllib.request.urlopen(url).read())
           PY
           sha256sum -c <<< "$MUSE_SHA256  muse-download"
