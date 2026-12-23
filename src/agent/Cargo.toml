@@ -112,5 +112,6 @@ agent-policy = ["kata-agent-policy"]
 devicemapper = ["kata-types/devicemapper"]
 init-data = []
 seccomp = ["rustjail/seccomp"]
-# Ask the Yakuza verdict server before every AgentService request.
-yakuza-verdict = []
+# Ask the Yakuza verdict server before every AgentService request. The verdict covers the kind of
+# request; agent-policy, which this turns on, checks what the request asks for.
+yakuza-verdict = ["agent-policy"]
