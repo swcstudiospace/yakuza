@@ -29,7 +29,7 @@ git merge upstream/main
 ```
 
 Most of upstream's GitHub workflows are removed in this fork. The build checks and the
-security scans are kept unchanged.
+security scans are kept; they differ from upstream mainly in which runners they use.
 When a merge reports the removed ones as
 "deleted by us", keep them deleted. Open the sync as a normal pull request.
 
