@@ -1,5 +1,6 @@
 # Yakuza's required CI. It reuses upstream Kata's build-checks matrix unchanged
-# (check, test and root test for each component) so upstream merges stay clean.
+# (check, test and root test for each component) so upstream merges stay clean, and adds the
+# Rattle build, proofs and tests for src/yakuza.
 # Branch protection requires the single "Yakuza CI" job at the end.
 name: CI
 
@@ -21,21 +22,101 @@ jobs:
   build-checks:
     uses: ./.github/workflows/build-checks.yaml
     with:
-      # amd64 only, by design: Yakuza targets x86-64 Linux, as Rattle does. CI_RUNNER, while set, is the self-hosted pool; fork pull requests always stay GitHub-hosted.
-      instance: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
+      # amd64 only, by design: Yakuza targets x86-64 Linux, as Rattle does. Pinned to the image
+      # upstream tests on: under ubuntu-latest (26.04) the root test runs lose the Rust toolchain.
+      instance: ubuntu-24.04
 
   govulncheck:
     uses: ./.github/workflows/govulncheck.yaml
 
+  rattle:
+    name: Rattle build and proofs
+    # Only the runner pool has the Rattle compiler, and fork pull requests never run there, so for
+    # them this job is skipped, and the gate refuses a fork that changes the security core.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Not CI_RUNNER, which picks GitHub-hosted images for the other jobs: only the pool has the
+    # compiler. RATTLE_RUNNER can name another runner whose image holds it.
+    runs-on: ${{ vars.RATTLE_RUNNER || 'ci-pool' }}
+    # A fresh runner also proves Rattle's own libraries.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: src/yakuza
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Bazelisk
+        env:
+          BAZELISK_VERSION: "1.31.0"
+          BAZELISK_SHA256: "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1"
+        run: |
+          set -euo pipefail
+          asset="https://github.com/bazelbuild/bazelisk/releases/download/v${BAZELISK_VERSION}/bazelisk-linux-amd64"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 --max-filesize 50000000 -o "$RUNNER_TEMP/bazelisk" "$asset"
+          echo "${BAZELISK_SHA256}  $RUNNER_TEMP/bazelisk" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m0755 "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazel"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: toolchain/fetch-rattle.sh
+      - name: Use the runner image's Rattle compiler
+        run: |
+          set -euo pipefail
+          commit="$(cat toolchain/RATTLE_COMMIT)"
+          # It becomes part of a path, so it must be a commit hash and nothing else.
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::toolchain/RATTLE_COMMIT is not a commit hash"
+            exit 1
+          fi
+          compiler="/opt/rattle/$commit/rattle"
+          if [[ ! -x "$compiler" ]]; then
+            echo "::error::No Rattle compiler at $compiler in this runner's image"
+            exit 1
+          fi
+          toolchain/use-rattle.sh "$compiler"
+      - run: toolchain/check-methods.sh
+      # Building checks every proof; testing runs the crates' tests and the toolchain's own.
+      - run: bazel --bazelrc="$PWD/user.bazelrc" build //...
+      - run: bazel --bazelrc="$PWD/user.bazelrc" test //...
+
   gate:
     name: Yakuza CI
-    needs: [build-checks, govulncheck]
+    needs: [build-checks, govulncheck, rattle]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
+    permissions:
+      pull-requests: read # the fork check reads the pull request's head and file list
     steps:
       - name: Require every build check to pass
         env:
           BUILD: ${{ needs.build-checks.result }}
           VULNS: ${{ needs.govulncheck.result }}
-        run: test "$BUILD" = success && test "$VULNS" = success
+          RATTLE: ${{ needs.rattle.result }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$BUILD" == success ]] || fail "The build checks did not pass: $BUILD"
+          [[ "$VULNS" == success ]] || fail "The vulnerability check did not pass: $VULNS"
+          if [[ "$RATTLE" == success ]]; then
+            exit 0
+          fi
+          # Only a fork may go without the Rattle job, and only if it leaves the security core alone.
+          [[ "$FORK" == true && "$RATTLE" == skipped ]] || fail "The Rattle job did not pass: $RATTLE"
+          # The files API lists at most 3000 files, so a larger change cannot be shown to be safe.
+          [[ "$CHANGED" -le 3000 ]] || fail "Too many changed files to check"
+          # The list is of the pull request as it is now, so it must still be at the commit under test.
+          head_now() { gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha; }
+          [[ "$(head_now)" == "$HEAD_SHA" ]] || fail "The pull request moved; its new commit needs its own run"
+          files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"
+          [[ "$(head_now)" == "$HEAD_SHA" ]] || fail "The pull request moved; its new commit needs its own run"
+          if grep -qE '^(src/yakuza/|src/libs/protocols/protos/agent\.proto$)' <<<"$files"; then
+            fail "A fork cannot change the security core, because Rattle does not run for it. A maintainer can bring the change in on a branch here."
+          fi

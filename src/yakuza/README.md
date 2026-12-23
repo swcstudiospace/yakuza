@@ -56,6 +56,13 @@ bazel test //verdict:verdict_test //verdictd:verdictd_test
 toolchain/check-methods.sh         # the method count still matches agent.proto
 ```
 
+CI runs the same build, proofs and tests on the self-hosted pool, whose image holds the compiler.
+A pull request from a fork never runs there, so `Yakuza CI` refuses a fork that changes `src/yakuza` or
+`agent.proto`; a maintainer brings such a change in on a branch of this repository.
+
+With a compiler already on the host, `toolchain/use-rattle.sh /path/to/rattle` writes `local/` and
+`user.bazelrc`; pass the latter with `--bazelrc="$PWD/user.bazelrc"`.
+
 The compiler and what it builds need an x86-64-v3 processor (AVX2). On a host without it, put a
 `user.bazelrc` here that points `--@rattle//bazel:rattle` at a wrapper running a compiler of the same
 commit under `qemu-x86_64 -cpu max`, pass it explicitly with `--bazelrc="$PWD/user.bazelrc"` on

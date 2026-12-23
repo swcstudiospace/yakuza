@@ -17,7 +17,7 @@ service_block() {
 			depth += o - c
 			if (depth > 0) seen=1
 			if (seen && depth == 0) exit
-		}' "$proto"
+		}' "${proto}"
 }
 in_proto="$(service_block | grep -cE '^[[:space:]]*rpc[[:space:]]')"
 in_code="$(sed -nE 's/^pub const METHOD_COUNT: u16 = ([0-9]+);$/\1/p' verdict/src/lib.rt)"
@@ -32,16 +32,16 @@ in_spec_bounds="$({
 # The frame is exactly three bytes: version, high, low, and nothing else.
 in_spec_frame="$(sed -nE 's/^request[[:space:]]*\(version[[:space:]]*∷[[:space:]]*high[[:space:]]*∷[[:space:]]*low[[:space:]]*∷[[:space:]]*\[\]\)[[:space:]]*=.*/yes/p' verdict/specs/Lib.antt)"
 spec_ok=true
-if [ -z "$in_spec_request" ] || [ -z "$in_spec_digit" ] || [ -z "$in_spec_bounds" ] || [ "$in_spec_frame" != yes ]; then
+if [[ -z "${in_spec_request}" ]] || [[ -z "${in_spec_digit}" ]] || [[ -z "${in_spec_bounds}" ]] || [[ "${in_spec_frame}" != yes ]]; then
 	spec_ok=false
 else
 	bounds_seen=0
 	while IFS= read -r bound; do
 		bounds_seen=$((bounds_seen + 1))
-		[ "$bound" = "$in_proto" ] || spec_ok=false
-	done <<<"$in_spec_bounds"
+		[[ "${bound}" = "${in_proto}" ]] || spec_ok=false
+	done <<<"${in_spec_bounds}"
 	# Exactly the two expected bound sites, no more and no fewer.
-	[ "$bounds_seen" -eq 2 ] || spec_ok=false
+	[[ "${bounds_seen}" -eq 2 ]] || spec_ok=false
 fi
 # The pinned method list, in agent.proto order: position i here is the policy number for it.
 expected_methods="$(cat <<'EOF'
@@ -90,13 +90,13 @@ SetPolicy
 EOF
 )"
 actual_methods="$(service_block | sed -nE 's/^[[:space:]]*rpc[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\1/p')"
-if [ "$actual_methods" != "$expected_methods" ]; then
+if [[ "${actual_methods}" != "${expected_methods}" ]]; then
 	echo "agent.proto method order no longer matches the pinned list (policy numbers are positions):" >&2
-	diff <(printf '%s\n' "$expected_methods") <(printf '%s\n' "$actual_methods") >&2 || true
+	diff <(printf '%s\n' "${expected_methods}") <(printf '%s\n' "${actual_methods}") >&2 || true
 	exit 1
 fi
-if [ "$in_proto" != "$in_code" ] || [ "$in_spec_request" != "$in_proto" ] || [ "$in_spec_digit" != "$in_proto" ] || [ "$spec_ok" != true ]; then
-	echo "agent.proto has $in_proto methods; verdict/src says ${in_code:-none}, verdict/specs request says ${in_spec_request:-none}, digit says ${in_spec_digit:-none}, bounds say ${in_spec_bounds:-none}" >&2
+if [[ "${in_proto}" != "${in_code}" ]] || [[ "${in_spec_request}" != "${in_proto}" ]] || [[ "${in_spec_digit}" != "${in_proto}" ]] || [[ "${spec_ok}" != true ]]; then
+	echo "agent.proto has ${in_proto} methods; verdict/src says ${in_code:-none}, verdict/specs request says ${in_spec_request:-none}, digit says ${in_spec_digit:-none}, bounds say ${in_spec_bounds:-none}" >&2
 	exit 1
 fi
-echo "$in_proto methods, as in agent.proto"
+echo "${in_proto} methods, as in agent.proto"
