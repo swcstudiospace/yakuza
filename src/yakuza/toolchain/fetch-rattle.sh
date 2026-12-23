@@ -18,9 +18,36 @@ commit="$(cat toolchain/RATTLE_COMMIT)"
 # which outranks local config, and keep system/global config out of it entirely. Pin the git
 # dir and worktree to .rattle itself on the command line too: a planted core.worktree in
 # .rattle/.git/config would otherwise point status at a different, clean checkout while the
-# files under .rattle that Bazel reads stay malicious.
+# files under .rattle that Bazel reads stay malicious. Status also hashes worktree files
+# through any clean filter its attributes select (e.g. from a planted .git/info/attributes):
+# a planted filter.<driver>.clean in .rattle/.git/config would run here, and could emit the
+# pinned contents for an altered file so status reports it clean. The driver name is chosen
+# by the planted attributes, so enumerate every filter driver the effective config defines
+# (config --list only reads config; it runs no filter) and override each one to cat, which
+# passes the worktree bytes through unchanged.
+git_rattle_base() {
+	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 git --no-replace-objects --git-dir="$PWD/.rattle/.git" --work-tree="$PWD/.rattle" -c core.bare=false -c core.worktree="$PWD/.rattle" -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.autocrlf=false -C .rattle "$@"
+}
 git_rattle() {
-	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 git --no-replace-objects --git-dir="$PWD/.rattle/.git" --work-tree="$PWD/.rattle" -c core.bare=false -c core.worktree="$PWD/.rattle" -c core.fsmonitor=false -c core.hooksPath=/dev/null -C .rattle "$@"
+	local -a filter_args=()
+	local key name
+	while IFS= read -r key; do
+		key=${key%%=*}
+		case "$key" in
+		filter.*.clean | filter.*.smudge | filter.*.process)
+			name=${key#filter.}
+			name=${name%.*}
+			if [ -n "$name" ]; then
+				filter_args+=(-c "filter.$name.clean=cat" -c "filter.$name.smudge=cat" -c "filter.$name.process=cat")
+			fi
+			;;
+		esac
+	done < <(git_rattle_base config --list 2>/dev/null || true)
+	if [ "${#filter_args[@]}" -gt 0 ]; then
+		git_rattle_base "${filter_args[@]}" "$@"
+	else
+		git_rattle_base "$@"
+	fi
 }
 verify() {
 	local head status tmp_index status_rc

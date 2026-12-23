@@ -129,7 +129,7 @@ fn effective_uid() -> io::Result<u32> {
 /// its owner can unlink or rename the socket bound in it and substitute their own listener, so
 /// mode bits alone do not make the directory the server's.
 fn private_to_owner(metadata: &fs::Metadata, euid: u32) -> bool {
-    metadata.permissions().mode() & 0o077 == 0 && metadata.uid() == euid
+    metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0 && metadata.uid() == euid
 }
 
 /// Binds the socket, readable and writable by its owner alone.
@@ -156,8 +156,13 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
     // the private-directory check (fstat of that handle) and the bind name the same inode.
     // Checking the parent by path and then binding by path lets a swapped symlink or chmod
     // in between place the socket in a public directory, briefly world-accessible under the
-    // umask default before its mode is set below.
-    let directory = fs::File::open(parent)?;
+    // umask default before its mode is set below. Open it non-blocking, as in load: a plain
+    // read-only open of a FIFO parent (planted, or swapped in by path) blocks until a writer
+    // appears, so startup would hang before the check below can refuse it.
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(parent)?;
     if !private_to_owner(&directory.metadata()?, effective_uid()?) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
@@ -326,6 +331,35 @@ mod tests {
         assert!(listen(&path).is_err());
         assert!(!path.exists());
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_socket_whose_parent_is_not_a_directory_is_refused() {
+        // A 0700 regular file owned by this user has the mode and uid private_to_owner
+        // checks, so only the is_dir half refuses it.
+        let directory = scratch("parentfile");
+        let file = directory.join("file");
+        fs::write(&file, b"x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        let metadata = fs::metadata(&file).unwrap();
+        assert!(!private_to_owner(&metadata, metadata.uid()));
+        assert!(listen(&file.join("socket")).is_err());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_socket_whose_parent_is_a_fifo_is_refused_without_blocking() {
+        let directory = scratch("parentfifo");
+        let fifo = directory.join("fifo");
+        assert!(process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let started = Instant::now();
+        assert!(listen(&fifo.join("socket")).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
         fs::remove_dir_all(&directory).unwrap();
     }
 
