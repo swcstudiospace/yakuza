@@ -11,7 +11,8 @@ Rattle is a research preview that its authors say is not for production use; see
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
 default build is unchanged upstream Kata. A gated agent asks before every `AgentService` request and
 runs it only on an allowing answer, so without a running `verdictd` at `/run/yakuza/verdictd.sock` it
-denies everything. The guest image does not start the server yet.
+denies everything. The guest image does not start the server yet. CI runs the agent's tests with
+the gate compiled in (`.github/workflows/yakuza-agent-gate.yaml`).
 
 ## Run the server
 
