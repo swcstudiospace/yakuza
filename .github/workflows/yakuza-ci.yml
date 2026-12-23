@@ -1,5 +1,6 @@
 # Yakuza's required CI. It reuses upstream Kata's build-checks matrix unchanged
-# (check, test and root test for each component) so upstream merges stay clean.
+# (check, test and root test for each component) so upstream merges stay clean, and adds the
+# Rattle build, proofs and tests for src/yakuza.
 # Branch protection requires the single "Yakuza CI" job at the end.
 name: CI
 
@@ -27,9 +28,53 @@ jobs:
   govulncheck:
     uses: ./.github/workflows/govulncheck.yaml
 
+  rattle:
+    name: Rattle build and proofs
+    # Only the runner pool has the Rattle compiler, and fork pull requests never run there, so for
+    # them this job is skipped and the same checks run when the change reaches main.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, ci-pool]
+    # A fresh runner also proves Rattle's own libraries.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: src/yakuza
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Bazelisk
+        env:
+          BAZELISK_VERSION: "1.31.0"
+          BAZELISK_SHA256: "37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1"
+        run: |
+          set -euo pipefail
+          asset="https://github.com/bazelbuild/bazelisk/releases/download/v${BAZELISK_VERSION}/bazelisk-linux-amd64"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 300 --max-filesize 50000000 -o "$RUNNER_TEMP/bazelisk" "$asset"
+          echo "${BAZELISK_SHA256}  $RUNNER_TEMP/bazelisk" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m0755 "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazel"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: toolchain/fetch-rattle.sh
+      - name: Use the runner image's Rattle compiler
+        run: |
+          set -euo pipefail
+          compiler="/opt/rattle/$(cat toolchain/RATTLE_COMMIT)/rattle"
+          if [[ ! -x "$compiler" ]]; then
+            echo "::error::No Rattle compiler at $compiler in this runner's image"
+            exit 1
+          fi
+          toolchain/use-rattle.sh "$compiler"
+      - run: toolchain/check-methods.sh
+      # Building checks every proof; testing runs the crates' tests and the toolchain's own.
+      - run: bazel --bazelrc="$PWD/user.bazelrc" build //...
+      - run: bazel --bazelrc="$PWD/user.bazelrc" test //...
+
   gate:
     name: Yakuza CI
-    needs: [build-checks, govulncheck]
+    needs: [build-checks, govulncheck, rattle]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -38,4 +83,9 @@ jobs:
         env:
           BUILD: ${{ needs.build-checks.result }}
           VULNS: ${{ needs.govulncheck.result }}
-        run: test "$BUILD" = success && test "$VULNS" = success
+          RATTLE: ${{ needs.rattle.result }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          test "$BUILD" = success
+          test "$VULNS" = success
+          test "$RATTLE" = success || { test "$FORK" = true && test "$RATTLE" = skipped; }
