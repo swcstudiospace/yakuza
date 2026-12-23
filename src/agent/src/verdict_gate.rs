@@ -170,10 +170,11 @@ fn gate_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocols::agent_ttrpc_async;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::UnixListener;
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc, oneshot};
     use ttrpc::MessageHeader;
 
     const AGENT_SERVICE: &str = "grpc.AgentService";
@@ -317,6 +318,14 @@ mod tests {
         }
     }
 
+    fn context() -> TtrpcContext {
+        TtrpcContext {
+            mh: MessageHeader::default(),
+            metadata: HashMap::new(),
+            timeout_nano: 0,
+        }
+    }
+
     async fn call(name: &str, reply: &'static [u8]) -> (usize, Response) {
         call_on(AGENT_SERVICE, name, reply).await
     }
@@ -337,13 +346,8 @@ mod tests {
         )]);
 
         let gated = gate_with(services, verdicts(&socket));
-        let ctx = TtrpcContext {
-            mh: MessageHeader::default(),
-            metadata: HashMap::new(),
-            timeout_nano: 0,
-        };
         let response = gated[service].methods[name]
-            .handler(ctx, Request::new())
+            .handler(context(), Request::new())
             .await
             .unwrap();
 
@@ -379,5 +383,56 @@ mod tests {
 
         assert_eq!(calls, 0);
         assert_eq!(response.status().code(), Code::PERMISSION_DENIED);
+    }
+
+    /// The agent's service as generated from `agent.proto`, with no method implemented.
+    struct Unimplemented;
+
+    #[async_trait]
+    impl agent_ttrpc_async::AgentService for Unimplemented {}
+
+    /// Denies every question and records each one, for as long as the test runs.
+    fn deny_all(socket: &Path) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        let listener = UnixListener::bind(socket).unwrap();
+        let (sent, received) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut frame = Vec::new();
+                stream.read_to_end(&mut frame).await.unwrap();
+                let _ = stream.write_all(&[0]).await;
+                let _ = sent.send(frame);
+            }
+        });
+        received
+    }
+
+    // The other tests build services by hand. This one holds the gate to the generated code, so
+    // that a change in how it names methods cannot go unnoticed.
+    #[tokio::test]
+    async fn asks_about_every_method_of_the_real_service_by_its_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("verdictd.sock");
+        let mut questions = deny_all(&socket);
+        let services = agent_ttrpc_async::create_agent_service(Arc::new(Unimplemented));
+
+        let gated = gate_with(services, verdicts(&socket));
+        let service = &gated[AGENT_SERVICE];
+
+        assert_eq!(service.methods.len(), METHODS.len());
+        assert!(service.streams.is_empty());
+        for (number, name) in (0u16..).zip(METHODS) {
+            let response = service.methods[name]
+                .handler(context(), Request::new())
+                .await
+                .unwrap();
+
+            assert_eq!(response.status().code(), Code::PERMISSION_DENIED, "{name}");
+            let [high, low] = number.to_be_bytes();
+            assert_eq!(
+                questions.recv().await.unwrap(),
+                [VERSION, high, low],
+                "{name}"
+            );
+        }
     }
 }

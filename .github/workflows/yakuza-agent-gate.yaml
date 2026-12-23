@@ -11,6 +11,17 @@ on:
       - "src/agent/**"
       - "src/libs/**"
       - "versions.yaml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "utils.mk"
+      - "VERSION"
+      # The scripts the job runs to set itself up, and what they source.
+      - "ci/install_yq.sh"
+      - "ci/install_libseccomp.sh"
+      - "tests/install_rust.sh"
+      - "tests/common.bash"
+      - "tools/packaging/scripts/download-with-oras-cache.sh"
   push:
     branches: [main]
   workflow_dispatch:
