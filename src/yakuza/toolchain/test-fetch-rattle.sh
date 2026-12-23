@@ -80,6 +80,23 @@ if [ -e "$marker" ]; then
 	echo "FAIL: the planted dotted clean filter ran during verification of a clean .rattle" >&2
 	exit 1
 fi
+# eol/text attributes: CRLF worktree bytes renormalise to the LF blob in status, so a
+# planted `text eol=crlf` in .git/info/attributes would mask the alteration from status
+# while Bazel reads the CRLF bytes. The byte comparison must refuse it.
+printf '*.txt text eol=crlf\n' >"$tmp/.rattle/.git/info/attributes"
+printf 'pinned\r\n' >"$tmp/.rattle/f.txt"
+if "$tmp/toolchain/fetch-rattle.sh" >"$tmp/out" 2>&1; then
+	echo "FAIL: a CRLF-altered .rattle masked by planted eol attributes was accepted" >&2
+	cat "$tmp/out" >&2
+	exit 1
+fi
+printf 'pinned\n' >"$tmp/.rattle/f.txt"
+if ! "$tmp/toolchain/fetch-rattle.sh" >"$tmp/out" 2>&1; then
+	echo "FAIL: a clean .rattle with planted eol attributes was refused" >&2
+	cat "$tmp/out" >&2
+	exit 1
+fi
+rm -f -- "$tmp/.rattle/.git/info/attributes"
 # Sparse checkout: exclude f.txt so read-tree would mark it skip-worktree in the fresh
 # index and status would ignore the alteration below.
 printf 'evil\n' >"$tmp/.rattle/f.txt"

@@ -6,7 +6,20 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 proto=../libs/protocols/protos/agent.proto
-in_proto="$(sed -n '/^service AgentService {/,/^}/p' "$proto" | grep -cE '^[[:space:]]*rpc ')"
+# The service block, by brace depth rather than the first `}` in column 0, so a nested
+# block inside a method cannot truncate the count; the opening brace may be on its own line.
+service_block() {
+	awk '
+		/^[[:space:]]*service[[:space:]]+AgentService([[:space:]]|\{)/ && !found { found=1; pending=1 }
+		pending {
+			print
+			o=gsub(/\{/, "{"); c=gsub(/\}/, "}")
+			depth += o - c
+			if (depth > 0) seen=1
+			if (seen && depth == 0) exit
+		}' "$proto"
+}
+in_proto="$(service_block | grep -cE '^[[:space:]]*rpc[[:space:]]')"
 in_code="$(sed -nE 's/^pub const METHOD_COUNT: u16 = ([0-9]+);$/\1/p' verdict/src/lib.rt)"
 # Anchored to the exact spec lines (the version-1 request bound and the digit bound), so a
 # comment or nested expression mentioning ltb elsewhere cannot be captured instead.
@@ -17,7 +30,7 @@ in_spec_bounds="$({
 	sed -nE 's/^[[:space:]]*cond \(ltb \(number \* 10 \+ \(byte - 48\)\) ([0-9]+)\).*/\1/p' verdict/specs/Lib.antt
 })"
 # The frame is exactly three bytes: version, high, low, and nothing else.
-in_spec_frame="$(sed -nE 's/^request \(version ∷ high ∷ low ∷ \[\]\) =$/yes/p' verdict/specs/Lib.antt)"
+in_spec_frame="$(sed -nE 's/^request[[:space:]]*\(version[[:space:]]*∷[[:space:]]*high[[:space:]]*∷[[:space:]]*low[[:space:]]*∷[[:space:]]*\[\]\)[[:space:]]*=.*/yes/p' verdict/specs/Lib.antt)"
 spec_ok=true
 if [ -z "$in_spec_request" ] || [ -z "$in_spec_digit" ] || [ -z "$in_spec_bounds" ] || [ "$in_spec_frame" != yes ]; then
 	spec_ok=false
@@ -76,7 +89,7 @@ ResizeVolume
 SetPolicy
 EOF
 )"
-actual_methods="$(sed -n '/^service AgentService {/,/^}/p' "$proto" | sed -nE 's/^[[:space:]]*rpc ([A-Za-z_][A-Za-z0-9_]*)\(.*/\1/p')"
+actual_methods="$(service_block | sed -nE 's/^[[:space:]]*rpc[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\1/p')"
 if [ "$actual_methods" != "$expected_methods" ]; then
 	echo "agent.proto method order no longer matches the pinned list (policy numbers are positions):" >&2
 	diff <(printf '%s\n' "$expected_methods") <(printf '%s\n' "$actual_methods") >&2 || true

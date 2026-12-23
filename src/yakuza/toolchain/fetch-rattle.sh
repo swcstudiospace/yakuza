@@ -132,6 +132,40 @@ verify() {
 	rm -rf -- "$tmp_index"
 	[ "$status_rc" -eq 0 ] || { echo ".rattle status failed; refusing to trust it" >&2; return 1; }
 	[ -z "$status" ] || { echo ".rattle has local changes" >&2; return 1; }
+	# Status alone can be masked by text/eol attributes: a planted `*.txt text eol=crlf`
+	# in .git/info/attributes (which no config override can disable) renormalises CRLF
+	# worktree bytes back to the LF blob, so status reports clean while Bazel reads the
+	# CRLF bytes on disk. Byte-compare every tracked file against its HEAD blob with
+	# --no-filters, which reads the worktree bytes exactly as they are. ls-tree and
+	# hash-object run no filters, hooks or fsmonitor, so git_rattle_base suffices here.
+	local tree_file="" entry meta mode rest type oid path got mismatch=0
+	tree_file="$(mktemp)" || { echo ".rattle verification listing could not be created; refusing to trust it" >&2; return 1; }
+	if ! git_rattle_base ls-tree -r -z "$head" >"$tree_file"; then
+		rm -f -- "$tree_file"
+		echo ".rattle tree cannot be listed; refusing to trust it" >&2
+		return 1
+	fi
+	while IFS= read -r -d '' entry; do
+		meta=${entry%%$'\t'*}
+		path=${entry#*$'\t'}
+		mode=${meta%% *}
+		rest=${meta#* }
+		type=${rest%% *}
+		oid=${rest#* }
+		[ "$type" = blob ] || continue
+		if [ "$mode" = 120000 ]; then
+			got="$(printf '%s' "$(readlink -- ".rattle/$path" 2>/dev/null)" | git_rattle_base hash-object --no-filters --stdin 2>/dev/null)" || got=""
+		else
+			got="$(git_rattle_base hash-object --no-filters --stdin <".rattle/$path" 2>/dev/null)" || got=""
+		fi
+		if [ "$got" != "$oid" ]; then
+			echo ".rattle/$path differs byte for byte from the pinned blob; attributes cannot mask this" >&2
+			mismatch=1
+			break
+		fi
+	done <"$tree_file"
+	rm -f -- "$tree_file"
+	[ "$mismatch" -eq 0 ] || return 1
 }
 remove_rattle() {
 	if [ -L .rattle ]; then
@@ -141,9 +175,14 @@ remove_rattle() {
 	fi
 }
 fetch() {
-	git init -q .rattle || return 1
-	git -C .rattle fetch -q --depth 1 https://github.com/anthropics/rattle "$commit" || return 1
-	git -C .rattle checkout -q FETCH_HEAD || return 1
+	# Keep the ambient user/system git configuration (credential helpers, fsmonitor,
+	# hooks, hooks templates) out of a fresh fetch too, as verification already does:
+	# a planted global config must not run commands here. verify() afterwards pins
+	# HEAD to $commit and compares the worktree byte for byte.
+	local -a fetch_env=(GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1)
+	env "${fetch_env[@]}" git init -q .rattle || return 1
+	env "${fetch_env[@]}" git -C .rattle -c credential.helper= -c core.fsmonitor=false -c core.hooksPath=/dev/null fetch -q --depth 1 https://github.com/anthropics/rattle "$commit" || return 1
+	env "${fetch_env[@]}" git -C .rattle -c core.fsmonitor=false -c core.hooksPath=/dev/null checkout -q FETCH_HEAD || return 1
 }
 if [ -e .rattle ] || [ -L .rattle ]; then
 	if git_rattle rev-parse HEAD >/dev/null 2>&1; then

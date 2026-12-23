@@ -23,7 +23,7 @@ use std::{env, fs, process, thread};
 
 /// How long one write may wait for the peer, and the absolute deadline for reading one request.
 const TIMEOUT: Duration = Duration::from_secs(1);
-/// How long draining unread peer bytes may still take after the reply.
+/// How long a drain read may wait for more unread peer bytes after the reply.
 const DRAIN_GRACE: Duration = Duration::from_millis(100);
 /// The largest policy file that is read.
 const POLICY_LIMIT: u64 = 64 * 1024;
@@ -61,19 +61,33 @@ fn handle(policy: &[u16], mut stream: UnixStream) -> io::Result<()> {
     };
     let reply = if whole { verdict::answer(policy, &frame[..len]) } else { 0 };
     stream.write_all(&[reply])?;
-    // Sending FIN after the reply, then draining whatever the peer sent past the frame, keeps
-    // dropping the stream from discarding or resetting the reply for a peer that sent more
-    // than the buffer held. Draining is bounded by a short grace after the reply, so a peer
-    // flooding past the frame cannot hold the server until the read deadline has run out.
+    // Sending FIN after the reply means the peer can read it and see the end at once. Closing
+    // the stream with unread peer bytes would instead reset the connection and could discard
+    // that reply, so drain whatever the peer sent past the frame before the final close. The
+    // drain runs on its own thread, bounded by TIMEOUT in total (see drain): a finite
+    // pipelined flood is drained to its end however fast it arrives, while a peer flooding
+    // forever only holds its own drain thread, not the one-connection-at-a-time accept loop.
     let _ = stream.shutdown(Shutdown::Write);
-    let drain_deadline = Instant::now() + DRAIN_GRACE;
-    let mut unread = [0; 64];
+    thread::spawn(move || drain(stream));
+    Ok(())
+}
+
+/// Drains unread peer bytes, then closes. Each read waits at most DRAIN_GRACE, and the whole
+/// drain at most TIMEOUT: a peer that goes quiet (or half-closes) is drained at once, a peer
+/// that keeps sending is drained for up to TIMEOUT, and only then is the stream closed over
+/// whatever remains. The read buffer is large, so a fast finite flood is consumed in few reads
+/// rather than timing out with data still queued.
+fn drain(mut stream: UnixStream) {
+    if stream.set_read_timeout(Some(DRAIN_GRACE)).is_err() {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    let mut unread = [0; 8192];
     loop {
-        let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
-            break;
+        match deadline.checked_duration_since(Instant::now()) {
+            Some(remaining) if !remaining.is_zero() => {}
+            _ => break,
         }
         match stream.read(&mut unread) {
             Ok(0) => break,
@@ -83,7 +97,6 @@ fn handle(policy: &[u16], mut stream: UnixStream) -> io::Result<()> {
         }
     }
     let _ = stream.shutdown(Shutdown::Both);
-    Ok(())
 }
 
 /// Reads and checks the policy file. A file that is not understood is an error, not a policy.
@@ -117,6 +130,7 @@ fn effective_uid() -> io::Result<u32> {
         .lines()
         .find(|line| line.starts_with("Uid:"))
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "no Uid line in /proc/self/status"))?;
+    // Tokens are `Uid:`, real, effective, saved-set, fsuid: index 2 is the effective uid.
     line.split_whitespace()
         .nth(2)
         .and_then(|uid| uid.parse().ok())
@@ -135,8 +149,12 @@ fn private_to_owner(metadata: &fs::Metadata, euid: u32) -> bool {
 /// Whether the opened directory carries extended POSIX ACL entries.
 ///
 /// Mode bits alone do not show them: a 0700 directory with a named-user or named-group ACL
-/// entry (or a mask entry) still passes `private_to_owner`, yet that user or group can
-/// traverse the directory and connect to, or unlink and replace, the socket. Ask `getfacl`
+/// entry still passes `private_to_owner`, yet that user or group can
+/// traverse the directory and connect to, or unlink and replace, the socket. A mask entry
+/// alone is not extended access: it only limits the effective rights of the owning group and
+/// of any named entries (a mask materialised on a 0700 directory shows as `mask::---` beside
+/// `group::---` and grants nobody anything), and a mask beside named entries is already
+/// refused for those entries. Ask `getfacl`
 /// about the opened descriptor, and fail closed when it cannot answer: without the `acl`
 /// tools this refuses to start rather than guess from mode bits alone. Default ACL entries
 /// count too, since a socket created here would inherit them, so ask for the access and
@@ -171,9 +189,11 @@ fn has_extended_acl(directory: &fs::File) -> bool {
     String::from_utf8_lossy(&output.stdout).lines().any(|line| {
         let entry = line.strip_prefix("default:").unwrap_or(line);
         let mut fields = entry.split(':');
+        // Only a named user/group entry (a non-empty id field) extends access. The owning
+        // entries (`user::`, `group::`) and a mask entry (`mask::`) have an empty id field
+        // and grant access to nobody new, so they do not count.
         matches!(fields.next(), Some("user" | "group"))
             && fields.next().is_some_and(|id| !id.is_empty())
-            || entry.starts_with("mask:")
     })
 }
 
@@ -225,18 +245,28 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Answers one connection at a time, for as long as the process runs.
-fn serve(policy: &[u16], listener: &UnixListener) {
+/// Answers one connection at a time, for as long as the process runs. A listener that keeps
+/// failing to accept is returned as an error after a few tries, so a supervisor can tell a
+/// dead listener from a live server instead of the process spinning (or sleeping) forever.
+fn serve(policy: &[u16], listener: &UnixListener) -> io::Result<()> {
+    let mut failures = 0;
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
+                failures = 0;
                 if let Err(error) = handle(policy, stream) {
                     eprintln!("verdictd: a peer got no answer: {error}");
                 }
             }
-            // Out of descriptors, for one. Waiting keeps the loop from spinning.
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            // Out of descriptors, for one. Waiting keeps the loop from spinning; giving up
+            // after a few consecutive failures leaves a dead listener to the supervisor.
             Err(error) => {
+                failures += 1;
                 eprintln!("verdictd: accept: {error}");
+                if failures >= 5 {
+                    return Err(error);
+                }
                 thread::sleep(TIMEOUT);
             }
         }
@@ -252,7 +282,12 @@ fn main() {
     let started = load(Path::new(&arguments[1]))
         .and_then(|policy| listen(Path::new(&arguments[2])).map(|listener| (policy, listener)));
     match started {
-        Ok((policy, listener)) => serve(&policy, &listener),
+        Ok((policy, listener)) => {
+            if let Err(error) = serve(&policy, &listener) {
+                eprintln!("verdictd: {error}");
+                process::exit(1);
+            }
+        }
         Err(error) => {
             eprintln!("verdictd: {error}");
             process::exit(1);
@@ -397,6 +432,48 @@ mod tests {
         }
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap_or(());
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_directory_with_only_a_mask_acl_entry_is_allowed() {
+        // As above, skip where setfacl or filesystem ACL support is absent. A mask alone
+        // (here `mask::---` beside `group::---` on a 0700 directory) extends access to
+        // nobody, so it must not refuse the directory the way a named entry does.
+        let directory = scratch("maskacl");
+        let granted = process::Command::new("/usr/bin/setfacl")
+            .args(["-m", "m::---", &directory.to_string_lossy()])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if granted {
+            let path = directory.join("socket");
+            let listener = listen(&path).unwrap();
+            drop(listener);
+            assert!(path.exists());
+        }
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_pipelined_flood_does_not_reset_the_reply() {
+        let directory = scratch("flood");
+        let path = directory.join("socket");
+        let listener = listen(&path).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        let mut writer = client.try_clone().unwrap();
+        let sender = thread::spawn(move || {
+            let _ = writer.write_all(&[1, 0, 0]);
+            thread::sleep(Duration::from_millis(50));
+            let _ = writer.write_all(&vec![99; 256 * 1024]);
+            let _ = writer.shutdown(Shutdown::Write);
+        });
+        let (stream, _) = listener.accept().unwrap();
+        handle(&[0], stream).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        sender.join().unwrap();
+        assert!(reply == [0]);
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

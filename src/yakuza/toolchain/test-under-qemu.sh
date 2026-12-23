@@ -15,7 +15,9 @@ bazelrc_args=()
 if [ -f user.bazelrc ]; then
 	bazelrc_args+=(--bazelrc="$PWD/user.bazelrc")
 fi
-bazel "${bazelrc_args[@]}" build "//$package:$name"
+# The `[@]+` form expands to nothing when there are no args, even under `set -u` on bash
+# versions that reject an empty array expansion.
+bazel "${bazelrc_args[@]+"${bazelrc_args[@]}"}" build "//$package:$name"
 runfiles="$(realpath "bazel-bin/$package/$name.sh.runfiles")"
 out="$(realpath "bazel-bin/$package")"
 wrappers="$(mktemp -d)"
