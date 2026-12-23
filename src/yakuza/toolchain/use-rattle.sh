@@ -4,8 +4,8 @@
 # Writes local/ and user.bazelrc. Pass the latter to bazel with --bazelrc="$PWD/user.bazelrc".
 set -euo pipefail
 compiler="$(realpath -- "${1:?usage: toolchain/use-rattle.sh /path/to/rattle}")"
-[[ -x "$compiler" ]] || {
-	echo "$compiler is not an executable" >&2
+[[ -x "${compiler}" ]] || {
+	echo "${compiler} is not an executable" >&2
 	exit 1
 }
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -20,6 +20,6 @@ sh_binary(
     visibility = ["//visibility:public"],
 )
 BUILD
-printf '#!/usr/bin/env bash\nexec %q "$@"\n' "$compiler" >local/rattle.sh
+printf '#!/usr/bin/env bash\nexec %q "$@"\n' "${compiler}" >local/rattle.sh
 chmod +x local/rattle.sh
 printf 'build --@rattle//bazel:rattle=@@//local:rattle\n' >user.bazelrc
