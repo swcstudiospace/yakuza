@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use slog::error;
+use slog::{error, warn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
@@ -38,27 +38,60 @@ pub const SERVER: &str = "/usr/bin/yakuza-verdictd";
 /// The server's policy inside the guest.
 pub const POLICY: &str = "/etc/yakuza/policy";
 
-/// The longest one question may take, including the wait for its turn.
+/// The longest one exchange with the server may take. A question also gives up, without asking,
+/// if it waits this long for its turn.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The frame version that `verdictd` reads.
 const VERSION: u8 = 1;
 
-/// The protocol definition that fixes each method's number.
-const AGENT_PROTO: &str = include_str!("../../libs/protocols/protos/agent.proto");
-
-/// The `AgentService` method names in the order of `agent.proto`. A method's number is its
-/// position here, which is also how a policy file names it.
-fn method_names(proto: &str) -> impl Iterator<Item = &str> {
-    proto
-        .lines()
-        .map(str::trim)
-        .skip_while(|line| !line.starts_with("service AgentService"))
-        .take_while(|line| !line.starts_with('}'))
-        .filter_map(|line| line.strip_prefix("rpc "))
-        .filter_map(|rest| rest.split('(').next())
-        .map(str::trim)
-}
+/// The `AgentService` methods in the order of `agent.proto`. A method's number is its position
+/// here, which is also how a policy file names it. A method that moves changes what a policy
+/// allows, so add new methods at the end; a test holds this list to `agent.proto`.
+const METHODS: [&str; 42] = [
+    "CreateContainer",
+    "StartContainer",
+    "RemoveContainer",
+    "ExecProcess",
+    "SignalProcess",
+    "WaitProcess",
+    "UpdateContainer",
+    "UpdateEphemeralMounts",
+    "StatsContainer",
+    "PauseContainer",
+    "ResumeContainer",
+    "RemoveStaleVirtiofsShareMounts",
+    "GetDiagnosticData",
+    "WriteStdin",
+    "ReadStdout",
+    "ReadStderr",
+    "CloseStdin",
+    "TtyWinResize",
+    "UpdateInterface",
+    "UpdateRoutes",
+    "ListInterfaces",
+    "ListRoutes",
+    "AddARPNeighbors",
+    "GetIPTables",
+    "SetIPTables",
+    "GetMetrics",
+    "MemAgentMemcgSet",
+    "MemAgentCompactSet",
+    "CreateSandbox",
+    "DestroySandbox",
+    "OnlineCPUMem",
+    "ReseedRandomDev",
+    "GetGuestDetails",
+    "MemHotplugByProbe",
+    "SetGuestDateTime",
+    "CopyFile",
+    "GetOOMEvent",
+    "AddSwap",
+    "AddSwapPath",
+    "GetVolumeStats",
+    "ResizeVolume",
+    "SetPolicy",
+];
 
 /// The channel to the verdict server.
 #[derive(Debug)]
@@ -85,7 +118,11 @@ impl Verdicts {
     }
 
     async fn ask(&self, method: u16) -> bool {
-        let mut channel = self.channel.lock().await;
+        let Ok(mut channel) = tokio::time::timeout(self.timeout, self.channel.lock()).await else {
+            warn!(slog_scope::logger(), "gave up waiting to ask the verdict server";
+                "method" => method);
+            return false;
+        };
         // Taken out, and put back only after a sound exchange: a late or stray reply must never
         // be read as the answer to a later question.
         let Some(mut stream) = channel.take() else {
@@ -200,7 +237,7 @@ fn gate_with(
     mut services: HashMap<String, Service>,
     verdicts: Arc<Verdicts>,
 ) -> HashMap<String, Service> {
-    let numbers: HashMap<&str, u16> = method_names(AGENT_PROTO).zip(0u16..).collect();
+    let numbers: HashMap<&str, u16> = METHODS.iter().copied().zip(0u16..).collect();
 
     for service in services.values_mut() {
         service.streams.clear();
@@ -256,57 +293,18 @@ mod tests {
         Arc::new(Verdicts::new(channel, Duration::from_millis(500)))
     }
 
-    const METHODS: [&str; 42] = [
-        "CreateContainer",
-        "StartContainer",
-        "RemoveContainer",
-        "ExecProcess",
-        "SignalProcess",
-        "WaitProcess",
-        "UpdateContainer",
-        "UpdateEphemeralMounts",
-        "StatsContainer",
-        "PauseContainer",
-        "ResumeContainer",
-        "RemoveStaleVirtiofsShareMounts",
-        "GetDiagnosticData",
-        "WriteStdin",
-        "ReadStdout",
-        "ReadStderr",
-        "CloseStdin",
-        "TtyWinResize",
-        "UpdateInterface",
-        "UpdateRoutes",
-        "ListInterfaces",
-        "ListRoutes",
-        "AddARPNeighbors",
-        "GetIPTables",
-        "SetIPTables",
-        "GetMetrics",
-        "MemAgentMemcgSet",
-        "MemAgentCompactSet",
-        "CreateSandbox",
-        "DestroySandbox",
-        "OnlineCPUMem",
-        "ReseedRandomDev",
-        "GetGuestDetails",
-        "MemHotplugByProbe",
-        "SetGuestDateTime",
-        "CopyFile",
-        "GetOOMEvent",
-        "AddSwap",
-        "AddSwapPath",
-        "GetVolumeStats",
-        "ResizeVolume",
-        "SetPolicy",
-    ];
-
     #[test]
     fn methods_are_numbered_in_the_order_of_the_protocol() {
-        let names: Vec<_> = method_names(AGENT_PROTO).collect();
+        let names: Vec<_> = include_str!("../../libs/protocols/protos/agent.proto")
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| !line.starts_with("service AgentService"))
+            .take_while(|line| !line.starts_with('}'))
+            .filter_map(|line| line.strip_prefix("rpc "))
+            .filter_map(|rest| rest.split('(').next())
+            .map(str::trim)
+            .collect();
 
-        // A policy names a method by its number, so a method that moves changes what a policy
-        // allows. The whole order is pinned: add new methods at the end.
         assert_eq!(names, METHODS);
     }
 
@@ -361,6 +359,18 @@ mod tests {
         server.write_all(&[1]).await.unwrap();
 
         assert!(next.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn gives_up_waiting_for_a_turn_without_losing_the_channel() {
+        let (verdicts, mut questions) = server(&[&[1]]);
+        let turn = verdicts.channel.lock().await;
+
+        assert!(!Arc::clone(&verdicts).allows(0).await);
+        drop(turn);
+
+        assert!(Arc::clone(&verdicts).allows(1).await);
+        assert_eq!(questions.recv().await.unwrap(), [VERSION, 0, 1]);
     }
 
     #[tokio::test]
