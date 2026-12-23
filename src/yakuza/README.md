@@ -26,7 +26,9 @@ byte first), shuts down its writing half and reads one byte. It may run the requ
 byte is 1 and the connection then ends. Everything else, a missing server included, is a denial.
 
 Put the socket in a directory that only the server and its client can enter. The server answers one
-connection at a time, and a peer can hold it for a few seconds at most.
+connection at a time, and a peer can hold it for a few seconds at most. If anything already exists
+at the socket path, live or stale, the server refuses to start rather than probe or replace it;
+remove a stale socket file by hand before restarting.
 
 ## What is proved
 

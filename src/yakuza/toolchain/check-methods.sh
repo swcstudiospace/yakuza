@@ -6,16 +6,27 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 proto=../libs/protocols/protos/agent.proto
 in_proto="$(sed -n '/^service AgentService {/,/^}/p' "$proto" | grep -cE '^[[:space:]]*rpc ')"
 in_code="$(sed -nE 's/^pub const METHOD_COUNT: u16 = ([0-9]+);$/\1/p' verdict/src/lib.rt)"
-in_spec_request="$(sed -nE 's/.*ltb \(high \* 256 \+ low\) ([0-9]+).*/\1/p' verdict/specs/Lib.antt)"
-in_spec_digit="$(sed -nE 's/.*ltb \(number \* 10 \+ \(byte - 48\)\) ([0-9]+).*/\1/p' verdict/specs/Lib.antt)"
-in_spec_bounds="$(sed -nE 's/.*ltb .*\) ([0-9]+)\).*/\1/p' verdict/specs/Lib.antt)"
+# Anchored to the exact spec lines (the version-1 request bound and the digit bound), so a
+# comment or nested expression mentioning ltb elsewhere cannot be captured instead.
+in_spec_request="$(sed -nE 's/^[[:space:]]*cond \(eqb version 1 && ltb \(high \* 256 \+ low\) ([0-9]+)\).*/\1/p' verdict/specs/Lib.antt)"
+in_spec_digit="$(sed -nE 's/^[[:space:]]*cond \(ltb \(number \* 10 \+ \(byte - 48\)\) ([0-9]+)\).*/\1/p' verdict/specs/Lib.antt)"
+in_spec_bounds="$({
+	sed -nE 's/^[[:space:]]*cond \(eqb version 1 && ltb \(high \* 256 \+ low\) ([0-9]+)\).*/\1/p' verdict/specs/Lib.antt
+	sed -nE 's/^[[:space:]]*cond \(ltb \(number \* 10 \+ \(byte - 48\)\) ([0-9]+)\).*/\1/p' verdict/specs/Lib.antt
+})"
+# The frame is exactly three bytes: version, high, low, and nothing else.
+in_spec_frame="$(sed -nE 's/^request \(version .* high .* low .* \[\]\) =$/yes/p' verdict/specs/Lib.antt)"
 spec_ok=true
-if [ -z "$in_spec_request" ] || [ -z "$in_spec_digit" ] || [ -z "$in_spec_bounds" ]; then
+if [ -z "$in_spec_request" ] || [ -z "$in_spec_digit" ] || [ -z "$in_spec_bounds" ] || [ "$in_spec_frame" != yes ]; then
 	spec_ok=false
 else
+	bounds_seen=0
 	while IFS= read -r bound; do
+		bounds_seen=$((bounds_seen + 1))
 		[ "$bound" = "$in_proto" ] || spec_ok=false
 	done <<<"$in_spec_bounds"
+	# Exactly the two expected bound sites, no more and no fewer.
+	[ "$bounds_seen" -eq 2 ] || spec_ok=false
 fi
 if [ "$in_proto" != "$in_code" ] || [ "$in_spec_request" != "$in_proto" ] || [ "$in_spec_digit" != "$in_proto" ] || [ "$spec_ok" != true ]; then
 	echo "agent.proto has $in_proto methods; verdict/src says ${in_code:-none}, verdict/specs request says ${in_spec_request:-none}, digit says ${in_spec_digit:-none}, bounds say ${in_spec_bounds:-none}" >&2

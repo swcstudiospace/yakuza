@@ -12,11 +12,18 @@ if [ -n "${RATTLE_SRC:-}" ]; then
 fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 commit="$(cat toolchain/RATTLE_COMMIT)"
+# A pre-existing .rattle may not be ours (it is gitignored, so it can be planted or extracted
+# from an archive). Never let its config run commands while inspecting it: status would invoke
+# a core.fsmonitor from .rattle/.git/config, so override it (and hooks) on the command line,
+# which outranks local config, and keep system/global config out of it entirely.
+git_rattle() {
+	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C .rattle "$@"
+}
 verify() {
 	local head
-	head="$(git -C .rattle rev-parse HEAD)"
+	head="$(git_rattle rev-parse HEAD)"
 	[ "$head" = "$commit" ] || { echo ".rattle is at $head, not the pinned $commit" >&2; return 1; }
-	[ -z "$(git -C .rattle status --porcelain --untracked-files=no)" ] || { echo ".rattle has local changes" >&2; return 1; }
+	[ -z "$(git_rattle status --porcelain --untracked-files=no)" ] || { echo ".rattle has local changes" >&2; return 1; }
 }
 remove_rattle() {
 	if [ -L .rattle ]; then
@@ -31,8 +38,11 @@ fetch() {
 	git -C .rattle checkout -q FETCH_HEAD || return 1
 }
 if [ -e .rattle ] || [ -L .rattle ]; then
-	if git -C .rattle rev-parse HEAD >/dev/null 2>&1; then
-		verify
+	if git_rattle rev-parse HEAD >/dev/null 2>&1; then
+		if ! verify; then
+			echo ".rattle is not the pinned, clean Rattle; remove it (rm -rf .rattle) and re-run this script to fetch it again" >&2
+			exit 1
+		fi
 	else
 		echo ".rattle cannot be resolved to a commit; fetching it again" >&2
 		remove_rattle

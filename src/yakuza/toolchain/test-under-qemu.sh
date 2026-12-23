@@ -11,7 +11,9 @@ out="$(realpath "bazel-bin/$package")"
 wrappers="$(mktemp -d)"
 trap 'rm -rf -- "$wrappers"' EXIT
 for harness in "${name}_harness" "${name}_io_harness"; do
-	printf '#!/bin/sh\nexec qemu-x86_64 -cpu max "%s" "$@"\n' "$out/$harness" >"$wrappers/$harness"
+	# %q shell-escapes the path, so a checkout path containing $, " or ` cannot break out of
+	# the quoting or be expanded by the wrapper shell.
+	printf '#!/bin/sh\nexec qemu-x86_64 -cpu max %s "$@"\n' "$(printf '%q' "$out/$harness")" >"$wrappers/$harness"
 	chmod +x "$wrappers/$harness"
 done
 mapfile -t lists < <(find "$out" -maxdepth 1 -name '*.test-list' -print)

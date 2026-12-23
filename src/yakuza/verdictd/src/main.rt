@@ -13,14 +13,17 @@
 #![dialect(Rust)]
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::net::Shutdown;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
-/// How long one read or write may wait for the peer.
+/// How long one write may wait for the peer, and the absolute deadline for reading one request.
 const TIMEOUT: Duration = Duration::from_secs(1);
+/// How long past that deadline draining unread peer bytes may still take after the reply.
+const DRAIN_GRACE: Duration = Duration::from_millis(100);
 /// The largest policy file that is read.
 const POLICY_LIMIT: u64 = 64 * 1024;
 
@@ -28,16 +31,24 @@ const POLICY_LIMIT: u64 = 64 * 1024;
 ///
 /// A request that can't be read whole is denied. The buffer has one byte more than a frame, so
 /// that a longer request is seen as longer and denied. Its length also bounds how many reads, and
-/// so how long, one peer can take.
+/// an absolute deadline (not one reset by each read) bounds how long one peer can take, so a peer
+/// dribbling a byte at a time cannot hold the single-threaded server past it.
 fn handle(policy: &[u16], mut stream: UnixStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
+    let deadline = Instant::now() + TIMEOUT;
     let mut frame = [0; 4];
     let mut len = 0;
     let whole = loop {
         if len == frame.len() {
             break true;
         }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break false;
+        };
+        if remaining.is_zero() {
+            break false;
+        }
+        stream.set_read_timeout(Some(remaining))?;
         match stream.read(&mut frame[len..]) {
             Ok(0) => break true,
             Ok(count) => len += count,
@@ -46,11 +57,38 @@ fn handle(policy: &[u16], mut stream: UnixStream) -> io::Result<()> {
         }
     };
     let reply = if whole { verdict::answer(policy, &frame[..len]) } else { 0 };
-    stream.write_all(&[reply])
+    stream.write_all(&[reply])?;
+    // Sending FIN after the reply, then draining whatever the peer sent past the frame, keeps
+    // dropping the stream from discarding or resetting the reply for a peer that sent more
+    // than the buffer held. Draining is bounded by the same deadline, plus a short grace.
+    let _ = stream.shutdown(Shutdown::Write);
+    let drain_deadline = deadline.max(Instant::now() + DRAIN_GRACE);
+    let mut unread = [0; 64];
+    loop {
+        let Some(remaining) = drain_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        match stream.read(&mut unread) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    Ok(())
 }
 
 /// Reads and checks the policy file. A file that is not understood is an error, not a policy.
 fn load(path: &Path) -> io::Result<Vec<u16>> {
+    // Refuse anything that is not a regular file (a symlink to one is fine) before opening it:
+    // opening a FIFO blocks until a writer appears, and a device need not end.
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "the policy path is not a regular file"));
+    }
     let mut text = Vec::new();
     fs::File::open(path)?.take(POLICY_LIMIT + 1).read_to_end(&mut text)?;
     if text.len() as u64 > POLICY_LIMIT {
@@ -63,10 +101,12 @@ fn load(path: &Path) -> io::Result<Vec<u16>> {
 /// Binds the socket, readable and writable by its owner alone.
 ///
 /// The socket exists for a moment before its mode is set, so bind only in a directory private to
-/// its owner and fail otherwise. A socket left by an earlier run is replaced, but only when the
-/// connect is refused, as it is for a socket no one listens on. One that still answers, or whose
-/// connect fails for any other reason, stays and makes this fail, as does anything that is not a
-/// socket.
+/// its owner and fail otherwise. If anything already exists at the path — a live socket, a stale
+/// socket from an earlier run, or a non-socket — bind fails and nothing is unlinked: probing it
+/// with a connect would inject an empty connection into a live server (or a foreign service),
+/// and unlinking after such a probe races with a new owner rebinding the path. Remove a stale
+/// socket file by hand before restarting. If setting the mode fails, the bound socket file is
+/// removed again so no permissive socket is left behind.
 fn listen(path: &Path) -> io::Result<UnixListener> {
     let parent = path
         .parent()
@@ -78,19 +118,11 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
             "the socket's directory is not private to its owner",
         ));
     }
-    if fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket()) {
-        match UnixStream::connect(path) {
-            Ok(_) => {
-                return Err(io::Error::new(ErrorKind::AddrInUse, "another server answers there"))
-            }
-            Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
-                fs::remove_file(path)?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
     let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
     Ok(listener)
 }
 
@@ -132,6 +164,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use std::net::Shutdown;
+    use std::os::unix::fs::FileTypeExt;
     use std::path::PathBuf;
 
     use super::*;
@@ -183,12 +216,53 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_socket_is_replaced_and_a_live_one_kept() {
+    fn a_five_byte_request_without_half_close_is_denied() {
+        assert!(ask("five", &[1, 0, 0, 99, 99], false) == [0]);
+    }
+
+    #[test]
+    fn a_dribbling_peer_is_cut_off_at_the_deadline() {
+        let directory = scratch("dribble");
+        let path = directory.join("socket");
+        let listener = listen(&path).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        let mut writer = client.try_clone().unwrap();
+        // One byte every 600ms: each gap is under a second, but the third byte lands past the
+        // one-second absolute deadline, so the reply must come at the deadline, not after it.
+        let sender = thread::spawn(move || {
+            for byte in [1u8, 0, 0] {
+                if writer.write_all(&[byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(600));
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        handle(&[0], stream).unwrap();
+        let elapsed = started.elapsed();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        sender.join().unwrap();
+        assert!(reply == [0]);
+        assert!(elapsed < Duration::from_millis(1800), "handle took {elapsed:?}");
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_stale_socket_stays_until_removed_and_a_live_one_is_kept() {
         let directory = scratch("socket");
         let path = directory.join("socket");
         let first = listen(&path).unwrap();
         assert!(listen(&path).is_err());
         drop(first);
+        // Not replaced automatically, and not probed or unlinked.
+        assert!(listen(&path).is_err());
+        assert!(fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_socket());
+        fs::remove_file(&path).unwrap();
         let second = listen(&path).unwrap();
         assert!(fs::metadata(&path).unwrap().permissions().mode() & 0o777 == 0o600);
         drop(second);
@@ -239,6 +313,15 @@ mod tests {
         assert!(load(&path).is_err());
         fs::write(&path, b"# CreateContainer\n0\n").unwrap();
         assert!(load(&path).unwrap() == [0]);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_policy_that_is_not_a_regular_file_is_refused() {
+        // A device (and likewise a FIFO, whose open would block) is refused before any open.
+        assert!(load(Path::new("/dev/null")).is_err());
+        let directory = scratch("policynotfile");
+        assert!(load(&directory).is_err());
         fs::remove_dir_all(&directory).unwrap();
     }
 }
