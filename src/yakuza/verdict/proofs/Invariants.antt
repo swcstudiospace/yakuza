@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.verdict.crate.given use lists-given, policy-given
+from Rattle.verdict.specs use listed, read
+from RattleGenerated.Prelude use [], ◌||◌, ◌≡◌
+from Rattle.verdict.types use Start
+
+-- What has been seen, or what is left to see, names the method exactly when the whole policy does.
+abbrev pub lists {𝓁} : lists-given {𝓁, _}
+lists = record {
+  loop-rule = λ now. (now.found || listed now.method now.rule-iterator) ≡ listed now.method now.policy.now;
+}
+
+-- Reading on from where the loop stands gives what reading the whole file gives.
+abbrev pub policy {𝓁} : policy-given {𝓁, _}
+policy = record {
+  loop-byte = λ now. read now.line now.methods now.byte-iterator ≡ read Start [] now.text.now;
+}

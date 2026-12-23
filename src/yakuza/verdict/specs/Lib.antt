@@ -1,0 +1,73 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the verdict core promises. This file and the contracts in src/ are the
+-- claim; proofs/ only shows that the code meets it.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, cond, ◌||◌, ◌&&◌
+from RattleGenerated.Prelude use List, None, Option, Some, [], ◌++◌, ◌∷◌
+from Rattle.verdict.types use Allow, Bad, Comment, Deny, Line, Number, Start, Verdict
+
+-- Whether a policy lists a method.
+abbrev pub listed : ℕ → List ℕ → Bool
+listed _ [] = false
+listed method (rule ∷ rest) = eqb rule method || listed method rest
+
+-- The method that a frame asks for: exactly three bytes, version 1, and a
+-- number below the agent's 42 methods.
+abbrev pub request : List ℕ → Option ℕ
+request (version ∷ high ∷ low ∷ []) =
+  cond (eqb version 1 && ltb (high * 256 + low) 42) (Some (high * 256 + low)) None
+request _ = None
+
+-- Deny by default.
+abbrev pub judge : List ℕ → List ℕ → Verdict
+judge policy frame = elim (request frame) [
+    None ↦ Deny
+  | Some method ↦ cond (listed method policy) Allow Deny
+  ]
+
+-- The reply byte.
+abbrev pub reply : Verdict → ℕ
+reply Deny = 0
+reply Allow = 1
+
+-- A policy file is read byte by byte. A newline is 10, `#` is 35 and the digits are 48 to 57.
+
+-- One more digit, if the number still names one of the 42 methods. Digit is only stated
+-- for a digit byte (48..57, as `next` ensures before calling it): below 48 the truncated
+-- subtraction in ℕ would not be the byte-minus-48 the Rust code computes under its contract.
+abbrev pub digit : ℕ → ℕ → Line
+digit number byte =
+  cond (ltb (number * 10 + (byte - 48)) 42) (Number (number * 10 + (byte - 48))) Bad
+
+-- Where the reader stands after one more byte.
+abbrev pub next : Line → ℕ → Line
+next Start byte =
+  cond (eqb byte 10) Start
+    (cond (eqb byte 35) Comment (cond (leb 48 byte && leb byte 57) (digit 0 byte) Bad))
+next (Number number) byte =
+  cond (eqb byte 10) Start (cond (leb 48 byte && leb byte 57) (digit number byte) Bad)
+next Comment byte = cond (eqb byte 10) Start Comment
+next Bad _ = Bad
+
+-- The methods once the current line ends: a number is listed only when it is the whole line.
+abbrev pub close : Line → List ℕ → List ℕ
+close (Number number) methods = methods ++ (number ∷ [])
+close Start methods = methods
+close Comment methods = methods
+close Bad methods = methods
+
+abbrev pub finish : Line → List ℕ → Option (List ℕ)
+finish Bad _ = None
+finish line methods = Some (close line methods)
+
+abbrev pub read : Line → List ℕ → List ℕ → Option (List ℕ)
+read line methods [] = finish line methods
+read line methods (byte ∷ rest) =
+  read (next line byte) (cond (eqb byte 10) (close line methods) methods) rest
+
+-- What a whole policy file lists, or `None` if a line is not understood.
+abbrev pub policy : List ℕ → Option (List ℕ)
+policy text = read Start [] text

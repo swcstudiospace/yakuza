@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The verdict core: may the host have the guest agent run this request?
+//!
+//! The answer is `Allow` only for a well-formed frame that names a method the
+//! policy lists. Everything else is `Deny`: an empty policy, an unknown method,
+//! another version, a short or a long frame. `specs/Lib.antt` states the rule,
+//! and the contracts below prove that the code computes it and never panics.
+//!
+//! Frame, three bytes: the version, then the method's number, most significant
+//! byte first. A method's number is its position, from 0, among the `rpc` lines
+//! of `service AgentService` in `src/libs/protocols/protos/agent.proto`.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// The frame format that this code reads.
+pub const VERSION: u8 = 1;
+
+/// How many methods the agent has. A number at or above it names none.
+pub const METHOD_COUNT: u16 = 42;
+
+#[derive(Clone, Copy)]
+pub enum Verdict {
+    Deny,
+    Allow,
+}
+
+/// The method that a frame asks for, if the frame is well formed.
+pub fn parse(frame: &[u8]) -> Option<u16>
+    ensures { result ≡ specs.request frame.now }
+{
+    if frame.len() != 3 {
+        return None;
+    }
+    if frame[0] != VERSION {
+        return None;
+    }
+    let method = (frame[1] as u16) * 256 + (frame[2] as u16);
+    if method < METHOD_COUNT {
+        Some(method)
+    } else {
+        None
+    }
+}
+
+/// Whether the policy lists a method.
+pub fn lists(policy: &[u16], method: u16) -> bool
+    ensures { result ≡ specs.listed method policy.now }
+{
+    let mut found = false;
+    for &rule in policy {
+        if rule == method {
+            found = true;
+        }
+    }
+    found
+}
+
+/// The verdict for one frame under a policy.
+pub fn decide(policy: &[u16], frame: &[u8]) -> Verdict
+    ensures rule { result ≡ specs.judge policy.now frame.now }
+    ensures closed { policy.now ≡ [] → result ≡ types.Deny }
+{
+    match parse(frame) {
+        Some(method) => {
+            if lists(policy, method) {
+                Verdict::Allow
+            } else {
+                Verdict::Deny
+            }
+        }
+        None => Verdict::Deny,
+    }
+}
+
+/// The reply byte for one frame: 1 allows the request, and anything else does not.
+pub fn answer(policy: &[u16], frame: &[u8]) -> u8
+    ensures { result ≡ specs.reply (specs.judge policy.now frame.now) }
+{
+    match decide(policy, frame) {
+        Verdict::Allow => 1,
+        Verdict::Deny => 0,
+    }
+}
+
+/// Where the policy reader stands in the current line.
+#[derive(Clone, Copy)]
+pub enum Line {
+    Start,
+    Number(u16),
+    Comment,
+    Bad,
+}
+
+/// The number so far with one more digit, if it still names a method.
+fn digit(number: u16, byte: u8) -> Line
+    requires { 48 ≤ byte }
+    ensures { result ≡ specs.digit number byte }
+{
+    let longer = u32::from(number) * 10 + u32::from(byte - b'0');
+    if longer < u32::from(METHOD_COUNT) {
+        Line::Number(longer as u16)
+    } else {
+        Line::Bad
+    }
+}
+
+/// The reader's state after one more byte.
+fn next(line: Line, byte: u8) -> Line
+    ensures { result ≡ specs.next line byte }
+{
+    match line {
+        Line::Start => {
+            if byte == b'\n' {
+                Line::Start
+            } else if byte == b'#' {
+                Line::Comment
+            } else if byte >= b'0' && byte <= b'9' {
+                digit(0, byte)
+            } else {
+                Line::Bad
+            }
+        }
+        Line::Number(number) => {
+            if byte == b'\n' {
+                Line::Start
+            } else if byte >= b'0' && byte <= b'9' {
+                digit(number, byte)
+            } else {
+                Line::Bad
+            }
+        }
+        Line::Comment => {
+            if byte == b'\n' {
+                Line::Start
+            } else {
+                Line::Comment
+            }
+        }
+        Line::Bad => Line::Bad,
+    }
+}
+
+/// The methods that a policy file lists, or `None` if any line of it is not understood.
+///
+/// A line is empty, a comment that starts with `#`, or one method's number in decimal and
+/// nothing else. A caller must refuse a file that is not understood.
+pub fn policy(text: &[u8]) -> Option<Vec<u16>>
+    ensures { result ≡ specs.policy text.now }
+{
+    let mut line = Line::Start;
+    let mut methods = Vec::new();
+    for &byte in text {
+        if byte == b'\n' {
+            if let Line::Number(method) = line {
+                methods.push(method);
+            }
+        }
+        line = next(line, byte);
+    }
+    match line {
+        Line::Number(method) => {
+            methods.push(method);
+            Some(methods)
+        }
+        Line::Start | Line::Comment => Some(methods),
+        Line::Bad => None,
+    }
+}
+
+#[test]
+fn allows_only_a_listed_method() {
+    let policy = [0, 41];
+    assert!(matches!(decide(&policy, &[1, 0, 0]), Verdict::Allow));
+    assert!(matches!(decide(&policy, &[1, 0, 41]), Verdict::Allow));
+    assert!(matches!(decide(&policy, &[1, 0, 1]), Verdict::Deny));
+}
+
+#[test]
+fn an_empty_policy_denies_everything() {
+    assert!(matches!(decide(&[], &[1, 0, 0]), Verdict::Deny));
+}
+
+#[test]
+fn an_unknown_method_is_denied_even_if_listed() {
+    let policy = [42, 65535];
+    assert!(matches!(decide(&policy, &[1, 0, 42]), Verdict::Deny));
+    assert!(matches!(decide(&policy, &[1, 255, 255]), Verdict::Deny));
+}
+
+#[test]
+fn a_malformed_frame_is_denied() {
+    let policy = [0];
+    assert!(matches!(decide(&policy, &[]), Verdict::Deny));
+    assert!(matches!(decide(&policy, &[1, 0]), Verdict::Deny));
+    assert!(matches!(decide(&policy, &[1, 0, 0, 0]), Verdict::Deny));
+    assert!(matches!(decide(&policy, &[2, 0, 0]), Verdict::Deny));
+}
+
+#[test]
+fn replies_one_only_to_allow() {
+    assert!(answer(&[0], &[1, 0, 0]) == 1);
+    assert!(answer(&[0], &[1, 0, 1]) == 0);
+}
+
+#[test]
+fn reads_numbers_between_comments() {
+    let listed = policy(b"# CreateContainer\n0\n\n41\n007").unwrap();
+    assert!(listed.len() == 3 && listed[0] == 0 && listed[1] == 41 && listed[2] == 7);
+    assert!(policy(b"").unwrap().is_empty());
+}
+
+#[test]
+fn refuses_a_line_it_does_not_understand() {
+    assert!(policy(b"42\n").is_none());
+    assert!(policy(b"99999999999999999999\n").is_none());
+    assert!(policy(b"0 \n").is_none());
+    assert!(policy(b"0 # trailing\n").is_none());
+    assert!(policy(b"0\r\n").is_none());
+    assert!(policy(b"-1\n").is_none());
+    assert!(policy(b"0\nallow all\n").is_none());
+}
+
+#[test]
+fn a_trailing_newline_after_a_number_adds_it_once() {
+    let once = policy(b"41\n").unwrap();
+    assert!(once.len() == 1 && once[0] == 41);
+    let twice = policy(b"41\n\n").unwrap();
+    assert!(twice.len() == 1 && twice[0] == 41);
+    assert!(policy(b"42\n").is_none());
+    assert!(policy(b"42\n\n").is_none());
+}
