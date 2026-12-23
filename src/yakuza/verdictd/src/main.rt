@@ -137,19 +137,32 @@ fn private_to_owner(metadata: &fs::Metadata, euid: u32) -> bool {
 /// Mode bits alone do not show them: a 0700 directory with a named-user or named-group ACL
 /// entry (or a mask entry) still passes `private_to_owner`, yet that user or group can
 /// traverse the directory and connect to, or unlink and replace, the socket. Ask `getfacl`
-/// about the opened descriptor (`/proc/self/fd/N` names the same inode that was checked),
-/// and fail closed when it cannot answer: without the `acl` tools this refuses to start
-/// rather than guess from mode bits alone. Default ACL entries count too, since a socket
-/// created here would inherit them, so ask for the access and default ACLs alike (neither
-/// `--access` nor `--default` alone shows both). The tool is named by absolute path, not
-/// via `PATH`, so a planted executable earlier in `PATH` cannot print an empty listing
-/// and wave a directory with extended entries through.
+/// about the opened descriptor, and fail closed when it cannot answer: without the `acl`
+/// tools this refuses to start rather than guess from mode bits alone. Default ACL entries
+/// count too, since a socket created here would inherit them, so ask for the access and
+/// default ACLs alike (neither `--access` nor `--default` alone shows both). The tool is
+/// named by absolute path, not via `PATH`, so a planted executable earlier in `PATH` cannot
+/// print an empty listing and wave a directory with extended entries through.
+///
+/// The descriptor is passed to the child explicitly, as its standard input: `std` dups it
+/// onto the child's fd 0, so in the child `/proc/self/fd/0` names the same inode that was
+/// checked. Naming this process's fd number in the argument would not work: `/proc/self`
+/// in the child is the child, and this process's directory descriptor is close-on-exec, so
+/// it would be closed across `exec` and the child could not open the path at all.
 fn has_extended_acl(directory: &fs::File) -> bool {
-    let path = format!("/proc/self/fd/{}", directory.as_raw_fd());
-    let Ok(output) = process::Command::new("/usr/bin/getfacl")
-        .args(["--absolute-names", &path])
-        .output()
+    let Ok(stdin) = directory.try_clone() else {
+        return true;
+    };
+    let Ok(mut child) = process::Command::new("/usr/bin/getfacl")
+        .args(["--absolute-names", "/proc/self/fd/0"])
+        .stdin(process::Stdio::from(stdin))
+        .stdout(process::Stdio::piped())
+        .stderr(process::Stdio::piped())
+        .spawn()
     else {
+        return true;
+    };
+    let Ok(output) = child.wait_with_output() else {
         return true;
     };
     if !output.status.success() {
