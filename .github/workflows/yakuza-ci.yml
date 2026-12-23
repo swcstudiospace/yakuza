@@ -21,7 +21,8 @@ jobs:
   build-checks:
     uses: ./.github/workflows/build-checks.yaml
     with:
-      instance: ubuntu-24.04 # amd64 only, by design: Yakuza targets x86-64 Linux, as Rattle does
+      # amd64 only, by design: Yakuza targets x86-64 Linux, as Rattle does. CI_RUNNER, while set, is the self-hosted pool.
+      instance: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
 
   govulncheck:
     uses: ./.github/workflows/govulncheck.yaml
@@ -30,7 +31,7 @@ jobs:
     name: Yakuza CI
     needs: [build-checks, govulncheck]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - name: Require every build check to pass
