@@ -201,11 +201,11 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           base="https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_VERSION}&file=manifest.json"
-          curl -fsSL "$base" -o manifest.json
+          curl -fsSL --proto '=https' --proto-redir '=https' "$base" -o manifest.json
           # The download URL comes from the manifest entry carrying the pinned hash,
           # and the downloaded bytes are then checked against that same pin.
           python3 -I - <<'PY'
-          import json, os, sys, urllib.request
+          import json, os, sys
           from pathlib import Path
 
           pinned = os.environ["MUSE_SHA256"].lower()
@@ -235,8 +235,10 @@ jobs:
           # The manifest is not signed: never let it point the download at anything else.
           if not url.startswith("https://lookaside.facebook.com/"):
               sys.exit("::error::muse manifest points the download away from the Muse lookaside host")
-          Path("muse-download").write_bytes(urllib.request.urlopen(url).read())
+          Path("muse-url").write_text(url)
           PY
+          # HTTPS on every hop, redirects included.
+          curl -fsSL --proto '=https' --proto-redir '=https' "$(cat muse-url)" -o muse-download
           sha256sum -c <<< "$MUSE_SHA256  muse-download"
           mkdir -p "$RUNNER_TEMP/bin"
           install -m0755 muse-download "$RUNNER_TEMP/bin/muse"
