@@ -132,6 +132,35 @@ fn private_to_owner(metadata: &fs::Metadata, euid: u32) -> bool {
     metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0 && metadata.uid() == euid
 }
 
+/// Whether the opened directory carries extended POSIX ACL entries.
+///
+/// Mode bits alone do not show them: a 0700 directory with a named-user or named-group ACL
+/// entry (or a mask entry) still passes `private_to_owner`, yet that user or group can
+/// traverse the directory and connect to, or unlink and replace, the socket. Ask `getfacl`
+/// about the opened descriptor (`/proc/self/fd/N` names the same inode that was checked),
+/// and fail closed when it cannot answer: without the `acl` tools this refuses to start
+/// rather than guess from mode bits alone. Default ACL entries count too, since a socket
+/// created here would inherit them.
+fn has_extended_acl(directory: &fs::File) -> bool {
+    let path = format!("/proc/self/fd/{}", directory.as_raw_fd());
+    let Ok(output) = process::Command::new("getfacl")
+        .args(["--access", "--absolute-names", &path])
+        .output()
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+        let entry = line.strip_prefix("default:").unwrap_or(line);
+        let mut fields = entry.split(':');
+        matches!(fields.next(), Some("user" | "group"))
+            && fields.next().is_some_and(|id| !id.is_empty())
+            || entry.starts_with("mask:")
+    })
+}
+
 /// Binds the socket, readable and writable by its owner alone.
 ///
 /// The socket exists for a moment before its mode is set, so bind only in a directory private to
@@ -163,7 +192,7 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
         .read(true)
         .custom_flags(O_NONBLOCK)
         .open(parent)?;
-    if !private_to_owner(&directory.metadata()?, effective_uid()?) {
+    if !private_to_owner(&directory.metadata()?, effective_uid()?) || has_extended_acl(&directory) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "the socket's directory is not private to its owner",
@@ -332,6 +361,26 @@ mod tests {
         assert!(!path.exists());
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_socket_in_a_directory_with_a_named_acl_entry_is_refused() {
+        // Skip (rather than fail) where setfacl or filesystem ACL support is absent: only
+        // the refused case is asserted, and only when the entry was actually applied.
+        let directory = scratch("acl");
+        let other = effective_uid().unwrap().wrapping_add(1);
+        let granted = process::Command::new("setfacl")
+            .args(["-m", &format!("u:{other}:rx"), &directory.to_string_lossy()])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if granted {
+            let path = directory.join("socket");
+            assert!(listen(&path).is_err());
+            assert!(!path.exists());
+        }
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap_or(());
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

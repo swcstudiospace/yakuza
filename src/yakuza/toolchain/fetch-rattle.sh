@@ -33,10 +33,17 @@ commit="$(cat toolchain/RATTLE_COMMIT)"
 # credential helper in .rattle/.git/config) during inspection, running attacker code
 # before verification could fail.
 git_rattle_base() {
-	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-replace-objects --git-dir="$PWD/.rattle/.git" --work-tree="$PWD/.rattle" -c core.bare=false -c core.worktree="$PWD/.rattle" -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.autocrlf=false -c core.sparseCheckout=false -C .rattle "$@"
+	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-replace-objects --git-dir="$PWD/.rattle/.git" --work-tree="$PWD/.rattle" -c core.bare=false -c core.worktree="$PWD/.rattle" -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.autocrlf=false -c core.sparseCheckout=false -c core.attributesFile=/dev/null -c diff.external= -C .rattle "$@"
 }
 git_rattle() {
-	local -a filter_args=()
+	# Enumerating config alone cannot be the whole defence: an attributes file selected by a
+	# planted core.attributesFile (killed above by overriding it to /dev/null, which also
+	# kills the default XDG attributes file), or a driver defined only under a conditional
+	# includeIf that config --list here evaluates differently from status, could select a
+	# driver this scan missed. So enumerate filter, diff and merge drivers alike and override
+	# every one of them; command-line -c outranks every config scope, conditional includes
+	# included, and diff.external is emptied in git_rattle_base too.
+	local -a filter_args=(-c filter.lfs.clean=cat -c filter.lfs.smudge=cat -c filter.lfs.process=cat)
 	local key name
 	while IFS= read -r key; do
 		key=${key%%=*}
@@ -46,6 +53,20 @@ git_rattle() {
 			name=${name%.*}
 			if [ -n "$name" ]; then
 				filter_args+=(-c "filter.$name.clean=cat" -c "filter.$name.smudge=cat" -c "filter.$name.process=cat")
+			fi
+			;;
+		diff.*.textconv | diff.*.command)
+			name=${key#diff.}
+			name=${name%.*}
+			if [ -n "$name" ]; then
+				filter_args+=(-c "diff.$name.textconv=cat" -c "diff.$name.command=")
+			fi
+			;;
+		merge.*.driver | merge.*.recursive)
+			name=${key#merge.}
+			name=${name%.*}
+			if [ -n "$name" ]; then
+				filter_args+=(-c "merge.$name.driver=true" -c "merge.$name.recursive=true")
 			fi
 			;;
 		esac

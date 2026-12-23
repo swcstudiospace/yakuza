@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# The verdict core numbers the agent's methods by their order in agent.proto. This fails when the
-# count there no longer matches, so a new upstream method is noticed before it is silently denied.
+# The verdict core numbers the agent's methods by their order in agent.proto. This fails when
+# either the count there no longer matches, or the ordered names do: policy numbers are pure
+# positions, so a rename, reorder or insert-plus-delete keeping the count at 42 would otherwise
+# silently allow different methods than the policy intends.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 proto=../libs/protocols/protos/agent.proto
@@ -27,6 +29,58 @@ else
 	done <<<"$in_spec_bounds"
 	# Exactly the two expected bound sites, no more and no fewer.
 	[ "$bounds_seen" -eq 2 ] || spec_ok=false
+fi
+# The pinned method list, in agent.proto order: position i here is the policy number for it.
+expected_methods="$(cat <<'EOF'
+CreateContainer
+StartContainer
+RemoveContainer
+ExecProcess
+SignalProcess
+WaitProcess
+UpdateContainer
+UpdateEphemeralMounts
+StatsContainer
+PauseContainer
+ResumeContainer
+RemoveStaleVirtiofsShareMounts
+GetDiagnosticData
+WriteStdin
+ReadStdout
+ReadStderr
+CloseStdin
+TtyWinResize
+UpdateInterface
+UpdateRoutes
+ListInterfaces
+ListRoutes
+AddARPNeighbors
+GetIPTables
+SetIPTables
+GetMetrics
+MemAgentMemcgSet
+MemAgentCompactSet
+CreateSandbox
+DestroySandbox
+OnlineCPUMem
+ReseedRandomDev
+GetGuestDetails
+MemHotplugByProbe
+SetGuestDateTime
+CopyFile
+GetOOMEvent
+AddSwap
+AddSwapPath
+GetVolumeStats
+ResizeVolume
+SetPolicy
+EOF
+)"
+actual_methods="$(sed -n '/^service AgentService {/,/^}/p' "$proto" | sed -nE 's/^[[:space:]]*rpc ([A-Za-z_][A-Za-z0-9_]*)\(.*/\1/p')"
+if [ "$actual_methods" != "$expected_methods" ]; then
+	echo "agent.proto method order no longer matches the pinned list (policy numbers are positions):" >&2
+	diff <(printf '%s\n' "$expected_methods") <(printf '%s\n' "$actual_methods") >&2 || true
+	exit 1
 fi
 if [ "$in_proto" != "$in_code" ] || [ "$in_spec_request" != "$in_proto" ] || [ "$in_spec_digit" != "$in_proto" ] || [ "$spec_ok" != true ]; then
 	echo "agent.proto has $in_proto methods; verdict/src says ${in_code:-none}, verdict/specs request says ${in_spec_request:-none}, digit says ${in_spec_digit:-none}, bounds say ${in_spec_bounds:-none}" >&2

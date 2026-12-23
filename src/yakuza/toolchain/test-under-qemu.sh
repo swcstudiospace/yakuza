@@ -4,8 +4,18 @@
 #   toolchain/test-under-qemu.sh verdict verdict_test
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-package="${1:?package}" name="${2:?rattle_test name}"
-bazel build "//$package:$name"
+if [ "$#" -ne 2 ]; then
+	echo "usage: toolchain/test-under-qemu.sh <package> <rattle_test name>" >&2
+	exit 2
+fi
+package="$1" name="$2"
+# .bazelrc deliberately does not auto-import user.bazelrc (see there); this script is the
+# documented AVX2 workaround, so pass it explicitly, and only when the user put one here.
+bazelrc_args=()
+if [ -f user.bazelrc ]; then
+	bazelrc_args+=(--bazelrc="$PWD/user.bazelrc")
+fi
+bazel "${bazelrc_args[@]}" build "//$package:$name"
 runfiles="$(realpath "bazel-bin/$package/$name.sh.runfiles")"
 out="$(realpath "bazel-bin/$package")"
 wrappers="$(mktemp -d)"

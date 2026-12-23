@@ -54,5 +54,9 @@ toolchain/check-methods.sh         # the method count still matches agent.proto
 
 The compiler and what it builds need an x86-64-v3 processor (AVX2). On a host without it, put a
 `user.bazelrc` here that points `--@rattle//bazel:rattle` at a wrapper running a compiler of the same
-commit under `qemu-x86_64 -cpu max`, and run the tests with
-`toolchain/test-under-qemu.sh verdict verdict_test` (and the same for `verdictd`).
+commit under `qemu-x86_64 -cpu max`, pass it explicitly with `--bazelrc="$PWD/user.bazelrc"` on
+direct `bazel` invocations (`toolchain/test-under-qemu.sh` passes it itself when present), and run
+the tests with `toolchain/test-under-qemu.sh verdict verdict_test` (and the same for `verdictd`).
+`.bazelrc` deliberately does not auto-import it and it is deliberately not gitignored: an
+auto-loaded, invisible rc file planted by an extracted archive would otherwise redirect the
+compiler on the next `bazel` run, exactly as a planted `.rattle` could.
