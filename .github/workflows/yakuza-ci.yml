@@ -22,8 +22,9 @@ jobs:
   build-checks:
     uses: ./.github/workflows/build-checks.yaml
     with:
-      # amd64 only, by design: Yakuza targets x86-64 Linux, as Rattle does. CI_RUNNER, while set, is the self-hosted pool; fork pull requests always stay GitHub-hosted.
-      instance: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
+      # amd64 only, by design: Yakuza targets x86-64 Linux, as Rattle does. Pinned to the image
+      # upstream tests on: under ubuntu-latest (26.04) the root test runs lose the Rust toolchain.
+      instance: ubuntu-24.04
 
   govulncheck:
     uses: ./.github/workflows/govulncheck.yaml
@@ -33,8 +34,9 @@ jobs:
     # Only the runner pool has the Rattle compiler, and fork pull requests never run there, so for
     # them this job is skipped, and the gate refuses a fork that changes the security core.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # Chosen as the other jobs choose it, but this one cannot fall back to a GitHub-hosted image.
-    runs-on: ${{ vars.CI_RUNNER || 'ci-pool' }}
+    # Not CI_RUNNER, which picks GitHub-hosted images for the other jobs: only the pool has the
+    # compiler. RATTLE_RUNNER can name another runner whose image holds it.
+    runs-on: ${{ vars.RATTLE_RUNNER || 'ci-pool' }}
     # A fresh runner also proves Rattle's own libraries.
     timeout-minutes: 60
     permissions:
