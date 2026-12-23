@@ -400,6 +400,34 @@ async fn refuses_a_container_that_reaches_further_into_the_guest() {
             r.storages
                 .push(storage("ephemeral", "tmpfs", "tmpfs", point));
         }),
+        ("the guest's own ipc namespace", |r| {
+            linux(r).Namespaces.retain(|n| n.Type != "ipc");
+        }),
+        ("the guest's own uts namespace", |r| {
+            linux(r).Namespaces.retain(|n| n.Type != "uts");
+        }),
+        ("a root that shares its mounts with the guest", |r| {
+            linux(r).RootfsPropagation = "rshared".into();
+        }),
+        ("a bind mount that remounts", |r| {
+            spec(r).Mounts[4].options.push("remount".into());
+        }),
+        ("a bind mount that lifts a restriction", |r| {
+            spec(r).Mounts[4].options.push("suid".into());
+        }),
+        ("an image over another container's root", |r| {
+            r.storages.push(storage(
+                "image_guest_pull",
+                "overlay",
+                "docker.io/library/busybox:latest",
+                "/run/kata-containers/c2/rootfs",
+            ));
+        }),
+        ("storage over another container's root", |r| {
+            let point = "/run/kata-containers/c2/rootfs";
+            r.storages
+                .push(storage("ephemeral", "tmpfs", "tmpfs", point));
+        }),
         ("an agent device", |r| r.devices.push(Default::default())),
         ("a mount shared between containers", |r| {
             r.shared_mounts.push(Default::default());

@@ -6,7 +6,7 @@
 use async_trait::async_trait;
 #[cfg(feature = "agent-policy")]
 use kata_agent_policy::policy::PolicyCopyFileRequest;
-use pathrs::flags::OpenFlags;
+use pathrs::flags::{OpenFlags, RenameFlags};
 use rustjail::{pipestream::PipeStream, process::StreamType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf};
 use tokio::sync::Mutex;
@@ -2356,6 +2356,14 @@ fn do_copy_file(req: &CopyFileRequest, shared_dir: &PathBuf) -> Result<()> {
             "removing {:?} prefix from {}",
             shared_dir, req.path
         ))?;
+    // A request that names a parent directory asks for somewhere else. Refuse it here, rather than
+    // let the root quietly read it as a path inside the shared directory.
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(anyhow!("{} climbs out of {:?}", req.path, shared_dir));
+    }
 
     // The shared directory might not exist yet, but we need to create it in order to open the root.
     std::fs::create_dir_all(shared_dir)?;
@@ -2444,12 +2452,15 @@ fn do_copy_file(req: &CopyFileRequest, shared_dir: &PathBuf) -> Result<()> {
         // handle to the created inode. Best we can do is to resolve it again under the root and
         // hope that its still the same inode, but at least we guarantee that we're changing
         // ownership only within the shared directory.
+        // The link is looked up under the root first: a plain path would follow any link among its
+        // parents out of the shared directory.
+        let link = root.resolve_nofollow(path).context("resolve symlink")?;
         nix::unistd::fchownat(
-            root,
-            path,
+            &link,
+            "",
             Some(Uid::from_raw(req.uid as u32)),
             Some(Gid::from_raw(req.gid as u32)),
-            nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+            nix::fcntl::AtFlags::AT_EMPTY_PATH,
         )
         .context("fchownat")?;
 
@@ -2496,7 +2507,9 @@ fn do_copy_file(req: &CopyFileRequest, shared_dir: &PathBuf) -> Result<()> {
     )
     .context("fchown")?;
 
-    nix::fcntl::renameat(&root, &tmpfile, &root, path).context("renameat")?;
+    // Rename under the root too, so that a link among the parents cannot lead outside it.
+    root.rename(&tmpfile, path, RenameFlags::empty())
+        .context("rename")?;
 
     Ok(())
 }
@@ -4455,6 +4468,50 @@ COMMIT
                 panic!("{}: unexpected do_copy_file result: {:?}", tc.name, res)
             }
             (tc.assertions)(&base).context(tc.name).unwrap()
+        }
+    }
+
+    // A workload can leave links in the directory it shares with the host. Nothing copied there may
+    // reach through one to the rest of the guest.
+    #[test]
+    fn test_do_copy_file_stays_under_a_linked_parent() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp_dir = tempdir().expect("creating temp dir failed");
+        let shared = temp_dir.path().join("shared");
+        let outside = temp_dir.path().join("outside");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("name"), "kept").unwrap();
+        fs::write(outside.join("name.tmp"), "planted").unwrap();
+        std::os::unix::fs::symlink(&outside, shared.join("link")).unwrap();
+        // The host can make the directory that the link names when read under the shared one, so
+        // that the lookups made there succeed.
+        fs::create_dir_all(shared.join(outside.strip_prefix("/").unwrap())).unwrap();
+
+        let owner = fs::metadata(outside.join("name")).unwrap().uid();
+        // Another owner where the test may set one, so that a change of owner would show.
+        let uid = if unistd::geteuid().is_root() {
+            1000
+        } else {
+            owner
+        };
+        let path: String = shared.join("link/name").to_string_lossy().into();
+
+        for (mode, data) in [(libc::S_IFREG | 0o644, "new"), (libc::S_IFLNK, "target")] {
+            let request = CopyFileRequest {
+                path: path.clone(),
+                file_mode: mode,
+                file_size: data.len() as i64,
+                data: data.into(),
+                uid: uid as i32,
+                gid: unistd::getgid().as_raw() as i32,
+                ..Default::default()
+            };
+            do_copy_file(&request, &shared).unwrap();
+
+            assert_eq!(fs::read_to_string(outside.join("name")).unwrap(), "kept");
+            assert_eq!(fs::metadata(outside.join("name")).unwrap().uid(), owner);
         }
     }
 

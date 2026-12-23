@@ -121,8 +121,6 @@ local_volume := `^/run/kata-containers/shared/containers/[A-Za-z0-9_.]+/rootfs/l
 # therefore never stand where a container's root is looked for.
 plain_id := `^[A-Za-z0-9_][A-Za-z0-9_.]*$`
 
-image_root := `^/run/kata-containers/[A-Za-z0-9_][A-Za-z0-9_.]*/rootfs$`
-
 # What the runtime gives an unprivileged container.
 default_capabilities := {
 	"CAP_AUDIT_WRITE",
@@ -190,8 +188,6 @@ mount_place(path) if entry(path)
 
 mount_place(path) if local_dir(path)
 
-mount_place(path) if regex.match(image_root, path)
-
 no_rebinding(options) if {
 	not "bind" in options
 	not "rbind" in options
@@ -236,21 +232,31 @@ storage_kind(storage) if {
 	bind_source(storage.source)
 }
 
-# An image the guest pulls for itself is called an overlay, and names no directories.
-storage_kind(storage) if {
-	storage.driver == "image_guest_pull"
-	storage.fstype == "overlay"
-	plain_options(storage.options)
-}
-
 names_directory(option) if contains(option, "dir=")
+
+no_directories(options) if {
+	every option in options {
+		not names_directory(option)
+	}
+}
 
 storage_ok(storage) if {
 	mount_place(storage.mount_point)
-	every option in storage.options {
-		not names_directory(option)
-	}
+	no_directories(storage.options)
 	storage_kind(storage)
+}
+
+container_storage_ok(storage, _) if storage_ok(storage)
+
+# An image the guest pulls for itself is called an overlay, names no directories, and becomes the
+# root of the container that asks for it and of no other.
+container_storage_ok(storage, id) if {
+	storage.driver == "image_guest_pull"
+	storage.fstype == "overlay"
+	plain_options(storage.options)
+	no_directories(storage.options)
+	regex.match(plain_id, id)
+	storage.mount_point == concat("", [guest_dir, id, "/rootfs"])
 }
 
 CreateSandboxRequest if {
@@ -271,7 +277,7 @@ CreateContainerRequest if {
 	count(input.devices) == 0
 	count(input.shared_mounts) == 0
 	every storage in input.storages {
-		storage_ok(storage)
+		container_storage_ok(storage, input.container_id)
 	}
 	oci := input.OCI
 	no_hooks(oci.Hooks)
@@ -308,10 +314,31 @@ shares_back(options) if "shared" in options
 
 shares_back(options) if "rshared" in options
 
+# A bind mount may say how it is bound, not move or remount what is there.
+bind_options := {
+	"bind",
+	"rbind",
+	"ro",
+	"rw",
+	"private",
+	"rprivate",
+	"slave",
+	"rslave",
+	"nosuid",
+	"nodev",
+	"noexec",
+	"relatime",
+	"noatime",
+	"nodiratime",
+	"strictatime",
+}
+
 mount_ok(mount) if {
 	is_bind(mount.type_, mount.options)
 	bind_source(mount.source)
-	not shares_back(mount.options)
+	every option in mount.options {
+		option in bind_options
+	}
 }
 
 mount_ok(mount) if {
@@ -339,6 +366,7 @@ unprivileged(oci) if {
 		}
 	}
 	own_namespaces(oci.Linux.Namespaces)
+	oci.Linux.RootfsPropagation in private_propagation
 	count(oci.Linux.Devices) == 0
 	no_wide_devices(oci.Linux.Resources)
 	every path in read_only_paths {
@@ -352,13 +380,24 @@ unprivileged(oci) if {
 	}
 }
 
-# Its own mount namespace, and none that it joins by path.
+# A root that shares its mounts would hand every mount made in it back to the guest.
+private_propagation := {"", "private", "rprivate", "slave", "rslave"}
+
+# Its own mount namespace and the pod's ipc and uts ones, and none that the host names by path. The
+# agent sets the ipc and uts paths itself, and gives every container a pid namespace; without an ipc
+# or uts entry a container would stay in the guest's own.
 own_namespaces(namespaces) if {
-	some namespace in namespaces
-	namespace.Type == "mount"
-	every other in namespaces {
-		other.Path == ""
+	has_namespace(namespaces, "mount")
+	has_namespace(namespaces, "ipc")
+	has_namespace(namespaces, "uts")
+	every namespace in namespaces {
+		namespace.Path == ""
 	}
+}
+
+has_namespace(namespaces, kind) if {
+	some namespace in namespaces
+	namespace.Type == kind
 }
 
 namespaced(name) if {
