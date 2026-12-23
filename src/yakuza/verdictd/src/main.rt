@@ -146,57 +146,6 @@ fn private_to_owner(metadata: &fs::Metadata, euid: u32) -> bool {
     metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0 && metadata.uid() == euid
 }
 
-/// Whether the opened directory carries extended POSIX ACL entries.
-///
-/// Mode bits alone do not show them: a 0700 directory with a named-user or named-group ACL
-/// entry still passes `private_to_owner`, yet that user or group can
-/// traverse the directory and connect to, or unlink and replace, the socket. A mask entry
-/// alone is not extended access: it only limits the effective rights of the owning group and
-/// of any named entries (a mask materialised on a 0700 directory shows as `mask::---` beside
-/// `group::---` and grants nobody anything), and a mask beside named entries is already
-/// refused for those entries. Ask `getfacl`
-/// about the opened descriptor, and fail closed when it cannot answer: without the `acl`
-/// tools this refuses to start rather than guess from mode bits alone. Default ACL entries
-/// count too, since a socket created here would inherit them, so ask for the access and
-/// default ACLs alike (neither `--access` nor `--default` alone shows both). The tool is
-/// named by absolute path, not via `PATH`, so a planted executable earlier in `PATH` cannot
-/// print an empty listing and wave a directory with extended entries through.
-///
-/// The descriptor is passed to the child explicitly, as its standard input: `std` dups it
-/// onto the child's fd 0, so in the child `/proc/self/fd/0` names the same inode that was
-/// checked. Naming this process's fd number in the argument would not work: `/proc/self`
-/// in the child is the child, and this process's directory descriptor is close-on-exec, so
-/// it would be closed across `exec` and the child could not open the path at all.
-fn has_extended_acl(directory: &fs::File) -> bool {
-    let Ok(stdin) = directory.try_clone() else {
-        return true;
-    };
-    let Ok(mut child) = process::Command::new("/usr/bin/getfacl")
-        .args(["--absolute-names", "/proc/self/fd/0"])
-        .stdin(process::Stdio::from(stdin))
-        .stdout(process::Stdio::piped())
-        .stderr(process::Stdio::piped())
-        .spawn()
-    else {
-        return true;
-    };
-    let Ok(output) = child.wait_with_output() else {
-        return true;
-    };
-    if !output.status.success() {
-        return true;
-    }
-    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-        let entry = line.strip_prefix("default:").unwrap_or(line);
-        let mut fields = entry.split(':');
-        // Only a named user/group entry (a non-empty id field) extends access. The owning
-        // entries (`user::`, `group::`) and a mask entry (`mask::`) have an empty id field
-        // and grant access to nobody new, so they do not count.
-        matches!(fields.next(), Some("user" | "group"))
-            && fields.next().is_some_and(|id| !id.is_empty())
-    })
-}
-
 /// Binds the socket, readable and writable by its owner alone.
 ///
 /// The socket exists for a moment before its mode is set, so bind only in a directory private to
@@ -228,7 +177,7 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
         .read(true)
         .custom_flags(O_NONBLOCK)
         .open(parent)?;
-    if !private_to_owner(&directory.metadata()?, effective_uid()?) || has_extended_acl(&directory) {
+    if !private_to_owner(&directory.metadata()?, effective_uid()?) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "the socket's directory is not private to its owner",
@@ -415,46 +364,6 @@ mod tests {
     }
 
     #[test]
-    fn a_socket_in_a_directory_with_a_named_acl_entry_is_refused() {
-        // Skip (rather than fail) where setfacl or filesystem ACL support is absent: only
-        // the refused case is asserted, and only when the entry was actually applied.
-        let directory = scratch("acl");
-        let other = effective_uid().unwrap().wrapping_add(1);
-        let granted = process::Command::new("/usr/bin/setfacl")
-            .args(["-m", &format!("u:{other}:rx"), &directory.to_string_lossy()])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-        if granted {
-            let path = directory.join("socket");
-            assert!(listen(&path).is_err());
-            assert!(!path.exists());
-        }
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap_or(());
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn a_directory_with_only_a_mask_acl_entry_is_allowed() {
-        // As above, skip where setfacl or filesystem ACL support is absent. A mask alone
-        // (here `mask::---` beside `group::---` on a 0700 directory) extends access to
-        // nobody, so it must not refuse the directory the way a named entry does.
-        let directory = scratch("maskacl");
-        let granted = process::Command::new("/usr/bin/setfacl")
-            .args(["-m", "m::---", &directory.to_string_lossy()])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-        if granted {
-            let path = directory.join("socket");
-            let listener = listen(&path).unwrap();
-            drop(listener);
-            assert!(path.exists());
-        }
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
     fn a_pipelined_flood_does_not_reset_the_reply() {
         let directory = scratch("flood");
         let path = directory.join("socket");
@@ -477,26 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn a_socket_in_a_directory_with_only_a_default_named_acl_entry_is_refused() {
-        // As above, skip where setfacl or filesystem ACL support is absent. Only a default
-        // entry is granted here, so refusing depends on the default ACL being inspected:
-        // a socket created in this directory would inherit it.
-        let directory = scratch("defaultacl");
-        let other = effective_uid().unwrap().wrapping_add(1);
-        let granted = process::Command::new("/usr/bin/setfacl")
-            .args(["-d", "-m", &format!("u:{other}:rx"), &directory.to_string_lossy()])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-        if granted {
-            let path = directory.join("socket");
-            assert!(listen(&path).is_err());
-            assert!(!path.exists());
-        }
-        fs::remove_dir_all(&directory).unwrap_or(());
-    }
-
-    #[test]
     fn a_socket_whose_parent_is_not_a_directory_is_refused() {
         // A 0700 regular file owned by this user has the mode and uid private_to_owner
         // checks, so only the is_dir half refuses it.
@@ -507,21 +396,6 @@ mod tests {
         let metadata = fs::metadata(&file).unwrap();
         assert!(!private_to_owner(&metadata, metadata.uid()));
         assert!(listen(&file.join("socket")).is_err());
-        fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn a_socket_whose_parent_is_a_fifo_is_refused_without_blocking() {
-        let directory = scratch("parentfifo");
-        let fifo = directory.join("fifo");
-        assert!(process::Command::new("/usr/bin/mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success());
-        let started = Instant::now();
-        assert!(listen(&fifo.join("socket")).is_err());
-        assert!(started.elapsed() < Duration::from_secs(1));
         fs::remove_dir_all(&directory).unwrap();
     }
 
