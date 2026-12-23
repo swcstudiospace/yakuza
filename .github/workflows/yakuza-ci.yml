@@ -61,7 +61,13 @@ jobs:
       - name: Use the runner image's Rattle compiler
         run: |
           set -euo pipefail
-          compiler="/opt/rattle/$(cat toolchain/RATTLE_COMMIT)/rattle"
+          commit="$(cat toolchain/RATTLE_COMMIT)"
+          # It becomes part of a path, so it must be a commit hash and nothing else.
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::toolchain/RATTLE_COMMIT is not a commit hash"
+            exit 1
+          fi
+          compiler="/opt/rattle/$commit/rattle"
           if [[ ! -x "$compiler" ]]; then
             echo "::error::No Rattle compiler at $compiler in this runner's image"
             exit 1
@@ -89,19 +95,25 @@ jobs:
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$BUILD" = success
-          test "$VULNS" = success
-          [[ "$RATTLE" != success ]] || exit 0
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$BUILD" == success ]] || fail "The build checks did not pass: $BUILD"
+          [[ "$VULNS" == success ]] || fail "The vulnerability check did not pass: $VULNS"
+          if [[ "$RATTLE" == success ]]; then
+            exit 0
+          fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.
-          test "$FORK" = true
-          test "$RATTLE" = skipped
+          [[ "$FORK" == true && "$RATTLE" == skipped ]] || fail "The Rattle job did not pass: $RATTLE"
           # The files API lists at most 3000 files, so a larger change cannot be shown to be safe.
-          test "$CHANGED" -le 3000
+          [[ "$CHANGED" -le 3000 ]] || fail "Too many changed files to check"
+          # The list is of the pull request as it is now, so it must still be at the commit under test.
+          head_now() { gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha; }
+          [[ "$(head_now)" == "$HEAD_SHA" ]] || fail "The pull request moved; its new commit needs its own run"
           files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"
+          [[ "$(head_now)" == "$HEAD_SHA" ]] || fail "The pull request moved; its new commit needs its own run"
           if grep -qE '^(src/yakuza/|src/libs/protocols/protos/agent\.proto$)' <<<"$files"; then
-            echo "::error::A fork cannot change the security core, because Rattle does not run for it. A maintainer can bring the change in on a branch here."
-            exit 1
+            fail "A fork cannot change the security core, because Rattle does not run for it. A maintainer can bring the change in on a branch here."
           fi
