@@ -2,31 +2,43 @@
 //
 //! Asks the Yakuza verdict server before any `AgentService` request runs.
 //!
-//! The decision is made by `verdictd` (see `src/yakuza/README.md`); this module only carries the
-//! question and the answer. It fails closed: a request runs only when a server running as the
-//! agent's own user replies with the single byte 1 and then ends the connection, within
-//! [`EXCHANGE_TIMEOUT`].
+//! Two checks stand in front of a request. `verdictd` (see `src/yakuza/README.md`) decides which
+//! kinds of request may run; this module carries that question and its answer. What a request asks
+//! for is checked by the agent's policy engine, which the cargo feature `yakuza-verdict` turns on
+//! (`agent-policy`), and which is only as strict as the policy it is given.
 //!
-//! The socket path and the gate itself are fixed at build time (cargo feature `yakuza-verdict`).
-//! Neither can be changed by the host, which the gate does not trust.
+//! The agent starts the server itself and talks to it over a socket pair, so there is no path that
+//! another process could bind, replace or race. It fails closed: a request runs only on the reply
+//! byte 1, and after a broken or late exchange the channel is dropped and every later request is
+//! denied. The server's path, its policy and the gate itself are fixed at build time, so the host,
+//! which the gate does not trust, cannot change them.
+//!
+//! Not covered: a process running as root inside the guest can still tamper with the agent or the
+//! server in memory, or replace the server before the agent starts it.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use slog::{error, warn};
+use slog::error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::sync::Mutex;
 use ttrpc::r#async::{MethodHandler, Service, TtrpcContext};
 use ttrpc::{Code, Request, Response};
 
-/// Where `verdictd` listens inside the guest. Its directory must be private to root.
-pub const SOCKET: &str = "/run/yakuza/verdictd.sock";
+/// The verdict server inside the guest.
+pub const SERVER: &str = "/usr/bin/yakuza-verdictd";
 
-/// The longest one question may take. The server answers one connection at a time, so this covers
-/// waiting for its turn as well as the exchange itself.
+/// The server's policy inside the guest.
+pub const POLICY: &str = "/etc/yakuza/policy";
+
+/// The longest one question may take, including the wait for its turn.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The frame version that `verdictd` reads.
@@ -48,49 +60,91 @@ fn method_names(proto: &str) -> impl Iterator<Item = &str> {
         .map(str::trim)
 }
 
-/// A client of the verdict server.
+/// The channel to the verdict server.
 #[derive(Debug)]
 struct Verdicts {
-    socket: PathBuf,
+    /// `None` once there is no server, or once the channel can no longer be trusted.
+    channel: Mutex<Option<UnixStream>>,
     timeout: Duration,
-    /// The user the server must run as. Whatever else listens on the path is not asked.
-    server_uid: u32,
 }
 
 impl Verdicts {
-    /// Whether the server allows the method with this number. Every failure is a denial.
-    async fn allows(&self, method: u16) -> bool {
-        match tokio::time::timeout(self.timeout, self.exchange(method)).await {
-            Ok(Ok(allowed)) => allowed,
-            Ok(Err(error)) => {
-                warn!(slog_scope::logger(), "could not ask the verdict server";
-                    "method" => method, "error" => error.to_string());
-                false
-            }
-            Err(_) => {
-                warn!(slog_scope::logger(), "verdict server did not answer in time";
-                    "method" => method);
-                false
-            }
+    fn new(channel: Option<UnixStream>, timeout: Duration) -> Self {
+        Verdicts {
+            channel: Mutex::new(channel),
+            timeout,
         }
     }
 
-    async fn exchange(&self, method: u16) -> std::io::Result<bool> {
-        let mut stream = UnixStream::connect(&self.socket).await?;
-        if stream.peer_cred()?.uid() != self.server_uid {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "the verdict server runs as another user",
-            ));
-        }
-        let [high, low] = method.to_be_bytes();
-        stream.write_all(&[VERSION, high, low]).await?;
-        stream.shutdown().await?;
-        // Two bytes of room, so that a longer answer is seen as longer and denied.
-        let mut answer = Vec::with_capacity(2);
-        stream.take(2).read_to_end(&mut answer).await?;
-        Ok(answer == [1])
+    /// Whether the server allows the method with this number. Every failure is a denial.
+    async fn allows(self: Arc<Self>, method: u16) -> bool {
+        // A task of its own, so that a caller that gives up cannot leave a question half asked.
+        tokio::spawn(async move { self.ask(method).await })
+            .await
+            .unwrap_or(false)
     }
+
+    async fn ask(&self, method: u16) -> bool {
+        let mut channel = self.channel.lock().await;
+        // Taken out, and put back only after a sound exchange: a late or stray reply must never
+        // be read as the answer to a later question.
+        let Some(mut stream) = channel.take() else {
+            return false;
+        };
+        let failure = match tokio::time::timeout(self.timeout, exchange(&mut stream, method)).await
+        {
+            Ok(Ok(reply @ (0 | 1))) => {
+                *channel = Some(stream);
+                return reply == 1;
+            }
+            Ok(Ok(reply)) => format!("unknown reply {reply}"),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "no answer in time".to_string(),
+        };
+        error!(slog_scope::logger(), "lost the verdict server; every request is now denied";
+            "method" => method, "error" => failure);
+        false
+    }
+}
+
+/// Sends one question and reads its one-byte reply.
+async fn exchange(stream: &mut UnixStream, method: u16) -> io::Result<u8> {
+    nothing_waiting(stream)?;
+    let [high, low] = method.to_be_bytes();
+    stream.write_all(&[VERSION, high, low]).await?;
+    let reply = stream.read_u8().await?;
+    nothing_waiting(stream)?;
+    Ok(reply)
+}
+
+/// Fails if the server has closed the channel, or has sent anything that was not asked for.
+fn nothing_waiting(stream: &UnixStream) -> io::Result<()> {
+    match stream.try_read(&mut [0]) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Err(error) => Err(error),
+        Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the verdict server sent more than its reply",
+        )),
+    }
+}
+
+/// Starts the verdict server with one end of a socket pair as its input and output, and returns
+/// the other end.
+fn start_server(server: &Path, policy: &Path) -> io::Result<UnixStream> {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+    let replies = theirs.try_clone()?;
+    // The agent's SIGCHLD handler reaps every child, this one included.
+    #[allow(clippy::zombie_processes)]
+    Command::new(server)
+        .arg(policy)
+        .env_clear()
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .stdout(Stdio::from(OwnedFd::from(replies)))
+        .spawn()?;
+    ours.set_nonblocking(true)?;
+    UnixStream::from_std(ours)
 }
 
 /// A method handler that runs its inner handler only when the verdict server allows it.
@@ -106,7 +160,7 @@ struct Gated {
 impl MethodHandler for Gated {
     async fn handler(&self, ctx: TtrpcContext, req: Request) -> ttrpc::Result<Response> {
         match self.number {
-            Some(number) if self.verdicts.allows(number).await => {
+            Some(number) if Arc::clone(&self.verdicts).allows(number).await => {
                 self.inner.handler(ctx, req).await
             }
             _ => {
@@ -130,22 +184,22 @@ impl MethodHandler for Gated {
 /// Services are not picked by name, so a renamed one cannot go unchecked: a method that
 /// `agent.proto` does not list is denied. Streaming methods have no gate, so any that a service
 /// gains are removed rather than served unchecked.
+///
+/// Starts the verdict server, so call it from a Tokio runtime, and before serving any request.
 pub fn gate(services: HashMap<String, Service>) -> HashMap<String, Service> {
-    gate_with(
-        services,
-        Verdicts {
-            socket: PathBuf::from(SOCKET),
-            timeout: EXCHANGE_TIMEOUT,
-            server_uid: nix::unistd::geteuid().as_raw(),
-        },
-    )
+    let channel = start_server(Path::new(SERVER), Path::new(POLICY))
+        .map_err(|error| {
+            error!(slog_scope::logger(), "could not start the verdict server; every request is denied";
+                "error" => error.to_string());
+        })
+        .ok();
+    gate_with(services, Arc::new(Verdicts::new(channel, EXCHANGE_TIMEOUT)))
 }
 
 fn gate_with(
     mut services: HashMap<String, Service>,
-    verdicts: Verdicts,
+    verdicts: Arc<Verdicts>,
 ) -> HashMap<String, Service> {
-    let verdicts = Arc::new(verdicts);
     let numbers: HashMap<&str, u16> = method_names(AGENT_PROTO).zip(0u16..).collect();
 
     for service in services.values_mut() {
@@ -173,33 +227,33 @@ mod tests {
     use protocols::agent_ttrpc_async;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::net::UnixListener;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::mpsc;
     use ttrpc::MessageHeader;
 
     const AGENT_SERVICE: &str = "grpc.AgentService";
 
-    /// Answers one connection with `reply` and hands back the bytes the client sent.
-    fn serve_once(socket: &Path, reply: &'static [u8]) -> oneshot::Receiver<Vec<u8>> {
-        let listener = UnixListener::bind(socket).unwrap();
-        let (sent, received) = oneshot::channel();
+    /// A server that gives one reply to each question in turn, then stays silent with the channel
+    /// open. Also hands back each question as it was read.
+    fn server(replies: &'static [&'static [u8]]) -> (Arc<Verdicts>, Questions) {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let (asked, questions) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut frame = Vec::new();
-            stream.read_to_end(&mut frame).await.unwrap();
-            // A client that refuses the server has already gone.
-            let _ = stream.write_all(reply).await;
-            let _ = sent.send(frame);
+            let mut replies = replies.iter();
+            let mut frame = [0; 3];
+            while server.read_exact(&mut frame).await.is_ok() {
+                let _ = asked.send(frame);
+                if let Some(reply) = replies.next() {
+                    server.write_all(reply).await.unwrap();
+                }
+            }
         });
-        received
+        (verdicts(Some(client)), questions)
     }
 
-    fn verdicts(socket: &Path) -> Verdicts {
-        Verdicts {
-            socket: socket.to_owned(),
-            timeout: Duration::from_millis(500),
-            server_uid: nix::unistd::geteuid().as_raw(),
-        }
+    type Questions = mpsc::UnboundedReceiver<[u8; 3]>;
+
+    fn verdicts(channel: Option<UnixStream>) -> Arc<Verdicts> {
+        Arc::new(Verdicts::new(channel, Duration::from_millis(500)))
     }
 
     const METHODS: [&str; 42] = [
@@ -257,55 +311,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn allows_only_a_reply_of_exactly_one() {
-        let replies: [(&'static [u8], bool); 5] = [
-            (&[1], true),
-            (&[0], false),
-            (&[2], false),
-            (&[1, 0], false),
-            (&[], false),
-        ];
-        for (reply, expected) in replies {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("verdictd.sock");
-            let received = serve_once(&socket, reply);
+    async fn allows_on_one_and_denies_on_zero_over_one_channel() {
+        let (verdicts, mut questions) = server(&[&[1], &[0], &[1]]);
 
-            assert_eq!(
-                verdicts(&socket).allows(0x0102).await,
-                expected,
-                "{reply:?}"
-            );
-            assert_eq!(received.await.unwrap(), [VERSION, 0x01, 0x02]);
+        assert!(Arc::clone(&verdicts).allows(0x0102).await);
+        assert!(!Arc::clone(&verdicts).allows(3).await);
+        assert!(Arc::clone(&verdicts).allows(4).await);
+        for expected in [[VERSION, 1, 2], [VERSION, 0, 3], [VERSION, 0, 4]] {
+            assert_eq!(questions.recv().await.unwrap(), expected);
         }
     }
 
     #[tokio::test]
-    async fn denies_a_server_that_runs_as_another_user() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("verdictd.sock");
-        let received = serve_once(&socket, &[1]);
-        let mut verdicts = verdicts(&socket);
-        verdicts.server_uid = verdicts.server_uid.wrapping_add(1);
+    async fn any_other_reply_closes_the_channel_for_good() {
+        let broken: [&'static [&'static [u8]]; 3] =
+            [&[&[2], &[1]], &[&[1, 0], &[1]], &[&[0, 1], &[1]]];
+        for replies in broken {
+            let (verdicts, _questions) = server(replies);
 
-        assert!(!verdicts.allows(0).await);
-        assert!(received.await.unwrap().is_empty());
+            assert!(!Arc::clone(&verdicts).allows(0).await, "{:?}", replies);
+            assert!(!Arc::clone(&verdicts).allows(0).await, "{:?}", replies);
+        }
     }
 
     #[tokio::test]
-    async fn denies_when_no_server_listens() {
-        let dir = tempfile::tempdir().unwrap();
+    async fn a_late_reply_cannot_answer_a_later_question() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let verdicts = verdicts(Some(client));
 
-        assert!(!verdicts(&dir.path().join("missing.sock")).allows(0).await);
+        assert!(!Arc::clone(&verdicts).allows(0).await);
+        // The reply to the first question arrives now. Nothing may take it for the next one.
+        let _ = server.write_all(&[1]).await;
+        assert!(!Arc::clone(&verdicts).allows(1).await);
     }
 
     #[tokio::test]
-    async fn denies_when_the_server_does_not_answer() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("verdictd.sock");
-        // Bound but never accepted: the connection opens and nothing comes back.
-        let _listener = UnixListener::bind(&socket).unwrap();
+    async fn a_caller_that_gives_up_leaves_the_channel_sound() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let verdicts = verdicts(Some(client));
+        let caller = tokio::spawn(Arc::clone(&verdicts).allows(0));
+        let mut frame = [0; 3];
+        server.read_exact(&mut frame).await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        server.write_all(&[0]).await.unwrap();
 
-        assert!(!verdicts(&socket).allows(0).await);
+        let next = tokio::spawn(Arc::clone(&verdicts).allows(1));
+        server.read_exact(&mut frame).await.unwrap();
+        server.write_all(&[1]).await.unwrap();
+
+        assert!(next.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn denies_when_the_server_has_gone_or_never_started() {
+        let (client, server) = UnixStream::pair().unwrap();
+        drop(server);
+
+        assert!(!verdicts(Some(client)).allows(0).await);
+        assert!(!verdicts(None).allows(0).await);
+    }
+
+    #[tokio::test]
+    async fn talks_to_the_server_it_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        // A shell stands in for verdictd: it takes the policy path as its script.
+        let script = dir.path().join("server.sh");
+        std::fs::write(
+            &script,
+            "/usr/bin/head -c 3 >/dev/null; printf '\\001'\n\
+             /usr/bin/head -c 3 >/dev/null; printf '\\000'\n",
+        )
+        .unwrap();
+        let channel = start_server(Path::new("/bin/sh"), &script).unwrap();
+        let verdicts = Arc::new(Verdicts::new(Some(channel), Duration::from_secs(5)));
+
+        assert!(Arc::clone(&verdicts).allows(0).await);
+        assert!(!Arc::clone(&verdicts).allows(1).await);
     }
 
     struct Counted(Arc<AtomicUsize>);
@@ -326,14 +408,16 @@ mod tests {
         }
     }
 
-    async fn call(name: &str, reply: &'static [u8]) -> (usize, Response) {
+    async fn call(name: &str, reply: &'static [&'static [u8]]) -> (usize, Response) {
         call_on(AGENT_SERVICE, name, reply).await
     }
 
-    async fn call_on(service: &str, name: &str, reply: &'static [u8]) -> (usize, Response) {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("verdictd.sock");
-        let _received = serve_once(&socket, reply);
+    async fn call_on(
+        service: &str,
+        name: &str,
+        reply: &'static [&'static [u8]],
+    ) -> (usize, Response) {
+        let (verdicts, _questions) = server(reply);
         let calls = Arc::new(AtomicUsize::new(0));
         let mut methods: HashMap<String, Box<dyn MethodHandler + Send + Sync>> = HashMap::new();
         methods.insert(name.to_string(), Box::new(Counted(Arc::clone(&calls))));
@@ -345,7 +429,7 @@ mod tests {
             },
         )]);
 
-        let gated = gate_with(services, verdicts(&socket));
+        let gated = gate_with(services, verdicts);
         let response = gated[service].methods[name]
             .handler(context(), Request::new())
             .await
@@ -356,14 +440,14 @@ mod tests {
 
     #[tokio::test]
     async fn runs_the_handler_of_an_allowed_method() {
-        let (calls, _) = call("CreateContainer", &[1]).await;
+        let (calls, _) = call("CreateContainer", &[&[1]]).await;
 
         assert_eq!(calls, 1);
     }
 
     #[tokio::test]
     async fn answers_permission_denied_without_running_a_denied_method() {
-        let (calls, response) = call("CreateContainer", &[0]).await;
+        let (calls, response) = call("CreateContainer", &[&[0]]).await;
 
         assert_eq!(calls, 0);
         assert_eq!(response.status().code(), Code::PERMISSION_DENIED);
@@ -371,7 +455,7 @@ mod tests {
 
     #[tokio::test]
     async fn denies_a_method_the_protocol_does_not_list() {
-        let (calls, response) = call("RunAnything", &[1]).await;
+        let (calls, response) = call("RunAnything", &[&[1]]).await;
 
         assert_eq!(calls, 0);
         assert_eq!(response.status().code(), Code::PERMISSION_DENIED);
@@ -379,7 +463,7 @@ mod tests {
 
     #[tokio::test]
     async fn gates_a_service_whatever_its_name() {
-        let (calls, response) = call_on("grpc.Renamed", "CreateContainer", &[0]).await;
+        let (calls, response) = call_on("grpc.Renamed", "CreateContainer", &[&[0]]).await;
 
         assert_eq!(calls, 0);
         assert_eq!(response.status().code(), Code::PERMISSION_DENIED);
@@ -391,31 +475,16 @@ mod tests {
     #[async_trait]
     impl agent_ttrpc_async::AgentService for Unimplemented {}
 
-    /// Denies every question and records each one, for as long as the test runs.
-    fn deny_all(socket: &Path) -> mpsc::UnboundedReceiver<Vec<u8>> {
-        let listener = UnixListener::bind(socket).unwrap();
-        let (sent, received) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut frame = Vec::new();
-                stream.read_to_end(&mut frame).await.unwrap();
-                let _ = stream.write_all(&[0]).await;
-                let _ = sent.send(frame);
-            }
-        });
-        received
-    }
-
     // The other tests build services by hand. This one holds the gate to the generated code, so
     // that a change in how it names methods cannot go unnoticed.
     #[tokio::test]
     async fn asks_about_every_method_of_the_real_service_by_its_number() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("verdictd.sock");
-        let mut questions = deny_all(&socket);
+        const DENY: &[u8] = &[0];
+        static DENY_ALL: [&[u8]; METHODS.len()] = [DENY; METHODS.len()];
+        let (verdicts, mut questions) = server(&DENY_ALL);
         let services = agent_ttrpc_async::create_agent_service(Arc::new(Unimplemented));
 
-        let gated = gate_with(services, verdicts(&socket));
+        let gated = gate_with(services, verdicts);
         let service = &gated[AGENT_SERVICE];
 
         assert_eq!(service.methods.len(), METHODS.len());

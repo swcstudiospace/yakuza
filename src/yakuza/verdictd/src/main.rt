@@ -1,102 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The verdict server: `verdictd <policy-file> <socket>`.
+//! The verdict server: `verdictd <policy-file>`.
 //!
-//! A client connects, sends one frame (see the `verdict` crate), shuts down its writing half and
-//! reads one byte. It may run the request only if that byte is 1 and the connection then ends.
-//! Anything else is a denial: no connection, no answer, another byte, more bytes or too slow.
+//! Its client is the process that starts it, which gives it one end of a socket pair as both
+//! standard input and standard output. Nothing else can connect: there is no path to bind, replace
+//! or race. The client sends one frame (see the `verdict` crate) and reads one byte, as often as it
+//! likes, one question at a time. It may run the request only if that byte is 1. The server ends
+//! when the client closes the channel.
 //!
 //! This file is the I/O around the proved core. It is in the Rust dialect, which is checked for
 //! memory safety but has no contract, so only its tests say what it does. Every answer it sends
-//! comes from `verdict::answer`, or is 0.
+//! comes from `verdict::answer`.
 
 #![dialect(Rust)]
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::Shutdown;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::time::{Duration, Instant};
-use std::{env, fs, process, thread};
+use std::{env, fs, process};
 
-/// How long one write may wait for the peer, and the absolute deadline for reading one request.
-const TIMEOUT: Duration = Duration::from_secs(1);
-/// How long a drain read may wait for more unread peer bytes after the reply.
-const DRAIN_GRACE: Duration = Duration::from_millis(100);
+/// The length of one frame.
+const FRAME: usize = 3;
 /// The largest policy file that is read.
 const POLICY_LIMIT: u64 = 64 * 1024;
 /// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set.
 const O_NONBLOCK: i32 = 0o4000;
 
-/// Reads one request to its end and answers it.
+/// The next frame, or `None` when the channel closes between frames.
 ///
-/// A request that can't be read whole is denied. The buffer has one byte more than a frame, so
-/// that a longer request is seen as longer and denied. Its length also bounds how many reads, and
-/// an absolute deadline (not one reset by each read) bounds how long one peer can take, so a peer
-/// dribbling a byte at a time cannot hold the single-threaded server past it.
-fn handle(policy: &[u16], mut stream: UnixStream) -> io::Result<()> {
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    let deadline = Instant::now() + TIMEOUT;
-    let mut frame = [0; 4];
+/// A channel that closes inside a frame is an error, and the partial frame gets no answer.
+fn read_frame(input: &mut impl Read) -> io::Result<Option<[u8; FRAME]>> {
+    let mut frame = [0; FRAME];
     let mut len = 0;
-    let whole = loop {
-        if len == frame.len() {
-            break true;
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            break false;
-        };
-        if remaining.is_zero() {
-            break false;
-        }
-        stream.set_read_timeout(Some(remaining))?;
-        match stream.read(&mut frame[len..]) {
-            Ok(0) => break true,
+    while len < FRAME {
+        match input.read(&mut frame[len..]) {
+            Ok(0) if len == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "the channel closed inside a frame",
+                ))
+            }
             Ok(count) => len += count,
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => break false,
+            Err(error) => return Err(error),
         }
-    };
-    let reply = if whole { verdict::answer(policy, &frame[..len]) } else { 0 };
-    stream.write_all(&[reply])?;
-    // Sending FIN after the reply means the peer can read it and see the end at once. Closing
-    // the stream with unread peer bytes would instead reset the connection and could discard
-    // that reply, so drain whatever the peer sent past the frame before the final close. The
-    // drain runs on its own thread, bounded by TIMEOUT in total (see drain): a finite
-    // pipelined flood is drained to its end however fast it arrives, while a peer flooding
-    // forever only holds its own drain thread, not the one-connection-at-a-time accept loop.
-    let _ = stream.shutdown(Shutdown::Write);
-    thread::spawn(move || drain(stream));
-    Ok(())
+    }
+    Ok(Some(frame))
 }
 
-/// Drains unread peer bytes, then closes. Each read waits at most DRAIN_GRACE, and the whole
-/// drain at most TIMEOUT: a peer that goes quiet (or half-closes) is drained at once, a peer
-/// that keeps sending is drained for up to TIMEOUT, and only then is the stream closed over
-/// whatever remains. The read buffer is large, so a fast finite flood is consumed in few reads
-/// rather than timing out with data still queued.
-fn drain(mut stream: UnixStream) {
-    if stream.set_read_timeout(Some(DRAIN_GRACE)).is_err() {
-        let _ = stream.shutdown(Shutdown::Both);
-        return;
+/// Answers each frame in turn, for as long as the channel is open.
+fn serve(policy: &[u16], mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+    while let Some(frame) = read_frame(&mut input)? {
+        output.write_all(&[verdict::answer(policy, &frame)])?;
+        output.flush()?;
     }
-    let deadline = Instant::now() + TIMEOUT;
-    let mut unread = [0; 8192];
-    loop {
-        match deadline.checked_duration_since(Instant::now()) {
-            Some(remaining) if !remaining.is_zero() => {}
-            _ => break,
-        }
-        match stream.read(&mut unread) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => break,
-        }
-    }
-    let _ = stream.shutdown(Shutdown::Both);
+    Ok(())
 }
 
 /// Reads and checks the policy file. A file that is not understood is an error, not a policy.
@@ -110,145 +69,48 @@ fn load(path: &Path) -> io::Result<Vec<u16>> {
         .custom_flags(O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::new(ErrorKind::InvalidData, "the policy path is not a regular file"));
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "the policy path is not a regular file",
+        ));
     }
     let mut text = Vec::new();
     file.take(POLICY_LIMIT + 1).read_to_end(&mut text)?;
     if text.len() as u64 > POLICY_LIMIT {
-        return Err(io::Error::new(ErrorKind::InvalidData, "the policy file is too large"));
-    }
-    verdict::policy(&text)
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "a line of the policy is not understood"))
-}
-
-/// The server's effective uid, from the kernel's own report in `/proc/self/status`
-/// (`Uid:` is real, effective, saved-set, fsuid). Any failure is an error: the caller fails
-/// closed rather than guess.
-fn effective_uid() -> io::Result<u32> {
-    let status = fs::read_to_string("/proc/self/status")?;
-    let line = status
-        .lines()
-        .find(|line| line.starts_with("Uid:"))
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "no Uid line in /proc/self/status"))?;
-    // Tokens are `Uid:`, real, effective, saved-set, fsuid: index 2 is the effective uid.
-    line.split_whitespace()
-        .nth(2)
-        .and_then(|uid| uid.parse().ok())
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "no effective uid in /proc/self/status"))
-}
-
-/// Whether metadata describes a directory private to, and owned by, `euid`.
-///
-/// Both halves matter: a 0700 directory owned by another user is private from the server, but
-/// its owner can unlink or rename the socket bound in it and substitute their own listener, so
-/// mode bits alone do not make the directory the server's.
-fn private_to_owner(metadata: &fs::Metadata, euid: u32) -> bool {
-    metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0 && metadata.uid() == euid
-}
-
-/// Binds the socket, readable and writable by its owner alone.
-///
-/// The socket exists for a moment before its mode is set, so bind only in a directory private to
-/// and owned by the server's effective user, and fail otherwise. If anything already exists at the path — a live socket, a stale
-/// socket from an earlier run, or a non-socket — bind fails and nothing is unlinked: probing it
-/// with a connect would inject an empty connection into a live server (or a foreign service),
-/// and unlinking after such a probe races with a new owner rebinding the path. Remove a stale
-/// socket file by hand before restarting. If setting the mode fails, the bound socket file is
-/// removed again so no permissive socket is left behind.
-fn listen(path: &Path) -> io::Result<UnixListener> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let Some(file_name) = path.file_name() else {
         return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "the socket path has no file name",
-        ));
-    };
-    // Hold the parent directory open and bind through its descriptor (/proc/self/fd/N), so
-    // the private-directory check (fstat of that handle) and the bind name the same inode.
-    // Checking the parent by path and then binding by path lets a swapped symlink or chmod
-    // in between place the socket in a public directory, briefly world-accessible under the
-    // umask default before its mode is set below. Open it non-blocking, as in load: a plain
-    // read-only open of a FIFO parent (planted, or swapped in by path) blocks until a writer
-    // appears, so startup would hang before the check below can refuse it.
-    let directory = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open(parent)?;
-    if !private_to_owner(&directory.metadata()?, effective_uid()?) {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "the socket's directory is not private to its owner",
+            ErrorKind::InvalidData,
+            "the policy file is too large",
         ));
     }
-    let bound_path = Path::new("/proc/self/fd")
-        .join(directory.as_raw_fd().to_string())
-        .join(file_name);
-    let listener = UnixListener::bind(&bound_path)?;
-    if let Err(error) = fs::set_permissions(&bound_path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(&bound_path);
-        return Err(error);
-    }
-    Ok(listener)
-}
-
-/// Answers one connection at a time, for as long as the process runs. A listener that keeps
-/// failing to accept is returned as an error after a few tries, so a supervisor can tell a
-/// dead listener from a live server instead of the process spinning (or sleeping) forever.
-fn serve(policy: &[u16], listener: &UnixListener) -> io::Result<()> {
-    let mut failures = 0;
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                failures = 0;
-                if let Err(error) = handle(policy, stream) {
-                    eprintln!("verdictd: a peer got no answer: {error}");
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            // Out of descriptors, for one. Waiting keeps the loop from spinning; giving up
-            // after a few consecutive failures leaves a dead listener to the supervisor.
-            Err(error) => {
-                failures += 1;
-                eprintln!("verdictd: accept: {error}");
-                if failures >= 5 {
-                    return Err(error);
-                }
-                thread::sleep(TIMEOUT);
-            }
-        }
-    }
+    verdict::policy(&text).ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            "a line of the policy is not understood",
+        )
+    })
 }
 
 fn main() {
     let arguments: Vec<_> = env::args_os().collect();
-    if arguments.len() != 3 {
-        eprintln!("usage: verdictd <policy-file> <socket>");
+    if arguments.len() != 2 {
+        eprintln!("usage: verdictd <policy-file>, with the client's channel as stdin and stdout");
         process::exit(2);
     }
-    let started = load(Path::new(&arguments[1]))
-        .and_then(|policy| listen(Path::new(&arguments[2])).map(|listener| (policy, listener)));
-    match started {
-        Ok((policy, listener)) => {
-            if let Err(error) = serve(&policy, &listener) {
-                eprintln!("verdictd: {error}");
-                process::exit(1);
-            }
-        }
-        Err(error) => {
-            eprintln!("verdictd: {error}");
-            process::exit(1);
-        }
+    let served = load(Path::new(&arguments[1]))
+        .and_then(|policy| serve(&policy, io::stdin().lock(), io::stdout().lock()));
+    if let Err(error) = served {
+        eprintln!("verdictd: {error}");
+        process::exit(1);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::Shutdown;
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
+    use std::thread;
 
     use super::*;
 
@@ -261,181 +123,79 @@ mod tests {
         directory
     }
 
-    /// Sends `request` to a server that allows method 0, and returns all that comes back.
-    fn ask(name: &str, request: &[u8], finish: bool) -> Vec<u8> {
-        let directory = scratch(name);
-        let listener = listen(&directory.join("socket")).unwrap();
-        let mut client = UnixStream::connect(directory.join("socket")).unwrap();
-        client.write_all(request).unwrap();
-        if finish {
-            client.shutdown(Shutdown::Write).unwrap();
-        }
-        let (stream, _) = listener.accept().unwrap();
-        handle(&[0], stream).unwrap();
-        let mut reply = Vec::new();
-        client.read_to_end(&mut reply).unwrap();
-        fs::remove_dir_all(&directory).unwrap();
-        reply
+    /// All that a server which allows method 0 sends back for `input`, and how it ends.
+    fn replies(input: &[u8]) -> (io::Result<()>, Vec<u8>) {
+        let mut output = Vec::new();
+        let ended = serve(&[0], input, &mut output);
+        (ended, output)
     }
 
-    #[test]
-    fn a_listed_method_is_allowed() {
-        assert!(ask("listed", &[1, 0, 0], true) == [1]);
+    /// Hands out one byte at a time, and is interrupted before each.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        interrupted: bool,
     }
 
-    #[test]
-    fn another_method_is_denied() {
-        assert!(ask("unlisted", &[1, 0, 1], true) == [0]);
-    }
-
-    #[test]
-    fn a_longer_request_is_denied() {
-        assert!(ask("longer", &[1, 0, 0, 0], true) == [0]);
-    }
-
-    #[test]
-    fn a_request_that_never_ends_is_denied() {
-        assert!(ask("stalled", &[1, 0, 0], false) == [0]);
-    }
-
-    #[test]
-    fn a_five_byte_request_without_half_close_is_denied() {
-        assert!(ask("five", &[1, 0, 0, 99, 99], false) == [0]);
-    }
-
-    #[test]
-    fn a_dribbling_peer_is_cut_off_at_the_deadline() {
-        let directory = scratch("dribble");
-        let path = directory.join("socket");
-        let listener = listen(&path).unwrap();
-        let mut client = UnixStream::connect(&path).unwrap();
-        let mut writer = client.try_clone().unwrap();
-        // One byte every 600ms: each gap is under a second, but the third byte lands past the
-        // one-second absolute deadline, so the reply must come at the deadline, not after it.
-        let sender = thread::spawn(move || {
-            for byte in [1u8, 0, 0] {
-                if writer.write_all(&[byte]).is_err() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(600));
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.interrupted = !self.interrupted;
+            if self.interrupted {
+                return Err(ErrorKind::Interrupted.into());
             }
-        });
-        let (stream, _) = listener.accept().unwrap();
-        let started = Instant::now();
-        handle(&[0], stream).unwrap();
-        let elapsed = started.elapsed();
-        let mut reply = Vec::new();
-        client.read_to_end(&mut reply).unwrap();
-        sender.join().unwrap();
-        assert!(reply == [0]);
-        assert!(elapsed < Duration::from_millis(1800), "handle took {elapsed:?}");
-        fs::remove_dir_all(&directory).unwrap();
+            let Some((&first, rest)) = self.bytes.split_first() else {
+                return Ok(0);
+            };
+            buffer[0] = first;
+            self.bytes = rest;
+            Ok(1)
+        }
     }
 
     #[test]
-    fn a_stale_socket_stays_until_removed_and_a_live_one_is_kept() {
-        let directory = scratch("socket");
-        let path = directory.join("socket");
-        let first = listen(&path).unwrap();
-        assert!(listen(&path).is_err());
-        drop(first);
-        // Not replaced automatically, and not probed or unlinked.
-        assert!(listen(&path).is_err());
-        assert!(fs::symlink_metadata(&path)
-            .unwrap()
-            .file_type()
-            .is_socket());
-        fs::remove_file(&path).unwrap();
-        let second = listen(&path).unwrap();
-        assert!(fs::metadata(&path).unwrap().permissions().mode() & 0o777 == 0o600);
-        drop(second);
-        fs::remove_dir_all(&directory).unwrap();
+    fn each_question_is_answered_in_turn() {
+        let (ended, output) = replies(&[1, 0, 0, 1, 0, 1, 2, 0, 0]);
+        assert!(ended.is_ok());
+        assert!(output == [1, 0, 0]);
     }
 
     #[test]
-    fn a_socket_in_a_public_directory_is_refused() {
-        let directory = scratch("public");
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
-        let path = directory.join("socket");
-        assert!(listen(&path).is_err());
-        assert!(!path.exists());
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::remove_dir_all(&directory).unwrap();
+    fn a_channel_that_closes_between_frames_ends_the_server() {
+        let (ended, output) = replies(&[]);
+        assert!(ended.is_ok());
+        assert!(output.is_empty());
     }
 
     #[test]
-    fn a_pipelined_flood_does_not_reset_the_reply() {
-        let directory = scratch("flood");
-        let path = directory.join("socket");
-        let listener = listen(&path).unwrap();
-        let mut client = UnixStream::connect(&path).unwrap();
-        let mut writer = client.try_clone().unwrap();
-        let sender = thread::spawn(move || {
-            let _ = writer.write_all(&[1, 0, 0]);
-            thread::sleep(Duration::from_millis(50));
-            let _ = writer.write_all(&vec![99; 256 * 1024]);
-            let _ = writer.shutdown(Shutdown::Write);
-        });
-        let (stream, _) = listener.accept().unwrap();
-        handle(&[0], stream).unwrap();
-        let mut reply = Vec::new();
-        client.read_to_end(&mut reply).unwrap();
-        sender.join().unwrap();
-        assert!(reply == [0]);
-        fs::remove_dir_all(&directory).unwrap();
+    fn a_partial_frame_gets_no_answer() {
+        let (ended, output) = replies(&[1, 0, 0, 1, 0]);
+        assert!(ended.is_err());
+        assert!(output == [1]);
     }
 
     #[test]
-    fn a_socket_whose_parent_is_not_a_directory_is_refused() {
-        // A 0700 regular file owned by this user has the mode and uid private_to_owner
-        // checks, so only the is_dir half refuses it.
-        let directory = scratch("parentfile");
-        let file = directory.join("file");
-        fs::write(&file, b"x").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
-        let metadata = fs::metadata(&file).unwrap();
-        assert!(!private_to_owner(&metadata, metadata.uid()));
-        assert!(listen(&file.join("socket")).is_err());
-        fs::remove_dir_all(&directory).unwrap();
+    fn a_frame_that_arrives_in_pieces_is_read_whole() {
+        let mut output = Vec::new();
+        let input = Trickle {
+            bytes: &[1, 0, 0],
+            interrupted: false,
+        };
+        serve(&[0], input, &mut output).unwrap();
+        assert!(output == [1]);
     }
 
     #[test]
-    fn a_private_directory_owned_by_another_user_is_refused() {
-        use std::os::unix::fs::MetadataExt as _;
-
-        // The scratch directory is 0700 and owned by this process's user, so only the uid
-        // differs in the refused case (creating a genuinely other-owned 0700 directory would
-        // need privilege the test must not assume).
-        let directory = scratch("otherowner");
-        let metadata = fs::metadata(&directory).unwrap();
-        assert!(private_to_owner(&metadata, metadata.uid()));
-        assert!(!private_to_owner(&metadata, metadata.uid().wrapping_add(1)));
-        fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn a_live_socket_is_not_unlinked_when_connect_fails() {
-        let directory = scratch("live");
-        let path = directory.join("socket");
-        let first = listen(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
-        assert!(listen(&path).is_err());
-        assert!(fs::symlink_metadata(&path)
-            .unwrap()
-            .file_type()
-            .is_socket());
-        drop(first);
-        fs::remove_dir_all(&directory).unwrap();
-    }
-
-    #[test]
-    fn a_file_that_is_not_a_socket_stays() {
-        let directory = scratch("file");
-        let path = directory.join("socket");
-        fs::write(&path, b"keep").unwrap();
-        assert!(listen(&path).is_err());
-        assert!(fs::read(&path).unwrap() == b"keep");
-        fs::remove_dir_all(&directory).unwrap();
+    fn a_client_is_answered_over_a_socket_pair() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let output = server.try_clone().unwrap();
+        let serving = thread::spawn(move || serve(&[0], server, output));
+        for (frame, expected) in [([1, 0, 0], 1), ([1, 0, 1], 0), ([1, 0, 0], 1)] {
+            client.write_all(&frame).unwrap();
+            let mut reply = [9];
+            client.read_exact(&mut reply).unwrap();
+            assert!(reply == [expected]);
+        }
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(serving.join().unwrap().is_ok());
     }
 
     #[test]
