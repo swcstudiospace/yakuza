@@ -15,7 +15,7 @@ in_spec_bounds="$({
 	sed -nE 's/^[[:space:]]*cond \(ltb \(number \* 10 \+ \(byte - 48\)\) ([0-9]+)\).*/\1/p' verdict/specs/Lib.antt
 })"
 # The frame is exactly three bytes: version, high, low, and nothing else.
-in_spec_frame="$(sed -nE 's/^request \(version .* high .* low .* \[\]\) =$/yes/p' verdict/specs/Lib.antt)"
+in_spec_frame="$(sed -nE 's/^request \(version ∷ high ∷ low ∷ \[\]\) =$/yes/p' verdict/specs/Lib.antt)"
 spec_ok=true
 if [ -z "$in_spec_request" ] || [ -z "$in_spec_digit" ] || [ -z "$in_spec_bounds" ] || [ "$in_spec_frame" != yes ]; then
 	spec_ok=false

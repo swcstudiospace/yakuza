@@ -20,18 +20,32 @@ commit="$(cat toolchain/RATTLE_COMMIT)"
 # .rattle/.git/config would otherwise point status at a different, clean checkout while the
 # files under .rattle that Bazel reads stay malicious.
 git_rattle() {
-	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git --git-dir="$PWD/.rattle/.git" --work-tree="$PWD/.rattle" -c core.bare=false -c core.worktree="$PWD/.rattle" -c core.fsmonitor=false -c core.hooksPath=/dev/null -C .rattle "$@"
+	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 git --no-replace-objects --git-dir="$PWD/.rattle/.git" --work-tree="$PWD/.rattle" -c core.bare=false -c core.worktree="$PWD/.rattle" -c core.fsmonitor=false -c core.hooksPath=/dev/null -C .rattle "$@"
 }
 verify() {
-	local head status
+	local head status tmp_index status_rc
 	head="$(git_rattle rev-parse HEAD)" || { echo ".rattle cannot be resolved to a commit" >&2; return 1; }
 	[ "$head" = "$commit" ] || { echo ".rattle is at $head, not the pinned $commit" >&2; return 1; }
+	# Compare against a fresh temporary index populated from HEAD (resolved with
+	# --no-replace-objects, see git_rattle), not .rattle's own index: skip-worktree or
+	# assume-unchanged bits in a planted index, or a planted replace ref for HEAD's tree,
+	# would otherwise let altered tracked files report a clean status.
 	# Default untracked reporting, expanded to files inside untracked directories: a planted
 	# extra file here is one Bazel might load, so it counts as a local change. Ignored files
 	# count too, so --ignored compares the whole worktree against the pinned tree. A failed
-	# status (e.g. a corrupt index or object store) is a verification failure, not clean:
+	# status (e.g. a corrupt object store) is a verification failure, not clean:
 	# capture it separately instead of discarding the exit status in a test.
-	status="$(git_rattle status --porcelain --untracked-files=all --ignored)" || { echo ".rattle status failed; refusing to trust it" >&2; return 1; }
+	status=""
+	tmp_index="$(mktemp -d)" || { echo ".rattle verification index could not be created; refusing to trust it" >&2; return 1; }
+	export GIT_INDEX_FILE="$tmp_index/index"
+	status_rc=0
+	git_rattle read-tree "$head" || status_rc=$?
+	if [ "$status_rc" -eq 0 ]; then
+		status="$(git_rattle status --porcelain --untracked-files=all --ignored)" || status_rc=$?
+	fi
+	unset GIT_INDEX_FILE
+	rm -rf -- "$tmp_index"
+	[ "$status_rc" -eq 0 ] || { echo ".rattle status failed; refusing to trust it" >&2; return 1; }
 	[ -z "$status" ] || { echo ".rattle has local changes" >&2; return 1; }
 }
 remove_rattle() {
