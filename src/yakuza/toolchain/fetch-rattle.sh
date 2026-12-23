@@ -47,24 +47,54 @@ git_rattle() {
 	local key name
 	while IFS= read -r key; do
 		key=${key%%=*}
+		# Strip only the known trailing component: a subsection name may itself
+		# contain dots (filter.evil.driver.clean names driver "evil.driver").
 		case "$key" in
-		filter.*.clean | filter.*.smudge | filter.*.process)
+		filter.*.clean)
 			name=${key#filter.}
-			name=${name%.*}
+			name=${name%.clean}
 			if [ -n "$name" ]; then
 				filter_args+=(-c "filter.$name.clean=cat" -c "filter.$name.smudge=cat" -c "filter.$name.process=cat")
 			fi
 			;;
-		diff.*.textconv | diff.*.command)
+		filter.*.smudge)
+			name=${key#filter.}
+			name=${name%.smudge}
+			if [ -n "$name" ]; then
+				filter_args+=(-c "filter.$name.clean=cat" -c "filter.$name.smudge=cat" -c "filter.$name.process=cat")
+			fi
+			;;
+		filter.*.process)
+			name=${key#filter.}
+			name=${name%.process}
+			if [ -n "$name" ]; then
+				filter_args+=(-c "filter.$name.clean=cat" -c "filter.$name.smudge=cat" -c "filter.$name.process=cat")
+			fi
+			;;
+		diff.*.textconv)
 			name=${key#diff.}
-			name=${name%.*}
+			name=${name%.textconv}
 			if [ -n "$name" ]; then
 				filter_args+=(-c "diff.$name.textconv=cat" -c "diff.$name.command=")
 			fi
 			;;
-		merge.*.driver | merge.*.recursive)
+		diff.*.command)
+			name=${key#diff.}
+			name=${name%.command}
+			if [ -n "$name" ]; then
+				filter_args+=(-c "diff.$name.textconv=cat" -c "diff.$name.command=")
+			fi
+			;;
+		merge.*.driver)
 			name=${key#merge.}
-			name=${name%.*}
+			name=${name%.driver}
+			if [ -n "$name" ]; then
+				filter_args+=(-c "merge.$name.driver=true" -c "merge.$name.recursive=true")
+			fi
+			;;
+		merge.*.recursive)
+			name=${key#merge.}
+			name=${name%.recursive}
 			if [ -n "$name" ]; then
 				filter_args+=(-c "merge.$name.driver=true" -c "merge.$name.recursive=true")
 			fi

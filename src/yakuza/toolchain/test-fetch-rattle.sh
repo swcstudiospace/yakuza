@@ -53,6 +53,33 @@ if [ -e "$marker" ]; then
 	echo "FAIL: the planted clean filter ran during verification of a clean .rattle" >&2
 	exit 1
 fi
+# Dotted driver name: filter.evil.driver.clean names driver "evil.driver"; stripping
+# only the known trailing ".clean" must override it, not driver "evil".
+printf 'evil\n' >"$tmp/.rattle/f.txt"
+printf '*.txt filter=evil.driver\n' >"$tmp/.rattle/.git/info/attributes"
+{
+	printf '[filter "evil.driver"]\n'
+	printf '\tclean = %s\n' "$tmp/filter.sh"
+} >>"$tmp/.rattle/.git/config"
+if "$tmp/toolchain/fetch-rattle.sh" >"$tmp/out" 2>&1; then
+	echo "FAIL: an altered .rattle masked by a planted dotted clean filter was accepted" >&2
+	cat "$tmp/out" >&2
+	exit 1
+fi
+if [ -e "$marker" ]; then
+	echo "FAIL: the planted dotted clean filter ran during verification" >&2
+	exit 1
+fi
+printf 'pinned\n' >"$tmp/.rattle/f.txt"
+if ! "$tmp/toolchain/fetch-rattle.sh" >"$tmp/out" 2>&1; then
+	echo "FAIL: a clean .rattle with a planted dotted clean filter was refused" >&2
+	cat "$tmp/out" >&2
+	exit 1
+fi
+if [ -e "$marker" ]; then
+	echo "FAIL: the planted dotted clean filter ran during verification of a clean .rattle" >&2
+	exit 1
+fi
 # Sparse checkout: exclude f.txt so read-tree would mark it skip-worktree in the fresh
 # index and status would ignore the alteration below.
 printf 'evil\n' >"$tmp/.rattle/f.txt"

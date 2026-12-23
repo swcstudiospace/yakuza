@@ -140,11 +140,14 @@ fn private_to_owner(metadata: &fs::Metadata, euid: u32) -> bool {
 /// about the opened descriptor (`/proc/self/fd/N` names the same inode that was checked),
 /// and fail closed when it cannot answer: without the `acl` tools this refuses to start
 /// rather than guess from mode bits alone. Default ACL entries count too, since a socket
-/// created here would inherit them.
+/// created here would inherit them, so ask for the access and default ACLs alike (neither
+/// `--access` nor `--default` alone shows both). The tool is named by absolute path, not
+/// via `PATH`, so a planted executable earlier in `PATH` cannot print an empty listing
+/// and wave a directory with extended entries through.
 fn has_extended_acl(directory: &fs::File) -> bool {
     let path = format!("/proc/self/fd/{}", directory.as_raw_fd());
-    let Ok(output) = process::Command::new("getfacl")
-        .args(["--access", "--absolute-names", &path])
+    let Ok(output) = process::Command::new("/usr/bin/getfacl")
+        .args(["--absolute-names", &path])
         .output()
     else {
         return true;
@@ -369,7 +372,7 @@ mod tests {
         // the refused case is asserted, and only when the entry was actually applied.
         let directory = scratch("acl");
         let other = effective_uid().unwrap().wrapping_add(1);
-        let granted = process::Command::new("setfacl")
+        let granted = process::Command::new("/usr/bin/setfacl")
             .args(["-m", &format!("u:{other}:rx"), &directory.to_string_lossy()])
             .status()
             .map(|status| status.success())
@@ -381,6 +384,26 @@ mod tests {
         }
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap_or(());
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_socket_in_a_directory_with_only_a_default_named_acl_entry_is_refused() {
+        // As above, skip where setfacl or filesystem ACL support is absent. Only a default
+        // entry is granted here, so refusing depends on the default ACL being inspected:
+        // a socket created in this directory would inherit it.
+        let directory = scratch("defaultacl");
+        let other = effective_uid().unwrap().wrapping_add(1);
+        let granted = process::Command::new("/usr/bin/setfacl")
+            .args(["-d", "-m", &format!("u:{other}:rx"), &directory.to_string_lossy()])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if granted {
+            let path = directory.join("socket");
+            assert!(listen(&path).is_err());
+            assert!(!path.exists());
+        }
+        fs::remove_dir_all(&directory).unwrap_or(());
     }
 
     #[test]
@@ -401,7 +424,7 @@ mod tests {
     fn a_socket_whose_parent_is_a_fifo_is_refused_without_blocking() {
         let directory = scratch("parentfifo");
         let fifo = directory.join("fifo");
-        assert!(process::Command::new("mkfifo")
+        assert!(process::Command::new("/usr/bin/mkfifo")
             .arg(&fifo)
             .status()
             .unwrap()
