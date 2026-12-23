@@ -1,0 +1,77 @@
+# Tests the guest agent with Yakuza's verdict gate compiled in (cargo feature yakuza-verdict).
+# The upstream build checks already lint it, because their clippy run enables every feature, but
+# they test the agent without it.
+name: Yakuza agent gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - ".github/workflows/yakuza-agent-gate.yaml"
+      - "src/agent/**"
+      - "src/libs/**"
+      - "versions.yaml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "utils.mk"
+      - "VERSION"
+      # The scripts the job runs to set itself up, and what they source.
+      - "ci/install_yq.sh"
+      - "ci/install_libseccomp.sh"
+      - "tests/install_rust.sh"
+      - "tests/common.bash"
+      - "tools/packaging/scripts/download-with-oras-cache.sh"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # A newer push to a pull request cancels its superseded run; pushes to main each run.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Agent tests with the verdict gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install yq
+        run: ./ci/install_yq.sh
+        env:
+          INSTALL_IN_GOPATH: false
+      - name: Set up Rust
+        run: |
+          set -euo pipefail
+          ./tests/install_rust.sh
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get -y install musl-tools protobuf-compiler
+      - name: Install libseccomp
+        run: |
+          set -euo pipefail
+          libseccomp_install_dir="$(mktemp -d -t libseccomp.XXXXXXXXXX)"
+          gperf_install_dir="$(mktemp -d -t gperf.XXXXXXXXXX)"
+          ./ci/install_libseccomp.sh "${libseccomp_install_dir}" "${gperf_install_dir}"
+          {
+            echo "LIBSECCOMP_LINK_TYPE=static"
+            echo "LIBSECCOMP_LIB_PATH=${libseccomp_install_dir}/lib"
+          } >> "${GITHUB_ENV}"
+      - name: Run the agent's tests with the gate
+        working-directory: src/agent
+        env:
+          RUST_BACKTRACE: "1"
+          RUST_LIB_BACKTRACE: "0"
+        run: make test YAKUZA_VERDICT=yes

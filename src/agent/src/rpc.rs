@@ -2109,7 +2109,11 @@ pub async fn start(
         oma,
     });
     let aservice = agent_ttrpc::create_agent_service(Arc::new(*agent_service));
+    #[cfg(feature = "yakuza-verdict")]
+    let aservice = crate::verdict_gate::gate(aservice);
 
+    // Health stays outside the gate on purpose: it carries no operation on the guest, and the
+    // runtime has to be able to ask whether the agent is alive.
     let health_service = Box::new(HealthService {});
     let hservice = health_ttrpc::create_health(Arc::new(*health_service));
 
@@ -2820,6 +2824,24 @@ mod tests {
     use serial_test::serial;
     use tempfile::{tempdir, TempDir};
     use test_utils::{assert_result, skip_if_not_root};
+
+    /// With the policy engine built in and no policy loaded, a handler that checks the policy
+    /// refuses its request. A test that needs such a handler to run loads the permissive policy
+    /// first; CI runs the whole suite that way, with the verdict gate compiled in.
+    async fn allow_every_request() {
+        #[cfg(feature = "agent-policy")]
+        crate::AGENT_POLICY
+            .lock()
+            .await
+            // allow-all.rego has no rule for the iptables requests.
+            .set_policy(concat!(
+                include_str!("../../kata-opa/allow-all.rego"),
+                "default GetIPTablesRequest := true\n",
+                "default SetIPTablesRequest := true\n",
+            ))
+            .await
+            .unwrap();
+    }
     use ttrpc::{r#async::TtrpcContext, MessageHeader};
     use which::which;
 
@@ -3776,6 +3798,7 @@ OtherField:other
     #[tokio::test]
     async fn test_ip_tables() {
         skip_if_not_root!();
+        allow_every_request().await;
 
         let iptables_cmd_pairs = [
             (USR_IPTABLES_SAVE, IPTABLES_SAVE),
@@ -4002,6 +4025,8 @@ COMMIT
 
     #[tokio::test]
     async fn test_get_oom_event_no_deadlock() {
+        allow_every_request().await;
+
         let logger = slog::Logger::root(slog::Discard, o!());
         let sandbox = Sandbox::new(&logger).unwrap();
 
@@ -4495,6 +4520,7 @@ COMMIT
     #[serial]
     async fn test_stats_container_does_not_hold_sandbox_lock() {
         skip_if_not_root!();
+        allow_every_request().await;
 
         use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -6,29 +6,59 @@ Rattle is a research preview that its authors say is not for production use; see
 | Crate | What it does |
 |---|---|
 | `verdict/` | Decides whether the guest agent may run a request, and reads the policy. Deny by default. |
-| `verdictd/` | Serves that decision on a local socket. |
+| `verdictd/` | Serves that decision to the process that starts it. |
 
-Nothing calls it yet: the runtime and agent are unchanged upstream Kata.
+The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
+default build is unchanged upstream Kata. CI runs the agent's tests with the gate compiled in
+(`.github/workflows/yakuza-agent-gate.yaml`).
 
-## Run the server
+## The two checks of a gated agent
+
+Every `AgentService` request has to pass both.
+
+1. **Its kind.** The agent asks `verdictd`, which answers from its policy of method numbers.
+2. **What it asks for.** The gated build turns on the agent's policy engine (`agent-policy`), which
+   judges the request's contents against the Rego policy in the guest image,
+   `/etc/kata-opa/default-policy.rego`. Without that file the agent does not start.
+
+The host sets the guest's kernel parameters, supplies its init data and sends its requests, so none
+of them may get around the two checks: a gated agent has no debug console (that is a shell for the
+host), ignores `agent.policy_file`, does not start on init data that carries a policy, and refuses
+`SetPolicy` whatever either policy says.
+
+The second check is as strict as its policy. `src/kata-opa/allow-all.rego`, which the rootfs builder
+installs unless told otherwise, lets any contents through (and has no rule for the iptables,
+`AddSwapPath` and `ResizeVolume` requests, so those are refused). Give a gated image a policy written
+for its workload.
+
+## The server and its channel
 
 ```sh
-verdictd <policy-file> <socket>
+verdictd <policy-file>
 ```
+
+The agent starts it from `/usr/bin/yakuza-verdictd` with the policy `/etc/yakuza/policy`, and gives
+it one end of a socket pair as its standard input and output. There is no socket in the file system,
+so no other process can connect to it, take its place or answer for it. The guest image does not
+ship the server or its policy yet; without them a gated agent denies everything.
 
 The policy file lists the allowed methods, one decimal number to a line: a method's number is its
 position, from 0, among the `rpc` lines of `service AgentService` in
 `src/libs/protocols/protos/agent.proto`. Lines may also be empty or start with `#`. The server does
 not start on a file it can't read whole.
 
-A client connects, sends three bytes (the version, 1, then the method's number, most significant
-byte first), shuts down its writing half and reads one byte. It may run the request only if that
-byte is 1 and the connection then ends. Everything else, a missing server included, is a denial.
+For each question the client sends four bytes (a sequence byte, the version, 1, then the method's
+number, most significant byte first) and reads two: the sequence byte again and the answer. It may
+run the request only if the answer is 1. The agent drops the channel on any other reply, on extra
+bytes, or when no reply comes in five seconds, and then denies every request until the guest
+restarts.
 
-Put the socket in a directory that only the server and its client can enter. The server answers one
-connection at a time, and a peer can hold it for a few seconds at most. If anything already exists
-at the socket path, live or stale, the server refuses to start rather than probe or replace it;
-remove a stale socket file by hand before restarting.
+A process that is already root inside the guest can still tamper with the agent or the server in
+memory, or replace the server's binary before the agent starts it. The content check is what stands
+between the host and that position, so a policy that allows privileged containers gives it away.
+
+Nothing here holds against a host that boots a different guest or reads this one's memory. That
+needs confidential hardware and attestation, which are still to come.
 
 ## What is proved
 
