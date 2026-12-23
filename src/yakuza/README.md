@@ -81,8 +81,10 @@ guest than an ordinary unprivileged one, so these are refused:
 - exec into a container and writing to its input, so exec probes, `kubectl exec` and `attach` fail;
 - loading kernel modules, adding swap, changing firewall rules and reading diagnostics.
 
-Volumes attached as block devices are refused too. For a stricter or looser image, give the builder
-your own `AGENT_POLICY_FILE`, and keep `policy/methods` in step with it.
+Block devices are refused as volumes and as root file systems, so a snapshotter that hands the
+guest a disk needs rules of its own. A container's id may not contain `-` (Kubernetes ids don't).
+For a stricter or looser image, give the builder your own `AGENT_POLICY_FILE`, and keep
+`policy/methods` in step with it.
 
 With a file system shared over virtio-fs, the host still controls what is in the shared directory,
 links included, and the path rules can't see through them.

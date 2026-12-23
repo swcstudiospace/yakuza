@@ -181,7 +181,7 @@ fn container() -> agent::CreateContainerRequest {
 
     let mut spec = oci::Spec::new();
     spec.Root = MessageField::some(oci::Root {
-        Path: "/run/kata-containers/c1/rootfs".into(),
+        Path: "/run/kata-containers/shared/containers/c1/rootfs".into(),
         ..Default::default()
     });
     spec.Mounts = vec![
@@ -201,18 +201,38 @@ fn container() -> agent::CreateContainerRequest {
             "/run/kata-containers/shared/containers/c1-hosts",
             &["rbind", "rprivate"],
         ),
+        mount(
+            "/cache",
+            "bind",
+            "/run/kata-containers/sandbox/ephemeral/cache",
+            &["rbind"],
+        ),
+        mount(
+            "/scratch",
+            "bind",
+            "/run/kata-containers/shared/containers/sb1/rootfs/local/scratch",
+            &["rbind"],
+        ),
     ];
     spec.Process = MessageField::some(process);
     spec.Linux = MessageField::some(linux);
 
     let mut request = agent::CreateContainerRequest::new();
     request.container_id = "c1".into();
-    request.storages = vec![storage(
-        "blk",
-        "ext4",
-        "02/03",
-        "/run/kata-containers/c1/rootfs",
-    )];
+    request.storages = vec![
+        storage(
+            "ephemeral",
+            "tmpfs",
+            "tmpfs",
+            "/run/kata-containers/sandbox/ephemeral/cache",
+        ),
+        storage(
+            "local",
+            "local",
+            "local",
+            "/run/kata-containers/shared/containers/sb1/rootfs/local/scratch",
+        ),
+    ];
     request.OCI = MessageField::some(spec);
     request
 }
@@ -231,6 +251,10 @@ async fn allows_an_image_the_guest_pulls_itself() {
         "docker.io/library/busybox:latest",
         "/run/kata-containers/c1/rootfs",
     )];
+    request.OCI.mut_or_insert_default().Root = MessageField::some(oci::Root {
+        Path: "/run/kata-containers/c1/rootfs".into(),
+        ..Default::default()
+    });
 
     assert!(allows("CreateContainerRequest", &request).await);
 }
@@ -330,6 +354,52 @@ async fn refuses_a_container_that_reaches_further_into_the_guest() {
         ("a root that is a guest directory", |r| {
             spec(r).Root.mut_or_insert_default().Path = "/".into();
         }),
+        ("a link a workload planted in shared memory", |r| {
+            let source = "/run/kata-containers/sandbox/shm/link";
+            spec(r).Mounts.push(mount("/h", "bind", source, &["rbind"]));
+        }),
+        ("a link a workload planted in a volume", |r| {
+            let source = "/run/kata-containers/shared/containers/c1-vol/link";
+            spec(r).Mounts.push(mount("/h", "bind", source, &["rbind"]));
+        }),
+        ("a shared proc", |r| {
+            spec(r).Mounts[0].options.push("rshared".into());
+        }),
+        ("a namespace joined by path", |r| {
+            let mut namespace = oci::LinuxNamespace::new();
+            namespace.Type = "network".into();
+            namespace.Path = "/proc/1/ns/net".into();
+            linux(r).Namespaces.push(namespace);
+        }),
+        ("a volume standing in for a root", |r| {
+            r.container_id = "c1-vol".into();
+            let root = "/run/kata-containers/shared/containers/c1-vol/rootfs";
+            spec(r).Root.mut_or_insert_default().Path = root.into();
+        }),
+        ("another container's root", |r| {
+            let root = "/run/kata-containers/shared/containers/c2/rootfs";
+            spec(r).Root.mut_or_insert_default().Path = root.into();
+        }),
+        ("a block device as storage", |r| {
+            let point = "/run/kata-containers/sandbox/storage/d";
+            r.storages.push(storage("blk", "ext4", "02/03", point));
+        }),
+        ("memory storage that mounts a disk", |r| {
+            let point = "/run/kata-containers/sandbox/ephemeral/d";
+            r.storages
+                .push(storage("ephemeral", "ext4", "/dev/vda1", point));
+        }),
+        ("memory storage that binds a directory", |r| {
+            let point = "/run/kata-containers/sandbox/ephemeral/d";
+            let mut bound = storage("ephemeral", "tmpfs", "/usr", point);
+            bound.options = strings(&["bind"]);
+            r.storages.push(bound);
+        }),
+        ("a mount point through shared memory", |r| {
+            let point = "/run/kata-containers/sandbox/shm/link";
+            r.storages
+                .push(storage("ephemeral", "tmpfs", "tmpfs", point));
+        }),
         ("an agent device", |r| r.devices.push(Default::default())),
         ("a mount shared between containers", |r| {
             r.shared_mounts.push(Default::default());
@@ -337,10 +407,6 @@ async fn refuses_a_container_that_reaches_further_into_the_guest() {
         ("storage outside the containers' directory", |r| {
             r.storages
                 .push(storage("local", "local", "local", "/usr/bin"));
-        }),
-        ("the guest's own disk", |r| {
-            let point = "/run/kata-containers/d";
-            r.storages.push(storage("blk", "ext4", "/dev/vda1", point));
         }),
         ("a guest directory as storage", |r| {
             let point = "/run/kata-containers/d";
@@ -368,6 +434,17 @@ async fn refuses_a_container_that_reaches_further_into_the_guest() {
 
 #[tokio::test]
 async fn refuses_a_sandbox_that_loads_modules_or_runs_hooks() {
+    let mut resized = agent::UpdateEphemeralMountsRequest::new();
+    let mut memory = storage(
+        "ephemeral",
+        "tmpfs",
+        "shm",
+        "/run/kata-containers/sandbox/shm",
+    );
+    memory.options = strings(&["remount", "size=1024"]);
+    resized.storages = vec![memory];
+    assert!(allows("UpdateEphemeralMountsRequest", &resized).await);
+
     let mut sandbox = agent::CreateSandboxRequest::new();
     let shared = "/run/kata-containers/shared/containers/";
     sandbox.storages = vec![storage("virtio-fs", "virtiofs", "kataShared", shared)];
@@ -422,6 +499,8 @@ async fn copies_files_only_into_the_shared_directory() {
         (format!("{SHARE}c1-config"), link, "data"),
         (format!("{SHARE}c1-config/a"), link, "/etc"),
         (format!("{SHARE}c1-config/a"), link, "../../x"),
+        (format!("{SHARE}c1-config/a"), link, ""),
+        (SHARE.to_string(), directory, ""),
         (format!("{SHARE}c1-config/dev"), libc::S_IFCHR, ""),
     ] {
         let input = file(path.clone(), mode, target);

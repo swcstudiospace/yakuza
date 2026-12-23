@@ -97,12 +97,31 @@ default VolumeStatsRequest := true
 
 default WaitProcessRequest := true
 
-# Where the agent keeps what belongs to containers, and the parts of it they may bind from.
+# Where the agent keeps what belongs to containers.
 guest_dir := "/run/kata-containers/"
 
 share_dir := "/run/kata-containers/shared/containers/"
 
-bind_dirs := {"/run/kata-containers/shared/", "/run/kata-containers/sandbox/"}
+shared_memory := "/run/kata-containers/sandbox/shm"
+
+# Directories whose entries the runtime alone creates. A container can write inside an entry, so
+# nothing deeper is taken for a source or a mount point: a link planted there leads anywhere in the
+# guest.
+entry_dirs := {
+	"/run/kata-containers/shared/containers/",
+	"/run/kata-containers/shared/containers/watchable/",
+	"/run/kata-containers/sandbox/ephemeral/",
+	"/run/kata-containers/sandbox/storage/",
+}
+
+# A volume local to the guest, inside the pause container's root.
+local_volume := `^/run/kata-containers/shared/containers/[A-Za-z0-9_.]+/rootfs/local/[^/]+$`
+
+# Container ids carry no "-", which every name the runtime shares a volume under does. A volume can
+# therefore never stand where a container's root is looked for.
+plain_id := `^[A-Za-z0-9_][A-Za-z0-9_.]*$`
+
+image_root := `^/run/kata-containers/[A-Za-z0-9_][A-Za-z0-9_.]*/rootfs$`
 
 # What the runtime gives an unprivileged container.
 default_capabilities := {
@@ -135,13 +154,28 @@ climbs(path) if ".." in split(path, "/")
 
 below(path, dir) if {
 	startswith(path, dir)
+	path != dir
 	not climbs(path)
 }
 
-bind_source(source) if {
-	some dir in bind_dirs
-	below(source, dir)
+entry(path) if {
+	some dir in entry_dirs
+	startswith(path, dir)
+	name := trim_prefix(path, dir)
+	not contains(name, "/")
+	not name in {"", ".", ".."}
 }
+
+local_dir(path) if {
+	regex.match(local_volume, path)
+	not climbs(path)
+}
+
+bind_source(source) if entry(source)
+
+bind_source(source) if source == shared_memory
+
+bind_source(source) if local_dir(source)
 
 is_bind(kind, _) if kind == "bind"
 
@@ -149,31 +183,74 @@ is_bind(_, options) if "bind" in options
 
 is_bind(_, options) if "rbind" in options
 
-# The guest's own root disk, as virtio-blk and nvdimm name it.
-root_disk(source) if startswith(source, "/dev/vda")
+# Where a storage may be mounted.
+mount_place(path) if path in {share_dir, "/run/kata-containers/shared/", shared_memory}
 
-root_disk(source) if startswith(source, "/dev/pmem0")
+mount_place(path) if entry(path)
+
+mount_place(path) if local_dir(path)
+
+mount_place(path) if regex.match(image_root, path)
+
+no_rebinding(options) if {
+	not "bind" in options
+	not "rbind" in options
+	not "move" in options
+}
+
+plain_options(options) if {
+	no_rebinding(options)
+	not "remount" in options
+}
+
+# The storages the runtime sends for a file system it shares and for memory. Block devices are not
+# among them: the guest names its own disk in too many ways to tell it from another.
+storage_kind(storage) if {
+	storage.driver == "virtio-fs"
+	storage.fstype == "virtiofs"
+	plain_options(storage.options)
+}
+
+storage_kind(storage) if {
+	storage.driver == "9p"
+	storage.fstype == "9p"
+	plain_options(storage.options)
+}
+
+# Remounting is how the runtime resizes a volume in memory.
+storage_kind(storage) if {
+	storage.driver == "ephemeral"
+	storage.fstype in {"tmpfs", "hugetlbfs"}
+	no_rebinding(storage.options)
+}
+
+storage_kind(storage) if {
+	storage.driver == "local"
+	storage.fstype == "local"
+	plain_options(storage.options)
+}
+
+storage_kind(storage) if {
+	storage.driver == "watchable-bind"
+	storage.fstype == "bind"
+	bind_source(storage.source)
+}
+
+# An image the guest pulls for itself is called an overlay, and names no directories.
+storage_kind(storage) if {
+	storage.driver == "image_guest_pull"
+	storage.fstype == "overlay"
+	plain_options(storage.options)
+}
 
 names_directory(option) if contains(option, "dir=")
 
-storage_source(storage) if not is_bind(storage.fstype, storage.options)
-
-storage_source(storage) if bind_source(storage.source)
-
-# An overlay names guest directories as its layers. An image the guest pulls for itself is the one
-# case the runtime calls an overlay without naming any.
-overlay_ok(storage) if storage.fstype != "overlay"
-
-overlay_ok(storage) if storage.driver == "image_guest_pull"
-
 storage_ok(storage) if {
-	below(storage.mount_point, guest_dir)
-	not root_disk(storage.source)
-	overlay_ok(storage)
+	mount_place(storage.mount_point)
 	every option in storage.options {
 		not names_directory(option)
 	}
-	storage_source(storage)
+	storage_kind(storage)
 }
 
 CreateSandboxRequest if {
@@ -198,7 +275,7 @@ CreateContainerRequest if {
 	}
 	oci := input.OCI
 	no_hooks(oci.Hooks)
-	below(oci.Root.Path, guest_dir)
+	container_root(input.container_id, oci.Root.Path)
 	every mount in oci.Mounts {
 		mount_ok(mount)
 	}
@@ -206,6 +283,16 @@ CreateContainerRequest if {
 		not startswith(name, "cdi.k8s.io/")
 	}
 	unprivileged(oci)
+}
+
+container_root(id, path) if {
+	regex.match(plain_id, id)
+	path == concat("", [share_dir, id, "/rootfs"])
+}
+
+container_root(id, path) if {
+	regex.match(plain_id, id)
+	path == concat("", [guest_dir, id, "/rootfs"])
 }
 
 no_hooks(hooks) if is_null(hooks)
@@ -237,6 +324,7 @@ mount_ok(mount) if {
 	not is_bind(mount.type_, mount.options)
 	mount.destination == kernel_mounts[mount.type_]
 	kernel_mount_options(mount)
+	not shares_back(mount.options)
 }
 
 kernel_mount_options(mount) if mount.type_ == "proc"
@@ -250,9 +338,7 @@ unprivileged(oci) if {
 			capability in default_capabilities
 		}
 	}
-	some namespace in oci.Linux.Namespaces
-	namespace.Type == "mount"
-	namespace.Path == ""
+	own_namespaces(oci.Linux.Namespaces)
 	count(oci.Linux.Devices) == 0
 	no_wide_devices(oci.Linux.Resources)
 	every path in read_only_paths {
@@ -263,6 +349,15 @@ unprivileged(oci) if {
 	}
 	every name, _ in oci.Linux.Sysctl {
 		namespaced(name)
+	}
+}
+
+# Its own mount namespace, and none that it joins by path.
+own_namespaces(namespaces) if {
+	some namespace in namespaces
+	namespace.Type == "mount"
+	every other in namespaces {
+		other.Path == ""
 	}
 }
 
@@ -316,6 +411,7 @@ copied(file_type) if file_type in {"Regular", "Directory"}
 copied(file_type) if {
 	file_type == "Symlink"
 	contains(trim_prefix(input.path, share_dir), "/")
+	input.symlink_target != ""
 	not startswith(input.symlink_target, "/")
 	not climbs(input.symlink_target)
 }
