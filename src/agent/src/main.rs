@@ -59,6 +59,8 @@ mod signal;
 mod storage;
 mod uevent;
 mod util;
+#[cfg(feature = "yakuza-verdict")]
+mod verdict_gate;
 mod version;
 mod vsock;
 mod watcher;

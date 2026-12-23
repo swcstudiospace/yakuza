@@ -8,7 +8,10 @@ Rattle is a research preview that its authors say is not for production use; see
 | `verdict/` | Decides whether the guest agent may run a request, and reads the policy. Deny by default. |
 | `verdictd/` | Serves that decision on a local socket. |
 
-Nothing calls it yet: the runtime and agent are unchanged upstream Kata.
+The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
+default build is unchanged upstream Kata. A gated agent asks before every `AgentService` request and
+runs it only on an allowing answer, so without a running `verdictd` at `/run/yakuza/verdictd.sock` it
+denies everything. The guest image does not start the server yet.
 
 ## Run the server
 

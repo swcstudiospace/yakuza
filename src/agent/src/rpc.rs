@@ -2109,6 +2109,8 @@ pub async fn start(
         oma,
     });
     let aservice = agent_ttrpc::create_agent_service(Arc::new(*agent_service));
+    #[cfg(feature = "yakuza-verdict")]
+    let aservice = crate::verdict_gate::gate(aservice);
 
     let health_service = Box::new(HealthService {});
     let hservice = health_ttrpc::create_health(Arc::new(*health_service));

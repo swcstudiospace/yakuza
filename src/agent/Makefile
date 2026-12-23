@@ -41,6 +41,14 @@ ifeq ($(AGENT_POLICY),yes)
     override EXTRA_RUSTFEATURES += agent-policy
 endif
 
+##VAR YAKUZA_VERDICT=yes|no define if agent asks the Yakuza verdict server before every request
+YAKUZA_VERDICT ?= no
+
+# Enable the Yakuza verdict gate of rust build
+ifeq ($(YAKUZA_VERDICT),yes)
+    override EXTRA_RUSTFEATURES += yakuza-verdict
+endif
+
 ##VAR INIT_DATA=yes|no define if agent enables the init data feature
 INIT_DATA ?= yes
 
