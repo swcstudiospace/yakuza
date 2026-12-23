@@ -10,10 +10,18 @@ runfiles="$(realpath "bazel-bin/$package/$name.sh.runfiles")"
 out="$(realpath "bazel-bin/$package")"
 wrappers="$(mktemp -d)"
 trap 'rm -rf -- "$wrappers"' EXIT
+# POSIX single-quote escaping for the /bin/sh wrapper: wrap in '...', turning each embedded '
+# into '\''. Bash's %q is not usable here: for newlines and other control characters it emits
+# $'...' ANSI-C quoting, which dash does not interpret, so the wrapper would exec a wrong path.
+sh_single_quoted() {
+	local path=$1 quoted
+	quoted=${path//\'/\'\\\'\'}
+	printf "'%s'" "$quoted"
+}
 for harness in "${name}_harness" "${name}_io_harness"; do
-	# %q shell-escapes the path, so a checkout path containing $, " or ` cannot break out of
-	# the quoting or be expanded by the wrapper shell.
-	printf '#!/bin/sh\nexec qemu-x86_64 -cpu max %s "$@"\n' "$(printf '%q' "$out/$harness")" >"$wrappers/$harness"
+	# Single-quoted, so a checkout path containing $, " or ` cannot break out of the quoting
+	# or be expanded by the wrapper shell.
+	printf '#!/bin/sh\nexec qemu-x86_64 -cpu max %s "$@"\n' "$(sh_single_quoted "$out/$harness")" >"$wrappers/$harness"
 	chmod +x "$wrappers/$harness"
 done
 mapfile -t lists < <(find "$out" -maxdepth 1 -name '*.test-list' -print)

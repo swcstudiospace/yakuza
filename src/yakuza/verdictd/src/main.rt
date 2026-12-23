@@ -15,7 +15,7 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -108,10 +108,34 @@ fn load(path: &Path) -> io::Result<Vec<u16>> {
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "a line of the policy is not understood"))
 }
 
+/// The server's effective uid, from the kernel's own report in `/proc/self/status`
+/// (`Uid:` is real, effective, saved-set, fsuid). Any failure is an error: the caller fails
+/// closed rather than guess.
+fn effective_uid() -> io::Result<u32> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("Uid:"))
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "no Uid line in /proc/self/status"))?;
+    line.split_whitespace()
+        .nth(2)
+        .and_then(|uid| uid.parse().ok())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "no effective uid in /proc/self/status"))
+}
+
+/// Whether metadata describes a directory private to, and owned by, `euid`.
+///
+/// Both halves matter: a 0700 directory owned by another user is private from the server, but
+/// its owner can unlink or rename the socket bound in it and substitute their own listener, so
+/// mode bits alone do not make the directory the server's.
+fn private_to_owner(metadata: &fs::Metadata, euid: u32) -> bool {
+    metadata.permissions().mode() & 0o077 == 0 && metadata.uid() == euid
+}
+
 /// Binds the socket, readable and writable by its owner alone.
 ///
 /// The socket exists for a moment before its mode is set, so bind only in a directory private to
-/// its owner and fail otherwise. If anything already exists at the path — a live socket, a stale
+/// and owned by the server's effective user, and fail otherwise. If anything already exists at the path — a live socket, a stale
 /// socket from an earlier run, or a non-socket — bind fails and nothing is unlinked: probing it
 /// with a connect would inject an empty connection into a live server (or a foreign service),
 /// and unlinking after such a probe races with a new owner rebinding the path. Remove a stale
@@ -134,7 +158,7 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
     // in between place the socket in a public directory, briefly world-accessible under the
     // umask default before its mode is set below.
     let directory = fs::File::open(parent)?;
-    if directory.metadata()?.permissions().mode() & 0o077 != 0 {
+    if !private_to_owner(&directory.metadata()?, effective_uid()?) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "the socket's directory is not private to its owner",
@@ -302,6 +326,20 @@ mod tests {
         assert!(listen(&path).is_err());
         assert!(!path.exists());
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_private_directory_owned_by_another_user_is_refused() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        // The scratch directory is 0700 and owned by this process's user, so only the uid
+        // differs in the refused case (creating a genuinely other-owned 0700 directory would
+        // need privilege the test must not assume).
+        let directory = scratch("otherowner");
+        let metadata = fs::metadata(&directory).unwrap();
+        assert!(private_to_owner(&metadata, metadata.uid()));
+        assert!(!private_to_owner(&metadata, metadata.uid().wrapping_add(1)));
         fs::remove_dir_all(&directory).unwrap();
     }
 

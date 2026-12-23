@@ -23,12 +23,16 @@ git_rattle() {
 	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git --git-dir="$PWD/.rattle/.git" --work-tree="$PWD/.rattle" -c core.bare=false -c core.worktree="$PWD/.rattle" -c core.fsmonitor=false -c core.hooksPath=/dev/null -C .rattle "$@"
 }
 verify() {
-	local head
-	head="$(git_rattle rev-parse HEAD)"
+	local head status
+	head="$(git_rattle rev-parse HEAD)" || { echo ".rattle cannot be resolved to a commit" >&2; return 1; }
 	[ "$head" = "$commit" ] || { echo ".rattle is at $head, not the pinned $commit" >&2; return 1; }
 	# Default untracked reporting, expanded to files inside untracked directories: a planted
-	# extra file here is one Bazel might load, so it counts as a local change.
-	[ -z "$(git_rattle status --porcelain --untracked-files=all)" ] || { echo ".rattle has local changes" >&2; return 1; }
+	# extra file here is one Bazel might load, so it counts as a local change. Ignored files
+	# count too, so --ignored compares the whole worktree against the pinned tree. A failed
+	# status (e.g. a corrupt index or object store) is a verification failure, not clean:
+	# capture it separately instead of discarding the exit status in a test.
+	status="$(git_rattle status --porcelain --untracked-files=all --ignored)" || { echo ".rattle status failed; refusing to trust it" >&2; return 1; }
+	[ -z "$status" ] || { echo ".rattle has local changes" >&2; return 1; }
 }
 remove_rattle() {
 	if [ -L .rattle ]; then
