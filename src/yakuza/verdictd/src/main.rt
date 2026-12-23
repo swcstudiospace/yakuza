@@ -14,7 +14,8 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -26,6 +27,8 @@ const TIMEOUT: Duration = Duration::from_secs(1);
 const DRAIN_GRACE: Duration = Duration::from_millis(100);
 /// The largest policy file that is read.
 const POLICY_LIMIT: u64 = 64 * 1024;
+/// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set.
+const O_NONBLOCK: i32 = 0o4000;
 
 /// Reads one request to its end and answers it.
 ///
@@ -84,13 +87,19 @@ fn handle(policy: &[u16], mut stream: UnixStream) -> io::Result<()> {
 
 /// Reads and checks the policy file. A file that is not understood is an error, not a policy.
 fn load(path: &Path) -> io::Result<Vec<u16>> {
-    // Refuse anything that is not a regular file (a symlink to one is fine) before opening it:
-    // opening a FIFO blocks until a writer appears, and a device need not end.
-    if !fs::metadata(path)?.is_file() {
+    // Open first, without blocking, and check the opened handle (fstat): checking by name and
+    // then opening by name lets a swap between the two substitute a FIFO (whose read-only open
+    // blocks until a writer appears) or a different file. O_NONBLOCK makes a FIFO open return
+    // at once so the check can refuse it; it has no effect on a regular file.
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
         return Err(io::Error::new(ErrorKind::InvalidData, "the policy path is not a regular file"));
     }
     let mut text = Vec::new();
-    fs::File::open(path)?.take(POLICY_LIMIT + 1).read_to_end(&mut text)?;
+    file.take(POLICY_LIMIT + 1).read_to_end(&mut text)?;
     if text.len() as u64 > POLICY_LIMIT {
         return Err(io::Error::new(ErrorKind::InvalidData, "the policy file is too large"));
     }
@@ -112,15 +121,30 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if fs::metadata(parent)?.permissions().mode() & 0o077 != 0 {
+    let Some(file_name) = path.file_name() else {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "the socket path has no file name",
+        ));
+    };
+    // Hold the parent directory open and bind through its descriptor (/proc/self/fd/N), so
+    // the private-directory check (fstat of that handle) and the bind name the same inode.
+    // Checking the parent by path and then binding by path lets a swapped symlink or chmod
+    // in between place the socket in a public directory, briefly world-accessible under the
+    // umask default before its mode is set below.
+    let directory = fs::File::open(parent)?;
+    if directory.metadata()?.permissions().mode() & 0o077 != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "the socket's directory is not private to its owner",
         ));
     }
-    let listener = UnixListener::bind(path)?;
-    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(path);
+    let bound_path = Path::new("/proc/self/fd")
+        .join(directory.as_raw_fd().to_string())
+        .join(file_name);
+    let listener = UnixListener::bind(&bound_path)?;
+    if let Err(error) = fs::set_permissions(&bound_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&bound_path);
         return Err(error);
     }
     Ok(listener)
@@ -318,7 +342,7 @@ mod tests {
 
     #[test]
     fn a_policy_that_is_not_a_regular_file_is_refused() {
-        // A device (and likewise a FIFO, whose open would block) is refused before any open.
+        // A device (and likewise a FIFO, opened non-blocking) is refused from the opened handle.
         assert!(load(Path::new("/dev/null")).is_err());
         let directory = scratch("policynotfile");
         assert!(load(&directory).is_err());

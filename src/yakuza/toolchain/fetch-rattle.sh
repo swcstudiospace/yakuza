@@ -15,15 +15,20 @@ commit="$(cat toolchain/RATTLE_COMMIT)"
 # A pre-existing .rattle may not be ours (it is gitignored, so it can be planted or extracted
 # from an archive). Never let its config run commands while inspecting it: status would invoke
 # a core.fsmonitor from .rattle/.git/config, so override it (and hooks) on the command line,
-# which outranks local config, and keep system/global config out of it entirely.
+# which outranks local config, and keep system/global config out of it entirely. Pin the git
+# dir and worktree to .rattle itself on the command line too: a planted core.worktree in
+# .rattle/.git/config would otherwise point status at a different, clean checkout while the
+# files under .rattle that Bazel reads stay malicious.
 git_rattle() {
-	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.fsmonitor=false -c core.hooksPath=/dev/null -C .rattle "$@"
+	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git --git-dir="$PWD/.rattle/.git" --work-tree="$PWD/.rattle" -c core.bare=false -c core.worktree="$PWD/.rattle" -c core.fsmonitor=false -c core.hooksPath=/dev/null -C .rattle "$@"
 }
 verify() {
 	local head
 	head="$(git_rattle rev-parse HEAD)"
 	[ "$head" = "$commit" ] || { echo ".rattle is at $head, not the pinned $commit" >&2; return 1; }
-	[ -z "$(git_rattle status --porcelain --untracked-files=no)" ] || { echo ".rattle has local changes" >&2; return 1; }
+	# Default untracked reporting, expanded to files inside untracked directories: a planted
+	# extra file here is one Bazel might load, so it counts as a local change.
+	[ -z "$(git_rattle status --porcelain --untracked-files=all)" ] || { echo ".rattle has local changes" >&2; return 1; }
 }
 remove_rattle() {
 	if [ -L .rattle ]; then
