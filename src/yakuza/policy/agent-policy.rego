@@ -344,6 +344,7 @@ mount_ok(mount) if {
 mount_ok(mount) if {
 	not is_bind(mount.type_, mount.options)
 	mount.type_ in {"tmpfs", "devpts", "mqueue"}
+	not "remount" in mount.options
 	not shares_back(mount.options)
 }
 
@@ -351,6 +352,7 @@ mount_ok(mount) if {
 	not is_bind(mount.type_, mount.options)
 	mount.destination == kernel_mounts[mount.type_]
 	kernel_mount_options(mount)
+	not "remount" in mount.options
 	not shares_back(mount.options)
 }
 
@@ -405,25 +407,25 @@ namespaced(name) if {
 	startswith(name, prefix)
 }
 
-# A device rule that lets a container open what it should not. Making a node ("m") opens nothing.
-wide(rule) if {
-	rule.Allow
-	rule.Access != "m"
-	rule.Type != "c"
+# The character devices every container may open: null, zero, full, random, urandom, the terminal,
+# the console, ptmx and the pseudo terminals.
+openable_devices := {[1, 3], [1, 5], [1, 7], [1, 8], [1, 9], [5, 0], [5, 1], [5, 2]}
+
+pseudo_terminals := 136
+
+harmless(rule) if not rule.Allow
+
+# Making a node opens nothing.
+harmless(rule) if rule.Access == "m"
+
+harmless(rule) if {
+	rule.Type == "c"
+	[rule.Major, rule.Minor] in openable_devices
 }
 
-wide(rule) if {
-	rule.Allow
-	rule.Access != "m"
-	rule.Major <= 0
-}
-
-# Character major 1 holds the guest's memory and ports beside the harmless null, zero and random.
-wide(rule) if {
-	rule.Allow
-	rule.Access != "m"
-	rule.Major == 1
-	not rule.Minor in {3, 5, 7, 8, 9}
+harmless(rule) if {
+	rule.Type == "c"
+	rule.Major == pseudo_terminals
 }
 
 no_wide_devices(resources) if is_null(resources)
@@ -431,7 +433,7 @@ no_wide_devices(resources) if is_null(resources)
 no_wide_devices(resources) if {
 	is_object(resources)
 	every rule in resources.Devices {
-		not wide(rule)
+		harmless(rule)
 	}
 }
 

@@ -4515,6 +4515,48 @@ COMMIT
         }
     }
 
+    // A link left where the file itself, or its unfinished copy, is to go must not be written
+    // through, and one with nothing to match it under the shared directory fails the copy.
+    #[test]
+    fn test_do_copy_file_does_not_write_through_a_link() {
+        let temp_dir = tempdir().expect("creating temp dir failed");
+        let shared = temp_dir.path().join("shared");
+        let outside = temp_dir.path().join("outside");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("victim"), "kept").unwrap();
+        for link in ["leaf", "half.tmp"] {
+            std::os::unix::fs::symlink(outside.join("victim"), shared.join(link)).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, shared.join("parent")).unwrap();
+
+        let copy = |name: &str, offset: i64| {
+            let request = CopyFileRequest {
+                path: shared.join(name).to_string_lossy().into(),
+                file_mode: libc::S_IFREG | 0o644,
+                file_size: offset + 3,
+                offset,
+                data: "new".into(),
+                uid: unistd::getuid().as_raw() as i32,
+                gid: unistd::getgid().as_raw() as i32,
+                ..Default::default()
+            };
+            do_copy_file(&request, &shared)
+        };
+
+        // The link itself is replaced by the copy.
+        copy("leaf", 0).unwrap();
+        assert!(!fs::symlink_metadata(shared.join("leaf"))
+            .unwrap()
+            .is_symlink());
+        // A later piece of a copy finds the link where its unfinished file should be.
+        assert!(copy("half", 3).is_err());
+        assert!(copy("parent/victim", 0).is_err());
+
+        assert_eq!(fs::read_to_string(outside.join("victim")).unwrap(), "kept");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    }
+
     #[test]
     fn test_map_ttrpc_err_preserves_not_found() {
         let not_found_err = ttrpc_error(ttrpc::Code::NOT_FOUND, "process not found");

@@ -428,6 +428,18 @@ async fn refuses_a_container_that_reaches_further_into_the_guest() {
             r.storages
                 .push(storage("ephemeral", "tmpfs", "tmpfs", point));
         }),
+        ("every device", |r| {
+            devices(r).push(device_rule(true, "a", -1, -1, "rwm"));
+        }),
+        ("every character device", |r| {
+            devices(r).push(device_rule(true, "c", -1, -1, "rwm"));
+        }),
+        ("a character device of the guest's", |r| {
+            devices(r).push(device_rule(true, "c", 10, 232, "rwm"));
+        }),
+        ("a remounted memory file system", |r| {
+            spec(r).Mounts[1].options.push("remount".into());
+        }),
         ("an agent device", |r| r.devices.push(Default::default())),
         ("a mount shared between containers", |r| {
             r.shared_mounts.push(Default::default());
