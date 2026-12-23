@@ -3,8 +3,9 @@
 //! Asks the Yakuza verdict server before any `AgentService` request runs.
 //!
 //! The decision is made by `verdictd` (see `src/yakuza/README.md`); this module only carries the
-//! question and the answer. It fails closed: a request runs only when the server replies with the
-//! single byte 1 and then ends the connection, within [`EXCHANGE_TIMEOUT`].
+//! question and the answer. It fails closed: a request runs only when a server running as the
+//! agent's own user replies with the single byte 1 and then ends the connection, within
+//! [`EXCHANGE_TIMEOUT`].
 //!
 //! The socket path and the gate itself are fixed at build time (cargo feature `yakuza-verdict`).
 //! Neither can be changed by the host, which the gate does not trust.
@@ -31,10 +32,6 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The frame version that `verdictd` reads.
 const VERSION: u8 = 1;
 
-/// The service the gate guards. The health service reads nothing from the host but the question
-/// itself and is left alone.
-const AGENT_SERVICE: &str = "grpc.AgentService";
-
 /// The protocol definition that fixes each method's number.
 const AGENT_PROTO: &str = include_str!("../../libs/protocols/protos/agent.proto");
 
@@ -56,6 +53,8 @@ fn method_names(proto: &str) -> impl Iterator<Item = &str> {
 struct Verdicts {
     socket: PathBuf,
     timeout: Duration,
+    /// The user the server must run as. Whatever else listens on the path is not asked.
+    server_uid: u32,
 }
 
 impl Verdicts {
@@ -64,7 +63,7 @@ impl Verdicts {
         match tokio::time::timeout(self.timeout, self.exchange(method)).await {
             Ok(Ok(allowed)) => allowed,
             Ok(Err(error)) => {
-                warn!(slog_scope::logger(), "verdict server unreachable";
+                warn!(slog_scope::logger(), "could not ask the verdict server";
                     "method" => method, "error" => error.to_string());
                 false
             }
@@ -78,6 +77,12 @@ impl Verdicts {
 
     async fn exchange(&self, method: u16) -> std::io::Result<bool> {
         let mut stream = UnixStream::connect(&self.socket).await?;
+        if stream.peer_cred()?.uid() != self.server_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the verdict server runs as another user",
+            ));
+        }
         let [high, low] = method.to_be_bytes();
         stream.write_all(&[VERSION, high, low]).await?;
         stream.shutdown().await?;
@@ -118,16 +123,20 @@ impl MethodHandler for Gated {
     }
 }
 
-/// Puts the gate in front of every method of the agent service.
+/// Puts the gate in front of every method of the services given, which are the agent's own.
+/// The health service is built apart from them and is left alone: it reads nothing from the host
+/// but the question itself.
 ///
-/// Streaming methods have no gate, so any that the agent service gains are removed rather than
-/// served unchecked.
+/// Services are not picked by name, so a renamed one cannot go unchecked: a method that
+/// `agent.proto` does not list is denied. Streaming methods have no gate, so any that a service
+/// gains are removed rather than served unchecked.
 pub fn gate(services: HashMap<String, Service>) -> HashMap<String, Service> {
     gate_with(
         services,
         Verdicts {
             socket: PathBuf::from(SOCKET),
             timeout: EXCHANGE_TIMEOUT,
+            server_uid: nix::unistd::geteuid().as_raw(),
         },
     )
 }
@@ -139,7 +148,7 @@ fn gate_with(
     let verdicts = Arc::new(verdicts);
     let numbers: HashMap<&str, u16> = method_names(AGENT_PROTO).zip(0u16..).collect();
 
-    if let Some(service) = services.get_mut(AGENT_SERVICE) {
+    for service in services.values_mut() {
         service.streams.clear();
         service.methods = std::mem::take(&mut service.methods)
             .into_iter()
@@ -167,6 +176,8 @@ mod tests {
     use tokio::sync::oneshot;
     use ttrpc::MessageHeader;
 
+    const AGENT_SERVICE: &str = "grpc.AgentService";
+
     /// Answers one connection with `reply` and hands back the bytes the client sent.
     fn serve_once(socket: &Path, reply: &'static [u8]) -> oneshot::Receiver<Vec<u8>> {
         let listener = UnixListener::bind(socket).unwrap();
@@ -175,7 +186,8 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut frame = Vec::new();
             stream.read_to_end(&mut frame).await.unwrap();
-            stream.write_all(reply).await.unwrap();
+            // A client that refuses the server has already gone.
+            let _ = stream.write_all(reply).await;
             let _ = sent.send(frame);
         });
         received
@@ -185,6 +197,7 @@ mod tests {
         Verdicts {
             socket: socket.to_owned(),
             timeout: Duration::from_millis(500),
+            server_uid: nix::unistd::geteuid().as_raw(),
         }
     }
 
@@ -221,6 +234,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn denies_a_server_that_runs_as_another_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("verdictd.sock");
+        let received = serve_once(&socket, &[1]);
+        let mut verdicts = verdicts(&socket);
+        verdicts.server_uid = verdicts.server_uid.wrapping_add(1);
+
+        assert!(!verdicts.allows(0).await);
+        assert!(received.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn denies_when_no_server_listens() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -248,6 +273,10 @@ mod tests {
     }
 
     async fn call(name: &str, reply: &'static [u8]) -> (usize, Response) {
+        call_on(AGENT_SERVICE, name, reply).await
+    }
+
+    async fn call_on(service: &str, name: &str, reply: &'static [u8]) -> (usize, Response) {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("verdictd.sock");
         let _received = serve_once(&socket, reply);
@@ -255,7 +284,7 @@ mod tests {
         let mut methods: HashMap<String, Box<dyn MethodHandler + Send + Sync>> = HashMap::new();
         methods.insert(name.to_string(), Box::new(Counted(Arc::clone(&calls))));
         let services = HashMap::from([(
-            AGENT_SERVICE.to_string(),
+            service.to_string(),
             Service {
                 methods,
                 streams: HashMap::new(),
@@ -268,7 +297,7 @@ mod tests {
             metadata: HashMap::new(),
             timeout_nano: 0,
         };
-        let response = gated[AGENT_SERVICE].methods[name]
+        let response = gated[service].methods[name]
             .handler(ctx, Request::new())
             .await
             .unwrap();
@@ -294,6 +323,14 @@ mod tests {
     #[tokio::test]
     async fn denies_a_method_the_protocol_does_not_list() {
         let (calls, response) = call("RunAnything", &[1]).await;
+
+        assert_eq!(calls, 0);
+        assert_eq!(response.status().code(), Code::PERMISSION_DENIED);
+    }
+
+    #[tokio::test]
+    async fn gates_a_service_whatever_its_name() {
+        let (calls, response) = call_on("grpc.Renamed", "CreateContainer", &[0]).await;
 
         assert_eq!(calls, 0);
         assert_eq!(response.status().code(), Code::PERMISSION_DENIED);
