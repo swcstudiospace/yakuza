@@ -35,7 +35,9 @@ reply Allow = 1
 
 -- A policy file is read byte by byte. A newline is 10, `#` is 35 and the digits are 48 to 57.
 
--- One more digit, if the number still names one of the 42 methods.
+-- One more digit, if the number still names one of the 42 methods. Digit is only stated
+-- for a digit byte (48..57, as `next` ensures before calling it): below 48 the truncated
+-- subtraction in ℕ would not be the byte-minus-48 the Rust code computes under its contract.
 abbrev pub digit : ℕ → ℕ → Line
 digit number byte =
   cond (ltb (number * 10 + (byte - 48)) 42) (Number (number * 10 + (byte - 48))) Bad

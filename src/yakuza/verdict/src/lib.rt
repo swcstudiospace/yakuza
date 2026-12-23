@@ -221,3 +221,13 @@ fn refuses_a_line_it_does_not_understand() {
     assert!(policy(b"-1\n").is_none());
     assert!(policy(b"0\nallow all\n").is_none());
 }
+
+#[test]
+fn a_trailing_newline_after_a_number_adds_it_once() {
+    let once = policy(b"41\n").unwrap();
+    assert!(once.len() == 1 && once[0] == 41);
+    let twice = policy(b"41\n\n").unwrap();
+    assert!(twice.len() == 1 && twice[0] == 41);
+    assert!(policy(b"42\n").is_none());
+    assert!(policy(b"42\n\n").is_none());
+}
