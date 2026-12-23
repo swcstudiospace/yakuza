@@ -103,9 +103,10 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 #### Phase 7: Tamper-evident ledger
 **Goal**: Every sandbox action is chained and verifiable offline
 **Depends on**: Phase 5
-**Requirements**: [SEC-04, W3-06]
+**Requirements**: [SEC-04, W3-06, W3-07]
 **Success Criteria** (what must be TRUE):
   1. Editing, dropping or reordering any record fails verification
+  2. An Expander proof of a ledger segment verifies, and fails for a changed segment
 **Plans**: TBD
 
 #### Phase 8: Signed, measured guest images
@@ -120,11 +121,13 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 ### 📋 v3.0 Web3 control plane
 
 #### Phase 9: Two-chain anchoring
-**Goal**: Ledger checkpoints are anchored on Solana devnet and ICP
+**Goal**: Ledger checkpoints are anchored on Solana devnet and ICP, with EXPchain as an extra witness
 **Depends on**: Phase 7
-**Requirements**: [W3-01]
+**Requirements**: [W3-01, W3-08, W3-11]
 **Success Criteria** (what must be TRUE):
   1. Verification fails when either chain disagrees or is missing the checkpoint
+  2. A checkpoint sent to EXPchain testnet arrives unchanged on a second testnet through zkBridge
+  3. With EXPchain, zkBridge or Proof Cloud switched off, the first criterion still holds
 **Plans**: TBD
 
 #### Phase 10: Deploy admission and revocation
@@ -241,7 +244,9 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 #### Phase 23: Realm on Yakuza
 **Goal**: Realm deploys into Yakuza under admission control
 **Depends on**: Phase 22
-**Requirements**: [DEP-02]
+**Requirements**: [DEP-02, W3-09, W3-10]
 **Success Criteria** (what must be TRUE):
   1. A Realm cannot run outside an authorised Yakuza sandbox when the policy requires one
+  2. A model inference has a zkPyTorch proof that fails for a different output
+  3. A testnet settlement through Ocash happens only after the owner authorises it
 **Plans**: TBD

@@ -70,5 +70,6 @@ Agreed by the owner on 22 December 2026.
 | D1 | Rewrite order | Security core in Rattle first, then replace Kata component by component. |
 | D2 | TEE hardware | Build on the current hosts. Add TDX or SEV-SNP later. |
 | D3 | Repository | Public `swcstudiospace/yakuza`, forked from upstream Kata. |
+| D4 | Zero-knowledge and chain ecosystem | Use Polyhedra Network's product suite ([polyhedra.md](polyhedra.md)); agreed 23 December 2026. |
 
 Until D2 changes, v4.0 is deferred and no release claims confidentiality from the host.

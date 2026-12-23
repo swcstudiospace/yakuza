@@ -26,6 +26,13 @@
 - **W3-04**: Secrets are released only when t of n independent verifiers agree.
 - **W3-05**: A sandbox rolls back to a snapshot bound to a ledger checkpoint.
 - **W3-06**: No signing key is stored inside a workload's reach.
+- **W3-07**: A ledger segment has an Expander proof that a verifier accepts, and refuses when any
+  record is changed. Expander runs as a separate program.
+- **W3-08**: Checkpoints are also anchored on EXPchain testnet and witnessed through zkBridge;
+  neither replaces a W3-01 anchor, and either can be switched off.
+- **W3-09**: A workload that asks for it gets a zkPyTorch proof of its model inference.
+- **W3-10**: Paid Realm work can settle privately through Ocash, only on the owner's action.
+- **W3-11**: Hosted proving (Proof Cloud) is off by default and receives no private data.
 
 ## Trusted execution (gated on hardware)
 - **TEE-01**: SEV-SNP or TDX evidence is verified by proven Rattle code.
