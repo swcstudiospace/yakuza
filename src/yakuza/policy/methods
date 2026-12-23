@@ -1,0 +1,64 @@
+# The AgentService methods a gated guest may run, by number: a method's position in agent.proto.
+# Each one is named on the line above it. Refused: ExecProcess, GetDiagnosticData, WriteStdin, GetIPTables, SetIPTables, MemAgentMemcgSet, MemAgentCompactSet, MemHotplugByProbe, AddSwap, AddSwapPath, SetPolicy.
+# CreateContainer
+0
+# StartContainer
+1
+# RemoveContainer
+2
+# SignalProcess
+4
+# WaitProcess
+5
+# UpdateContainer
+6
+# UpdateEphemeralMounts
+7
+# StatsContainer
+8
+# PauseContainer
+9
+# ResumeContainer
+10
+# RemoveStaleVirtiofsShareMounts
+11
+# ReadStdout
+14
+# ReadStderr
+15
+# CloseStdin
+16
+# TtyWinResize
+17
+# UpdateInterface
+18
+# UpdateRoutes
+19
+# ListInterfaces
+20
+# ListRoutes
+21
+# AddARPNeighbors
+22
+# GetMetrics
+25
+# CreateSandbox
+28
+# DestroySandbox
+29
+# OnlineCPUMem
+30
+# ReseedRandomDev
+31
+# GetGuestDetails
+32
+# SetGuestDateTime
+34
+# CopyFile
+35
+# GetOOMEvent
+36
+# GetVolumeStats
+39
+# ResizeVolume
+40
