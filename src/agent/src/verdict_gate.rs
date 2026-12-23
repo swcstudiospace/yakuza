@@ -201,13 +201,58 @@ mod tests {
         }
     }
 
+    const METHODS: [&str; 42] = [
+        "CreateContainer",
+        "StartContainer",
+        "RemoveContainer",
+        "ExecProcess",
+        "SignalProcess",
+        "WaitProcess",
+        "UpdateContainer",
+        "UpdateEphemeralMounts",
+        "StatsContainer",
+        "PauseContainer",
+        "ResumeContainer",
+        "RemoveStaleVirtiofsShareMounts",
+        "GetDiagnosticData",
+        "WriteStdin",
+        "ReadStdout",
+        "ReadStderr",
+        "CloseStdin",
+        "TtyWinResize",
+        "UpdateInterface",
+        "UpdateRoutes",
+        "ListInterfaces",
+        "ListRoutes",
+        "AddARPNeighbors",
+        "GetIPTables",
+        "SetIPTables",
+        "GetMetrics",
+        "MemAgentMemcgSet",
+        "MemAgentCompactSet",
+        "CreateSandbox",
+        "DestroySandbox",
+        "OnlineCPUMem",
+        "ReseedRandomDev",
+        "GetGuestDetails",
+        "MemHotplugByProbe",
+        "SetGuestDateTime",
+        "CopyFile",
+        "GetOOMEvent",
+        "AddSwap",
+        "AddSwapPath",
+        "GetVolumeStats",
+        "ResizeVolume",
+        "SetPolicy",
+    ];
+
     #[test]
     fn methods_are_numbered_in_the_order_of_the_protocol() {
         let names: Vec<_> = method_names(AGENT_PROTO).collect();
 
-        assert_eq!(names.first(), Some(&"CreateContainer"));
-        assert_eq!(names.last(), Some(&"SetPolicy"));
-        assert_eq!(names.len(), 42);
+        // A policy names a method by its number, so a method that moves changes what a policy
+        // allows. The whole order is pinned: add new methods at the end.
+        assert_eq!(names, METHODS);
     }
 
     #[tokio::test]
