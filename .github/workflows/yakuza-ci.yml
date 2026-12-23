@@ -31,7 +31,7 @@ jobs:
   rattle:
     name: Rattle build and proofs
     # Only the runner pool has the Rattle compiler, and fork pull requests never run there, so for
-    # them this job is skipped and the same checks run when the change reaches main.
+    # them this job is skipped, and the gate refuses a fork that changes the security core.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, ci-pool]
     # A fresh runner also proves Rattle's own libraries.
@@ -78,6 +78,8 @@ jobs:
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
+    permissions:
+      pull-requests: read
     steps:
       - name: Require every build check to pass
         env:
@@ -85,7 +87,21 @@ jobs:
           VULNS: ${{ needs.govulncheck.result }}
           RATTLE: ${{ needs.rattle.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          CHANGED: ${{ github.event.pull_request.changed_files }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           test "$BUILD" = success
           test "$VULNS" = success
-          test "$RATTLE" = success || { test "$FORK" = true && test "$RATTLE" = skipped; }
+          [[ "$RATTLE" != success ]] || exit 0
+          # Only a fork may go without the Rattle job, and only if it leaves the security core alone.
+          test "$FORK" = true
+          test "$RATTLE" = skipped
+          # The files API lists at most 3000 files, so a larger change cannot be shown to be safe.
+          test "$CHANGED" -le 3000
+          files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"
+          if grep -qE '^(src/yakuza/|src/libs/protocols/protos/agent\.proto$)' <<<"$files"; then
+            echo "::error::A fork cannot change the security core, because Rattle does not run for it. A maintainer can bring the change in on a branch here."
+            exit 1
+          fi

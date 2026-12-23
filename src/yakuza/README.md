@@ -53,7 +53,8 @@ toolchain/check-methods.sh         # the method count still matches agent.proto
 ```
 
 CI runs the same build, proofs and tests on the self-hosted pool, whose image holds the compiler.
-A pull request from a fork never runs there, so this part is checked when it reaches `main`.
+A pull request from a fork never runs there, so `Yakuza CI` refuses a fork that changes `src/yakuza` or
+`agent.proto`; a maintainer brings such a change in on a branch of this repository.
 
 With a compiler already on the host, `toolchain/use-rattle.sh /path/to/rattle` writes `local/` and
 `user.bazelrc`; pass the latter with `--bazelrc="$PWD/user.bazelrc"`.
