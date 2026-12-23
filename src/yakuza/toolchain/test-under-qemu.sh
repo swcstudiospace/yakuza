@@ -14,5 +14,10 @@ for harness in "${name}_harness" "${name}_io_harness"; do
 	printf '#!/bin/sh\nexec qemu-x86_64 -cpu max "%s" "$@"\n' "$out/$harness" >"$wrappers/$harness"
 	chmod +x "$wrappers/$harness"
 done
-list="$(find "$out" -maxdepth 1 -name '*.test-list' | head -n 1)"
+mapfile -t lists < <(find "$out" -maxdepth 1 -name '*.test-list' -print)
+if [ "${#lists[@]}" -ne 1 ]; then
+	echo "expected exactly one *.test-list in $out, found ${#lists[@]}: ${lists[*]:-none}" >&2
+	exit 1
+fi
+list="${lists[0]}"
 bash "$runfiles/rattle+/bazel/run_tests.sh" "$wrappers/${name}_harness" "$wrappers/${name}_io_harness" "$list"

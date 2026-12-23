@@ -62,15 +62,32 @@ fn load(path: &Path) -> io::Result<Vec<u16>> {
 
 /// Binds the socket, readable and writable by its owner alone.
 ///
-/// The socket exists for a moment before its mode is set, so its directory must be private too.
-/// A socket left by an earlier run is replaced. One that still answers, or anything that is not a
-/// socket, stays and makes this fail.
+/// The socket exists for a moment before its mode is set, so bind only in a directory private to
+/// its owner and fail otherwise. A socket left by an earlier run is replaced, but only when the
+/// connect is refused, as it is for a socket no one listens on. One that still answers, or whose
+/// connect fails for any other reason, stays and makes this fail, as does anything that is not a
+/// socket.
 fn listen(path: &Path) -> io::Result<UnixListener> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if fs::metadata(parent)?.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "the socket's directory is not private to its owner",
+        ));
+    }
     if fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_socket()) {
-        if UnixStream::connect(path).is_ok() {
-            return Err(io::Error::new(ErrorKind::AddrInUse, "another server answers there"));
+        match UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(io::Error::new(ErrorKind::AddrInUse, "another server answers there"))
+            }
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                fs::remove_file(path)?;
+            }
+            Err(error) => return Err(error),
         }
-        fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -124,6 +141,7 @@ mod tests {
         let directory = env::temp_dir().join(format!("verdictd-{}-{name}", process::id()));
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         directory
     }
 
@@ -174,6 +192,32 @@ mod tests {
         let second = listen(&path).unwrap();
         assert!(fs::metadata(&path).unwrap().permissions().mode() & 0o777 == 0o600);
         drop(second);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_socket_in_a_public_directory_is_refused() {
+        let directory = scratch("public");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = directory.join("socket");
+        assert!(listen(&path).is_err());
+        assert!(!path.exists());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_live_socket_is_not_unlinked_when_connect_fails() {
+        let directory = scratch("live");
+        let path = directory.join("socket");
+        let first = listen(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        assert!(listen(&path).is_err());
+        assert!(fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_socket());
+        drop(first);
         fs::remove_dir_all(&directory).unwrap();
     }
 
