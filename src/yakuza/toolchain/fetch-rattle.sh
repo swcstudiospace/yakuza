@@ -24,9 +24,16 @@ commit="$(cat toolchain/RATTLE_COMMIT)"
 # pinned contents for an altered file so status reports it clean. The driver name is chosen
 # by the planted attributes, so enumerate every filter driver the effective config defines
 # (config --list only reads config; it runs no filter) and override each one to cat, which
-# passes the worktree bytes through unchanged.
+# passes the worktree bytes through unchanged. Disable sparse checkout too: a planted
+# core.sparseCheckout with .git/info/sparse-checkout would make verify's read-tree mark
+# excluded paths skip-worktree in the fresh index, so status would ignore altered files
+# there while Bazel still reads them from the worktree. And disable lazy fetching
+# (GIT_NO_LAZY_FETCH): a planted promisor remote would otherwise let a missing object
+# needed by read-tree invoke that remote's transport (e.g. a planted core.sshCommand or
+# credential helper in .rattle/.git/config) during inspection, running attacker code
+# before verification could fail.
 git_rattle_base() {
-	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 git --no-replace-objects --git-dir="$PWD/.rattle/.git" --work-tree="$PWD/.rattle" -c core.bare=false -c core.worktree="$PWD/.rattle" -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.autocrlf=false -C .rattle "$@"
+	GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-replace-objects --git-dir="$PWD/.rattle/.git" --work-tree="$PWD/.rattle" -c core.bare=false -c core.worktree="$PWD/.rattle" -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.autocrlf=false -c core.sparseCheckout=false -C .rattle "$@"
 }
 git_rattle() {
 	local -a filter_args=()
