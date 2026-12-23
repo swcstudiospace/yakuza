@@ -4,9 +4,10 @@
 //!
 //! Its client is the process that starts it, which gives it one end of a socket pair as both
 //! standard input and standard output. Nothing else can connect: there is no path to bind, replace
-//! or race. The client sends one frame (see the `verdict` crate) and reads one byte, as often as it
-//! likes, one question at a time. It may run the request only if that byte is 1. The server ends
-//! when the client closes the channel.
+//! or race. The client sends a question and reads its reply, as often as it likes, one at a time.
+//! A question is a sequence byte and one frame (see the `verdict` crate); the reply is the same
+//! sequence byte and the answer, so that a reply can't be taken for another question's. The client
+//! may run the request only if the answer is 1. The server ends when the client closes the channel.
 //!
 //! This file is the I/O around the proved core. It is in the Rust dialect, which is checked for
 //! memory safety but has no contract, so only its tests say what it does. Every answer it sends
@@ -19,26 +20,27 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::{env, fs, process};
 
-/// The length of one frame.
-const FRAME: usize = 3;
+/// The length of one question: its sequence byte, then a frame.
+const QUESTION: usize = 4;
 /// The largest policy file that is read.
 const POLICY_LIMIT: u64 = 64 * 1024;
 /// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set.
 const O_NONBLOCK: i32 = 0o4000;
 
-/// The next frame, or `None` when the channel closes between frames.
+/// The next question, or `None` when the channel closes between questions.
 ///
-/// A channel that closes inside a frame is an error, and the partial frame gets no answer.
-fn read_frame(input: &mut impl Read) -> io::Result<Option<[u8; FRAME]>> {
-    let mut frame = [0; FRAME];
+/// A channel that closes inside a question is an error, and the partial question gets no answer.
+/// The read has no deadline: a client that gives up closes the channel, which ends it.
+fn read_question(input: &mut impl Read) -> io::Result<Option<[u8; QUESTION]>> {
+    let mut question = [0; QUESTION];
     let mut len = 0;
-    while len < FRAME {
-        match input.read(&mut frame[len..]) {
+    while len < QUESTION {
+        match input.read(&mut question[len..]) {
             Ok(0) if len == 0 => return Ok(None),
             Ok(0) => {
                 return Err(io::Error::new(
                     ErrorKind::UnexpectedEof,
-                    "the channel closed inside a frame",
+                    "the channel closed inside a question",
                 ))
             }
             Ok(count) => len += count,
@@ -46,13 +48,14 @@ fn read_frame(input: &mut impl Read) -> io::Result<Option<[u8; FRAME]>> {
             Err(error) => return Err(error),
         }
     }
-    Ok(Some(frame))
+    Ok(Some(question))
 }
 
-/// Answers each frame in turn, for as long as the channel is open.
+/// Answers each question in turn, for as long as the channel is open.
 fn serve(policy: &[u16], mut input: impl Read, mut output: impl Write) -> io::Result<()> {
-    while let Some(frame) = read_frame(&mut input)? {
-        output.write_all(&[verdict::answer(policy, &frame)])?;
+    while let Some(question) = read_question(&mut input)? {
+        let frame = [question[1], question[2], question[3]];
+        output.write_all(&[question[0], verdict::answer(policy, &frame)])?;
         output.flush()?;
     }
     Ok(())
@@ -153,9 +156,9 @@ mod tests {
 
     #[test]
     fn each_question_is_answered_in_turn() {
-        let (ended, output) = replies(&[1, 0, 0, 1, 0, 1, 2, 0, 0]);
+        let (ended, output) = replies(&[7, 1, 0, 0, 8, 1, 0, 1, 9, 2, 0, 0]);
         assert!(ended.is_ok());
-        assert!(output == [1, 0, 0]);
+        assert!(output == [7, 1, 8, 0, 9, 0]);
     }
 
     #[test]
@@ -166,21 +169,21 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_frame_gets_no_answer() {
-        let (ended, output) = replies(&[1, 0, 0, 1, 0]);
+    fn a_partial_question_gets_no_answer() {
+        let (ended, output) = replies(&[5, 1, 0, 0, 6, 1, 0]);
         assert!(ended.is_err());
-        assert!(output == [1]);
+        assert!(output == [5, 1]);
     }
 
     #[test]
-    fn a_frame_that_arrives_in_pieces_is_read_whole() {
+    fn a_question_that_arrives_in_pieces_is_read_whole() {
         let mut output = Vec::new();
         let input = Trickle {
-            bytes: &[1, 0, 0],
+            bytes: &[3, 1, 0, 0],
             interrupted: false,
         };
         serve(&[0], input, &mut output).unwrap();
-        assert!(output == [1]);
+        assert!(output == [3, 1]);
     }
 
     #[test]
@@ -188,11 +191,11 @@ mod tests {
         let (mut client, server) = UnixStream::pair().unwrap();
         let output = server.try_clone().unwrap();
         let serving = thread::spawn(move || serve(&[0], server, output));
-        for (frame, expected) in [([1, 0, 0], 1), ([1, 0, 1], 0), ([1, 0, 0], 1)] {
-            client.write_all(&frame).unwrap();
-            let mut reply = [9];
+        for (question, expected) in [([0, 1, 0, 0], 1), ([1, 1, 0, 1], 0), ([2, 1, 0, 0], 1)] {
+            client.write_all(&question).unwrap();
+            let mut reply = [9, 9];
             client.read_exact(&mut reply).unwrap();
-            assert!(reply == [expected]);
+            assert!(reply == [question[0], expected]);
         }
         client.shutdown(Shutdown::Write).unwrap();
         assert!(serving.join().unwrap().is_ok());

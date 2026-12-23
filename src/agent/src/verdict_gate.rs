@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -93,18 +94,30 @@ const METHODS: [&str; 42] = [
     "SetPolicy",
 ];
 
+/// The one method that no policy file can allow. It replaces the rules that the second check reads,
+/// so a host that could call it could switch that check off.
+const NEVER_ALLOWED: &str = "SetPolicy";
+
 /// The channel to the verdict server.
+#[derive(Debug)]
+struct Channel {
+    stream: UnixStream,
+    /// The sequence byte of the next question.
+    next: u8,
+}
+
+/// Asks the verdict server, one question at a time.
 #[derive(Debug)]
 struct Verdicts {
     /// `None` once there is no server, or once the channel can no longer be trusted.
-    channel: Mutex<Option<UnixStream>>,
+    channel: Mutex<Option<Channel>>,
     timeout: Duration,
 }
 
 impl Verdicts {
     fn new(channel: Option<UnixStream>, timeout: Duration) -> Self {
         Verdicts {
-            channel: Mutex::new(channel),
+            channel: Mutex::new(channel.map(|stream| Channel { stream, next: 0 })),
             timeout,
         }
     }
@@ -112,6 +125,7 @@ impl Verdicts {
     /// Whether the server allows the method with this number. Every failure is a denial.
     async fn allows(self: Arc<Self>, method: u16) -> bool {
         // A task of its own, so that a caller that gives up cannot leave a question half asked.
+        // It ends within two timeouts, whether or not anyone still waits for it.
         tokio::spawn(async move { self.ask(method).await })
             .await
             .unwrap_or(false)
@@ -125,13 +139,14 @@ impl Verdicts {
         };
         // Taken out, and put back only after a sound exchange: a late or stray reply must never
         // be read as the answer to a later question.
-        let Some(mut stream) = channel.take() else {
+        let Some(mut open) = channel.take() else {
             return false;
         };
-        let failure = match tokio::time::timeout(self.timeout, exchange(&mut stream, method)).await
-        {
+        let asked = exchange(&mut open.stream, open.next, method);
+        let failure = match tokio::time::timeout(self.timeout, asked).await {
             Ok(Ok(reply @ (0 | 1))) => {
-                *channel = Some(stream);
+                open.next = open.next.wrapping_add(1);
+                *channel = Some(open);
                 return reply == 1;
             }
             Ok(Ok(reply)) => format!("unknown reply {reply}"),
@@ -144,14 +159,22 @@ impl Verdicts {
     }
 }
 
-/// Sends one question and reads its one-byte reply.
-async fn exchange(stream: &mut UnixStream, method: u16) -> io::Result<u8> {
+/// Sends one question and reads its reply, which must carry the question's sequence byte. A byte
+/// left over from an earlier reply therefore cannot answer this question.
+async fn exchange(stream: &mut UnixStream, sequence: u8, method: u16) -> io::Result<u8> {
     nothing_waiting(stream)?;
     let [high, low] = method.to_be_bytes();
-    stream.write_all(&[VERSION, high, low]).await?;
-    let reply = stream.read_u8().await?;
+    stream.write_all(&[sequence, VERSION, high, low]).await?;
+    let mut reply = [0; 2];
+    stream.read_exact(&mut reply).await?;
     nothing_waiting(stream)?;
-    Ok(reply)
+    if reply[0] != sequence {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the verdict server answered another question",
+        ));
+    }
+    Ok(reply[1])
 }
 
 /// Fails if the server has closed the channel, or has sent anything that was not asked for.
@@ -174,20 +197,44 @@ fn start_server(server: &Path, policy: &Path) -> io::Result<UnixStream> {
     let replies = theirs.try_clone()?;
     // The agent's SIGCHLD handler reaps every child, this one included.
     #[allow(clippy::zombie_processes)]
-    Command::new(server)
+    let mut command = Command::new(server);
+    command
         .arg(policy)
         .env_clear()
+        .current_dir("/")
         .stdin(Stdio::from(OwnedFd::from(theirs)))
-        .stdout(Stdio::from(OwnedFd::from(replies)))
-        .spawn()?;
+        .stdout(Stdio::from(OwnedFd::from(replies)));
+    // Standard error stays the agent's, so that the server's reason for ending reaches its log.
+    // Nothing else is passed on.
+    // SAFETY: the closure makes one system call, which is safe between fork and exec.
+    unsafe {
+        command.pre_exec(close_other_files_on_exec);
+    }
+    command.spawn()?;
     ours.set_nonblocking(true)?;
     UnixStream::from_std(ours)
+}
+
+/// Marks every file descriptor above standard error to be closed when the server is run.
+fn close_other_files_on_exec() -> io::Result<()> {
+    // A kernel without close_range refuses this, and the agent's own files are opened that way
+    // already, so there is nothing to report.
+    // SAFETY: close_range takes three integers and touches no memory of ours.
+    unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        );
+    }
+    Ok(())
 }
 
 /// A method handler that runs its inner handler only when the verdict server allows it.
 struct Gated {
     name: String,
-    /// The method's number, or `None` when `agent.proto` does not list it, which is a denial.
+    /// The method's number, or `None` for one that is denied without asking.
     number: Option<u16>,
     verdicts: Arc<Verdicts>,
     inner: Box<dyn MethodHandler + Send + Sync>,
@@ -214,13 +261,14 @@ impl MethodHandler for Gated {
     }
 }
 
-/// Puts the gate in front of every method of the services given, which are the agent's own.
+/// Puts the gate in front of the methods of the services given, which are the agent's own.
 /// The health service is built apart from them and is left alone: it reads nothing from the host
 /// but the question itself.
 ///
 /// Services are not picked by name, so a renamed one cannot go unchecked: a method that
-/// `agent.proto` does not list is denied. Streaming methods have no gate, so any that a service
-/// gains are removed rather than served unchecked.
+/// `agent.proto` does not list is denied, and so is `SetPolicy`, without asking. The gate covers
+/// unary methods only. `AgentService` has no streaming ones (a test holds this), and one that
+/// appeared would be removed, not served without a verdict.
 ///
 /// Starts the verdict server, so call it from a Tokio runtime, and before serving any request.
 pub fn gate(services: HashMap<String, Service>) -> HashMap<String, Service> {
@@ -237,7 +285,8 @@ fn gate_with(
     mut services: HashMap<String, Service>,
     verdicts: Arc<Verdicts>,
 ) -> HashMap<String, Service> {
-    let numbers: HashMap<&str, u16> = METHODS.iter().copied().zip(0u16..).collect();
+    let mut numbers: HashMap<&str, u16> = METHODS.iter().copied().zip(0u16..).collect();
+    numbers.remove(NEVER_ALLOWED);
 
     for service in services.values_mut() {
         service.streams.clear();
@@ -276,18 +325,19 @@ mod tests {
         let (asked, questions) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut replies = replies.iter();
-            let mut frame = [0; 3];
-            while server.read_exact(&mut frame).await.is_ok() {
-                let _ = asked.send(frame);
+            let mut question = [0; 4];
+            while server.read_exact(&mut question).await.is_ok() {
+                let _ = asked.send(question);
                 if let Some(reply) = replies.next() {
-                    server.write_all(reply).await.unwrap();
+                    let reply = [&question[..1], reply].concat();
+                    server.write_all(&reply).await.unwrap();
                 }
             }
         });
         (verdicts(Some(client)), questions)
     }
 
-    type Questions = mpsc::UnboundedReceiver<[u8; 3]>;
+    type Questions = mpsc::UnboundedReceiver<[u8; 4]>;
 
     fn verdicts(channel: Option<UnixStream>) -> Arc<Verdicts> {
         Arc::new(Verdicts::new(channel, Duration::from_millis(500)))
@@ -315,7 +365,7 @@ mod tests {
         assert!(Arc::clone(&verdicts).allows(0x0102).await);
         assert!(!Arc::clone(&verdicts).allows(3).await);
         assert!(Arc::clone(&verdicts).allows(4).await);
-        for expected in [[VERSION, 1, 2], [VERSION, 0, 3], [VERSION, 0, 4]] {
+        for expected in [[0, VERSION, 1, 2], [1, VERSION, 0, 3], [2, VERSION, 0, 4]] {
             assert_eq!(questions.recv().await.unwrap(), expected);
         }
     }
@@ -339,7 +389,7 @@ mod tests {
 
         assert!(!Arc::clone(&verdicts).allows(0).await);
         // The reply to the first question arrives now. Nothing may take it for the next one.
-        let _ = server.write_all(&[1]).await;
+        let _ = server.write_all(&[0, 1]).await;
         assert!(!Arc::clone(&verdicts).allows(1).await);
     }
 
@@ -348,17 +398,30 @@ mod tests {
         let (client, mut server) = UnixStream::pair().unwrap();
         let verdicts = verdicts(Some(client));
         let caller = tokio::spawn(Arc::clone(&verdicts).allows(0));
-        let mut frame = [0; 3];
-        server.read_exact(&mut frame).await.unwrap();
+        let mut question = [0; 4];
+        server.read_exact(&mut question).await.unwrap();
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
-        server.write_all(&[0]).await.unwrap();
+        server.write_all(&[0, 0]).await.unwrap();
 
         let next = tokio::spawn(Arc::clone(&verdicts).allows(1));
-        server.read_exact(&mut frame).await.unwrap();
-        server.write_all(&[1]).await.unwrap();
+        server.read_exact(&mut question).await.unwrap();
+        server.write_all(&[1, 1]).await.unwrap();
 
         assert!(next.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_another_question_is_refused() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let verdicts = verdicts(Some(client));
+        let asked = tokio::spawn(Arc::clone(&verdicts).allows(0));
+        let mut question = [0; 4];
+        server.read_exact(&mut question).await.unwrap();
+        server.write_all(&[question[0] + 1, 1]).await.unwrap();
+
+        assert!(!asked.await.unwrap());
+        assert!(!Arc::clone(&verdicts).allows(0).await);
     }
 
     #[tokio::test]
@@ -370,7 +433,7 @@ mod tests {
         drop(turn);
 
         assert!(Arc::clone(&verdicts).allows(1).await);
-        assert_eq!(questions.recv().await.unwrap(), [VERSION, 0, 1]);
+        assert_eq!(questions.recv().await.unwrap(), [0, VERSION, 0, 1]);
     }
 
     #[tokio::test]
@@ -389,8 +452,8 @@ mod tests {
         let script = dir.path().join("server.sh");
         std::fs::write(
             &script,
-            "/usr/bin/head -c 3 >/dev/null; printf '\\001'\n\
-             /usr/bin/head -c 3 >/dev/null; printf '\\000'\n",
+            "/usr/bin/head -c 4 >/dev/null; printf '\\000\\001'\n\
+             /usr/bin/head -c 4 >/dev/null; printf '\\001\\000'\n",
         )
         .unwrap();
         let channel = start_server(Path::new("/bin/sh"), &script).unwrap();
@@ -464,6 +527,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn never_allows_the_method_that_would_replace_the_policy() {
+        let (calls, response) = call(NEVER_ALLOWED, &[&[1]]).await;
+
+        assert_eq!(calls, 0);
+        assert_eq!(response.status().code(), Code::PERMISSION_DENIED);
+    }
+
+    #[tokio::test]
     async fn denies_a_method_the_protocol_does_not_list() {
         let (calls, response) = call("RunAnything", &[&[1]]).await;
 
@@ -499,6 +570,7 @@ mod tests {
 
         assert_eq!(service.methods.len(), METHODS.len());
         assert!(service.streams.is_empty());
+        let mut sequence = 0u8;
         for (number, name) in (0u16..).zip(METHODS) {
             let response = service.methods[name]
                 .handler(context(), Request::new())
@@ -506,12 +578,17 @@ mod tests {
                 .unwrap();
 
             assert_eq!(response.status().code(), Code::PERMISSION_DENIED, "{name}");
+            if name == NEVER_ALLOWED {
+                continue;
+            }
             let [high, low] = number.to_be_bytes();
             assert_eq!(
                 questions.recv().await.unwrap(),
-                [VERSION, high, low],
+                [sequence, VERSION, high, low],
                 "{name}"
             );
+            sequence += 1;
         }
+        assert!(questions.try_recv().is_err());
     }
 }

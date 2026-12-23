@@ -42,10 +42,14 @@ position, from 0, among the `rpc` lines of `service AgentService` in
 `src/libs/protocols/protos/agent.proto`. Lines may also be empty or start with `#`. The server does
 not start on a file it can't read whole.
 
-For each question the client sends three bytes (the version, 1, then the method's number, most
-significant byte first) and reads one byte. It may run the request only if that byte is 1. The agent
-drops the channel on any other reply, on extra bytes, or when no reply comes in five seconds, and
-then denies every request until the guest restarts.
+For each question the client sends four bytes (a sequence byte, the version, 1, then the method's
+number, most significant byte first) and reads two: the sequence byte again and the answer. It may
+run the request only if the answer is 1. The agent drops the channel on any other reply, on extra
+bytes, or when no reply comes in five seconds, and then denies every request until the guest
+restarts.
+
+A gated agent refuses `SetPolicy` whatever the policy file says, because that request replaces the
+rules of the second check. Give the agent its Rego policy in the guest image or the pod's init data.
 
 A process that is already root inside the guest can still tamper with the agent or the server in
 memory, or replace the server's binary before the agent starts it. The content check is what stands

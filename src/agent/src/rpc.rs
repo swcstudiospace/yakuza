@@ -2112,6 +2112,8 @@ pub async fn start(
     #[cfg(feature = "yakuza-verdict")]
     let aservice = crate::verdict_gate::gate(aservice);
 
+    // Health stays outside the gate on purpose: it carries no operation on the guest, and the
+    // runtime has to be able to ask whether the agent is alive.
     let health_service = Box::new(HealthService {});
     let hservice = health_ttrpc::create_health(Arc::new(*health_service));
 
@@ -2823,8 +2825,9 @@ mod tests {
     use tempfile::{tempdir, TempDir};
     use test_utils::{assert_result, skip_if_not_root};
 
-    /// With the policy engine built in and no policy loaded, every request is refused. A test of
-    /// what a handler does loads the permissive policy first.
+    /// With the policy engine built in and no policy loaded, a handler that checks the policy
+    /// refuses its request. A test that needs such a handler to run loads the permissive policy
+    /// first; CI runs the whole suite that way, with the verdict gate compiled in.
     async fn allow_every_request() {
         #[cfg(feature = "agent-policy")]
         crate::AGENT_POLICY
