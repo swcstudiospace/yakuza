@@ -1,0 +1,41 @@
+# Yakuza's required CI. It reuses upstream Kata's build-checks matrix unchanged
+# (check, test and root test for each component) so upstream merges stay clean.
+# Branch protection requires the single "Yakuza CI" job at the end.
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # A newer push to a pull request cancels its superseded run; pushes to main each run.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-checks:
+    uses: ./.github/workflows/build-checks.yaml
+    with:
+      # amd64 only, by design: Yakuza targets x86-64 Linux, as Rattle does. CI_RUNNER, while set, is the self-hosted pool; fork pull requests always stay GitHub-hosted.
+      instance: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
+
+  govulncheck:
+    uses: ./.github/workflows/govulncheck.yaml
+
+  gate:
+    name: Yakuza CI
+    needs: [build-checks, govulncheck]
+    if: always()
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      - name: Require every build check to pass
+        env:
+          BUILD: ${{ needs.build-checks.result }}
+          VULNS: ${{ needs.govulncheck.result }}
+        run: test "$BUILD" = success && test "$VULNS" = success
