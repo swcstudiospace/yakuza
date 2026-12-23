@@ -217,16 +217,19 @@ fn start_server(server: &Path, policy: &Path) -> io::Result<UnixStream> {
 
 /// Marks every file descriptor above standard error to be closed when the server is run.
 fn close_other_files_on_exec() -> io::Result<()> {
-    // A kernel without close_range refuses this, and the agent's own files are opened that way
-    // already, so there is nothing to report.
+    // A kernel without close_range (before 5.11 for this flag) refuses this. The server is then
+    // not started, so every request is denied.
     // SAFETY: close_range takes three integers and touches no memory of ours.
-    unsafe {
+    let refused = unsafe {
         libc::syscall(
             libc::SYS_close_range,
             3 as libc::c_uint,
             libc::c_uint::MAX,
             libc::CLOSE_RANGE_CLOEXEC,
-        );
+        )
+    } != 0;
+    if refused {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }

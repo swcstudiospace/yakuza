@@ -437,6 +437,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     result
 }
 
+/// Whether every request has to pass the gate. The host sets the kernel parameters and supplies the
+/// init data, so nothing it says there may get around the gate: a gated agent gives no shell, and
+/// judges what a request asks for by the rules in its guest image and no others.
+const GATED: bool = cfg!(feature = "yakuza-verdict");
+
 #[instrument]
 async fn start_sandbox(
     logger: &Logger,
@@ -447,7 +452,9 @@ async fn start_sandbox(
 ) -> Result<()> {
     let debug_console_vport = config.debug_console_vport as u32;
 
-    if config.debug_console {
+    if config.debug_console && GATED {
+        warn!(logger, "a gated agent has no debug console");
+    } else if config.debug_console {
         let debug_console_task = tokio::task::spawn(console::debug_console_handler(
             logger.clone(),
             debug_console_vport,
@@ -505,7 +512,7 @@ async fn start_sandbox(
     // if policy is given via initdata, use it
     #[cfg(feature = "agent-policy")]
     if let Some(initdata_return_value) = initdata_return_value {
-        if let Some(policy) = &initdata_return_value._policy {
+        if let Some(policy) = init_data_rules(initdata_return_value._policy.as_deref())? {
             info!(logger, "using policy from initdata");
             AGENT_POLICY
                 .lock()
@@ -890,10 +897,30 @@ async fn initialize_policy() -> Result<()> {
         .await
         .initialize(
             AGENT_CONFIG.log_level.as_usize(),
-            AGENT_CONFIG.policy_file.clone(),
+            configured_rules_file(&AGENT_CONFIG.policy_file),
             None,
         )
         .await
+}
+
+/// The rules file to load, where an empty name is the guest image's own.
+#[cfg(feature = "agent-policy")]
+fn configured_rules_file(configured: &str) -> String {
+    if GATED {
+        String::new()
+    } else {
+        configured.to_string()
+    }
+}
+
+/// The rules to take from the init data. A gated agent does not start on init data that carries
+/// any: dropping them could leave it with looser rules than the pod asked for.
+#[cfg(feature = "agent-policy")]
+fn init_data_rules(rules: Option<&str>) -> Result<Option<&str>> {
+    if GATED && rules.is_some() {
+        bail!("init data carries a policy, and a gated agent takes its rules from the image only");
+    }
+    Ok(rules)
 }
 
 // The Rust standard library had suppressed the default SIGPIPE behavior,
@@ -916,6 +943,20 @@ use kata_agent_policy::policy::AgentPolicy;
 
 #[cfg(test)]
 mod tests {
+    // CI runs this with the verdict gate and without it.
+    #[cfg(feature = "agent-policy")]
+    #[test]
+    fn a_gated_agent_takes_its_rules_from_the_image_only() {
+        let gated = cfg!(feature = "yakuza-verdict");
+
+        assert_eq!(
+            super::configured_rules_file("/run/x.rego").is_empty(),
+            gated
+        );
+        assert_eq!(super::init_data_rules(Some("package x")).is_err(), gated);
+        assert!(super::init_data_rules(None).unwrap().is_none());
+    }
+
     use super::*;
     use test_utils::TestUserType;
     use test_utils::{assert_result, skip_if_not_root, skip_if_root};

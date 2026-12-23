@@ -18,8 +18,13 @@ Every `AgentService` request has to pass both.
 
 1. **Its kind.** The agent asks `verdictd`, which answers from its policy of method numbers.
 2. **What it asks for.** The gated build turns on the agent's policy engine (`agent-policy`), which
-   judges the request's contents against a Rego policy, from `/etc/kata-opa/default-policy.rego` or
-   the pod's init data. Without a policy file the agent does not start.
+   judges the request's contents against the Rego policy in the guest image,
+   `/etc/kata-opa/default-policy.rego`. Without that file the agent does not start.
+
+The host sets the guest's kernel parameters, supplies its init data and sends its requests, so none
+of them may get around the two checks: a gated agent has no debug console (that is a shell for the
+host), ignores `agent.policy_file`, does not start on init data that carries a policy, and refuses
+`SetPolicy` whatever either policy says.
 
 The second check is as strict as its policy. `src/kata-opa/allow-all.rego`, which the rootfs builder
 installs unless told otherwise, lets any contents through (and has no rule for the iptables,
@@ -48,12 +53,12 @@ run the request only if the answer is 1. The agent drops the channel on any othe
 bytes, or when no reply comes in five seconds, and then denies every request until the guest
 restarts.
 
-A gated agent refuses `SetPolicy` whatever the policy file says, because that request replaces the
-rules of the second check. Give the agent its Rego policy in the guest image or the pod's init data.
-
 A process that is already root inside the guest can still tamper with the agent or the server in
 memory, or replace the server's binary before the agent starts it. The content check is what stands
 between the host and that position, so a policy that allows privileged containers gives it away.
+
+Nothing here holds against a host that boots a different guest or reads this one's memory. That
+needs confidential hardware and attestation, which are still to come.
 
 ## What is proved
 
