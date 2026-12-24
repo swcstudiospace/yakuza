@@ -291,10 +291,11 @@ anchor_evm/anchor-evm.sh hash <artifact>
 These are witnesses beside the two required chains. `YakuzaAnchor` (`anchor_evm/src/`) on EXPchain
 testnet keeps the lines that one writer adds; `relay` has it send one of them through zkBridge to a
 `YakuzaWitness` on Sepolia or BSC testnet (`<copy-chain>` is `sepolia` or `bsc-testnet`), which
-takes a line only from zkBridge and only as sent by that contract. Neither contract has an owner,
-an upgrade or a way to remove a line. `read`'s file goes to `anchor_verify check --expchain` and
+takes a line only from zkBridge and only as sent by that contract. Both take only lines in the form
+of an anchor. Neither has an owner, an upgrade or a way to remove a line. `read`'s file goes to `anchor_verify check --expchain` and
 `read-copy`'s to `--bridge`; leaving either out changes nothing, and a conflict on either refuses.
-The script needs Foundry's `cast`, jq and, to write, `anchor_verify`. CI runs it against two chains
+The script needs Foundry's `cast`, jq and, to write, `anchor_verify`. CI installs the Foundry that
+`anchor_evm/tools/package-lock.json` pins by hash, and runs the script against chains
 on the runner with a stand-in for zkBridge (`toolchain/test-anchor-evm.sh`). **Nothing has been
 deployed or sent to any testnet, so neither EXPchain nor the real zkBridge has been tried.**
 
@@ -321,10 +322,13 @@ Sepolia 119, BSC testnet 103). Polyhedra's [RPC](https://docs.polyhedra.network/
 - A reader gets the addresses, the writer and the code hashes from somewhere the ledger's holder
   cannot change. The code hash is that of the source here, so build it yourself.
 - An answer from an EVM node carries no proof, so two nodes or more must agree. One honest node is
-  enough to stop another from hiding or adding a line. The script refuses the same host twice, and
-  cannot tell that two hosts are one server: take the addresses from nobody who holds the ledger.
+  enough to stop another from hiding or adding a line. The script refuses the same host twice and
+  URLs that hide their host, and cannot tell that two hosts are one server: take the addresses from
+  nobody who holds the ledger.
 - zkBridge is a hosted service behind a contract that its operator can upgrade. It could deliver
-  late, not at all, or something that was never sent. That is why its copy is only a witness.
+  late, not at all, or something that was never sent. That is why its copy is only a witness. A
+  false line in the copy makes `check --bridge` refuse the ledger for as long as it is given: the
+  file from `read` shows whether the line was ever written on EXPchain.
 - A testnet can be reset, so these anchors are evidence for testing, not a lasting record.
 
 On local networks every chain of roadmap Phase 9 is now written and read. On public ones nothing is

@@ -222,15 +222,15 @@ jobs:
         with:
           name: yakuza-anchor-verify-x86_64
           path: ${{ runner.temp }}/anchor
-      # The binaries themselves: the launchers that npm links exit 0 even when the tool fails.
+      # The binaries themselves, not the launchers that npm links, which exit 0 when the tool fails.
+      # `npm ci` checks each download against the hash in the lock file.
       - name: Install the pinned Foundry
+        working-directory: src/yakuza/anchor_evm/tools
         run: |
           set -euo pipefail
-          npm install --global @foundry-rs/forge-linux-amd64@1.7.1 \
-            @foundry-rs/cast-linux-amd64@1.7.1 @foundry-rs/anvil-linux-amd64@1.7.1
-          root="$(npm root --global)"
+          npm ci --ignore-scripts --no-audit --no-fund
           for tool in forge cast anvil; do
-            echo "$root/@foundry-rs/$tool-linux-amd64/bin" >>"$GITHUB_PATH"
+            echo "$PWD/node_modules/@foundry-rs/$tool-linux-amd64/bin" >>"$GITHUB_PATH"
           done
       - name: Check the contracts' formatting
         working-directory: src/yakuza/anchor_evm

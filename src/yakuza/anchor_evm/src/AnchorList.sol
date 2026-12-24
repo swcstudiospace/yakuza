@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.30;
 
-/// @notice Anchor lines that can be added to and never changed or removed. Adding a line that is
-/// already held does nothing, so a write or a delivery can be repeated safely.
+/// @notice Anchor lines that can be added to and never changed or removed. Only a line in the form
+/// `yakuza-anchor-v1 <ledger-id> <count> <head>` gets in, so nothing added by mistake can spoil the
+/// list for its readers. Adding a line that is already held does nothing, so a write or a delivery
+/// can be repeated safely.
 abstract contract AnchorList {
-    /// @notice The longest anchor line: the tag, an id, a count of 20 digits, a head and spaces.
-    uint256 public constant LONGEST = 167;
     /// @notice The most lines that one call of `page` returns.
     uint256 public constant PAGE = 500;
 
@@ -38,11 +38,35 @@ abstract contract AnchorList {
     }
 
     function add(string calldata line) internal {
-        uint256 length = bytes(line).length;
-        if (length == 0 || length > LONGEST) revert NotALine();
+        if (!isAnchorLine(bytes(line))) revert NotALine();
         if (holds(line)) return;
         held[keccak256(bytes(line))] = true;
         lines.push(line);
         emit Anchored(lines.length - 1, line);
+    }
+
+    /// The tag, a space, 64 lowercase hexadecimal digits, a space, a count of 1 to 20 digits with
+    /// no leading zero, a space and 64 lowercase hexadecimal digits.
+    function isAnchorLine(bytes calldata line) private pure returns (bool) {
+        // 17 for the tag and its space, 65 for the id and its space, 65 for the space and head.
+        if (line.length < 148 || line.length > 167) return false;
+        if (bytes17(line[:17]) != bytes17("yakuza-anchor-v1 ")) return false;
+        uint256 countEnd = line.length - 65;
+        if (line[81] != " " || line[countEnd] != " ") return false;
+        if (!isHex(line[17:81]) || !isHex(line[countEnd + 1:])) return false;
+        bytes calldata number = line[82:countEnd];
+        if (number.length > 1 && number[0] == "0") return false;
+        for (uint256 i = 0; i < number.length; ++i) {
+            if (number[i] < "0" || number[i] > "9") return false;
+        }
+        return true;
+    }
+
+    function isHex(bytes calldata digits) private pure returns (bool) {
+        for (uint256 i = 0; i < digits.length; ++i) {
+            bytes1 digit = digits[i];
+            if ((digit < "0" || digit > "9") && (digit < "a" || digit > "f")) return false;
+        }
+        return true;
     }
 }

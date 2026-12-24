@@ -186,6 +186,10 @@ same "but is in the latest block" <(line 3 "$(head_at ledger 3)") early
 expect 0 "and a later one" write writer 5 "$(head_at ledger 5)"
 expect 0 "writing one again is accepted" write writer 3 "$(head_at ledger 3)"
 expect 2 "another account writes nothing" write stranger 5 "$(head_at rewritten 5)"
+expect 1 "what is not an anchor is refused by the contract itself" \
+  cast send "${contract}" 'anchor(string)' "yakuza-anchor-v1 ${id} 05 $(head_at ledger 5)" \
+  --rpc-url "${url_exp}" --keystore writer --password-file password
+said "what is not an anchor is refused by the contract itself" "$(cast sig 'NotALine()')"
 expect 2 "a count with a leading zero is not written" write writer 05 "$(head_at ledger 5)"
 expect 2 "nothing is written to a contract with other code" \
   "${anchor}" write "${url_exp}" writer password "${contract}" "${zeros}" "${id}" 5 "$(head_at rewritten 5)"
@@ -250,6 +254,13 @@ expect 1 "a line from another sender is refused" deliver 131 "${writer}" "${payl
 refused "a line from another sender is refused" 'NotTheAnchor()'
 expect 1 "a line longer than any anchor is refused" deliver 131 "${contract}" "0x$(printf '61%.0s' {1..168})"
 refused "a line longer than any anchor is refused" 'NotALine()'
+good="$(line 5 "$(head_at ledger 5)")"
+for bad in "${good}0" "${good% *} ${good##* }X" "${good/v1/v2}" "${good^^}" "${good} " \
+  "$(line '' "$(head_at ledger 5)")" "$(line 100000000000000000000 "$(head_at ledger 5)")"; do
+  expect 1 "nor one that is not an anchor: ${bad:0:24}.. of ${#bad}" \
+    deliver 131 "${contract}" "$(cast from-utf8 "${bad}")"
+  refused "nor one that is not an anchor" 'NotALine()'
+done
 expect 0 "the bridge delivers the line" deliver 131 "${contract}" "${payload}"
 expect 0 "a second delivery is accepted" deliver 131 "${contract}" "${payload}"
 mine "${url_copy}"
@@ -275,6 +286,20 @@ said "nor this machine under its other name" "already named"
 expect 2 "nor one host on two ports" \
   "${anchor}" read "${contract}" "${code}" "${writer}" kept https://node.example/rpc https://NODE.example.:8443/
 said "nor one host on two ports" "already named"
+expect 2 "nor an https node of this machine with and without its port" \
+  "${anchor}" read "${contract}" "${code}" "${writer}" kept https://localhost/ https://127.0.0.1:443/
+said "nor an https node of this machine with and without its port" "already named"
+for url in 'https://node.example\@other.example/' 'https://user@node.example/' \
+  'https://%6eode.example/' 'https://127.1/' 'https://0x7f000001/' 'https://node.example:0443/'; do
+  expect 2 "a host that is not written plainly is refused: ${url}" \
+    "${anchor}" read "${contract}" "${code}" "${writer}" kept "${url}" "${url_exp}"
+  said "a host that is not written plainly is refused" "with a plain host name"
+done
+mkdir folder
+expect 2 "a directory is not taken for the anchors" read_into folder
+said "a directory is not taken for the anchors" "is a directory"
+cp "$(command -v cast)" ./my-cast
+CAST_BIN=./my-cast expect 0 "a cast named by a relative path is found" read_into relative
 expect 2 "nodes that disagree are refused" \
   "${anchor}" read "${contract}" "${code}" "${writer}" kept "${url_exp}" "${url_behind}"
 said "nodes that disagree are refused" "do not report the same anchors"

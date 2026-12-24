@@ -41,6 +41,8 @@ cast="${CAST_BIN:-cast}"
 anchor_line='^yakuza-anchor-v1 [0-9a-f]{64} (0|[1-9][0-9]*) [0-9a-f]{64}$'
 # Nothing from the caller's environment may choose a key, a node or a setting of cast's.
 unset "${!ETH_@}" "${!FOUNDRY_@}" "${!CAST_@}"
+# cast is run from another directory, so a path to it cannot stay relative.
+[[ "${cast}" != */* ]] || cast="$(realpath -- "${cast}")" || exit 2
 
 # Each chain's own id, and zkBridge's id for it.
 expchain_id=18880
@@ -60,11 +62,18 @@ copy_chain() {
   esac
 }
 
-# Refuses a URL that could be read or changed on the way: plain HTTP is for this machine only.
+# Refuses a URL that could be read or changed on the way: plain HTTP is for this machine only. The
+# host has to be written the one way that cast reads it: no user name, no backslash, no percent
+# signs and no other spellings of an address, so that two different looking URLs are not one server
+# by the way they are written.
 endpoint() {
-  [[ "$1" =~ ^https://[^[:space:]]+$ ]] ||
-    [[ "$1" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]] ||
-    fail "the RPC URL must be https, or http on this machine"
+  local label='[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?' last='[a-zA-Z]([a-zA-Z0-9-]*[a-zA-Z0-9])?'
+  local byte='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+  local host="((${label}\.)*${last}\.?|(${byte}\.){3}${byte}|\[::1\])"
+  local rest='(:[1-9][0-9]{0,4})?(/[^[:space:]\\#]*)?$'
+  [[ "$1" =~ ^https://${host}${rest} ]] ||
+    [[ "$1" =~ ^http://(127\.0\.0\.1|localhost)${rest} ]] ||
+    fail "the RPC URL must be https, or http on this machine, with a plain host name"
 }
 
 address() {
@@ -198,22 +207,22 @@ relay_anchor() {
   echo "sent to zkBridge for ${witness} on $6, for a fee of ${fee} wei: ${line}"
 }
 
-# What tells one node from another, to catch the same node named twice: the host of an https URL,
-# whatever its port or path, or the port of a node on this machine, under either of its names. It
-# catches a mistake, not a lie: two names can still lead to one server, so the caller has to choose
-# nodes of different parties.
+# What tells one node from another, to catch the same node named twice: the host of a URL that
+# `endpoint` took, whatever its port or path, or the port of a node on this machine, under any of its
+# names. It catches a mistake, not a lie: two names can still lead to one server, so the caller has
+# to choose nodes of different parties.
 node_of() {
-  local rest="${1#*://}" host port=80
-  rest="${rest%%[/?#]*}"
-  rest="${rest##*@}"
-  host="${rest,,}"
-  if [[ "${host}" =~ ^(.*):([0-9]*)$ ]]; then
+  local host="${1#*://}" port=443
+  [[ "$1" == https://* ]] || port=80
+  host="${host%%[/?]*}"
+  if [[ "${host}" =~ ^(.*):([0-9]+)$ ]]; then
     host="${BASH_REMATCH[1]}"
-    [[ -z "${BASH_REMATCH[2]}" ]] || port="${BASH_REMATCH[2]}"
+    port="${BASH_REMATCH[2]}"
   fi
-  while [[ "${host}" == *. ]]; do host="${host%.}"; done
-  if [[ "${host}" =~ ^(localhost|127(\.[0-9]+){1,3}|\[::1\])$ ]]; then
-    printf 'this machine, port %d\n' "$((10#${port}))"
+  host="${host,,}"
+  host="${host%.}"
+  if [[ "${host}" =~ ^(localhost|127\..*|0\.0\.0\.0|\[::1\])$ ]]; then
+    printf 'this machine, port %d\n' "${port}"
   else
     printf '%s\n' "${host}"
   fi
@@ -253,6 +262,7 @@ read_nodes() {
   done
   shift
   (($# >= 2)) || fail "ask two nodes or more"
+  [[ ! -d "${out}" ]] || fail "${out} is a directory, not a file for the anchors"
   for node in "$@"; do
     endpoint "${node}"
     [[ "${seen}" != *"|$(node_of "${node}")|"* ]] || fail "${node} is a node already named"
@@ -282,7 +292,7 @@ read_nodes() {
   # Written whole or not at all.
   partial="$(mktemp -- "${out}.XXXXXX")" || fail "could not write ${out}"
   cat -- "${work}/node-1" >"${partial}" || fail "could not write ${out}"
-  mv -f -- "${partial}" "${out}" || fail "could not write ${out}"
+  mv -fT -- "${partial}" "${out}" || fail "could not write ${out}"
   echo "read $(wc -l <"${out}") anchor lines from ${contract}, as ${number} nodes report them"
 }
 
