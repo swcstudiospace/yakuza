@@ -2,21 +2,24 @@
 # Writes a ledger's anchors to Solana, and reads back the ones the anchoring key wrote.
 #
 #   anchor-solana.sh write <rpc-url> <key-file> <ledger-id> <count> <head>
-#   anchor-solana.sh read  <rpc-url> <anchoring-address> <anchors-file>
+#   anchor-solana.sh read  <anchoring-address> <anchors-file> <rpc-url> <rpc-url>...
 #
-# An anchor is the memo of a transaction that the anchoring key signed. `write` needs ANCHOR_VERIFY,
-# the anchor_verify binary, and the solana command line, which SOLANA names if it is not `solana`.
-# `read` needs only curl and jq, and writes the file that `anchor_verify check --solana` takes.
-# It exits 0 if done and 2 if it could not: `read` then leaves the file as it was.
+# An anchor is the memo of a transaction that the anchoring key signed. ANCHOR_VERIFY names the
+# anchor_verify binary. `write` also needs the solana command line, which SOLANA names if it is not
+# `solana`. `read` also needs curl, jq and openssl 3, and writes the file that
+# `anchor_verify check --solana` takes. It exits 0 if done and 2 if it could not: `read` then
+# leaves the file as it was.
 #
 # The chain is Solana devnet. SOLANA_ANCHOR_CHAIN names another by the first 32 characters of its
 # genesis hash, for a local chain. Mainnet is always refused.
 #
 # The key stays on the host, where no workload can reach it, and signs nothing else.
 #
-# What reading trusts: this script, curl, jq, and the RPC node, to answer for the right chain and to
-# return the whole history of the address. A node that has dropped old transactions, as public nodes
-# do in time, hides the anchors in them.
+# What reading trusts. No node can make up an anchor: each is taken from a transaction whose
+# signature by the anchoring key is verified here. A node can hide one, or call a transaction
+# that failed a good one. So two nodes or more are asked and must report the same anchors, which
+# holds as long as one of them is honest and still has the whole history. Choose nodes run by
+# different parties, none by whoever holds the ledger.
 set -uo pipefail
 umask 077
 
@@ -47,7 +50,7 @@ rpc() {
   local body reply
   body="$(jq -cn --arg method "$1" --argjson params "$2" \
     '{jsonrpc: "2.0", id: 1, method: $method, params: $params}')" || return 1
-  reply="$(curl -sS --fail --proto '=https,http' --max-time 30 --max-filesize 20000000 --retry 5 \
+  reply="$(curl -sS --fail --proto '=https,http' --proto-redir '=https' --max-time 30 --max-filesize 20000000 --retry 5 \
     -H 'content-type: application/json' --data-binary "${body}" -- "${url}")" || return 1
   jq -ce 'if type == "object" and has("result") and (has("error") | not)
           then {result} else error("not a result") end' <<<"${reply}"
@@ -63,23 +66,14 @@ chain() {
     fail "the node serves the chain ${got}, not the one expected (devnet unless SOLANA_ANCHOR_CHAIN says)"
 }
 
-# The anchor lines of one transaction, if the anchoring key signed it and it took effect. The node
-# says which instructions are memos, so that every version of the memo program counts. $marked says
-# that the node's list showed the tag in this transaction's memo: then a line must come of it.
+# The bytes of one transaction, in base64, if it took effect.
 # shellcheck disable=SC2016 # the $ names are jq's
-memos='
+effective='
   .result
   | if . == null or .meta == null then error("no such transaction") else . end
-  | if .transaction.signatures[0] != $signature then error("another transaction") else . end
   | select(.meta.err == null)
-  | select(any(.transaction.message.accountKeys[]; .pubkey == $key and .signer == true))
-  | [.transaction.message.instructions[]
-      | select(.program == "spl-memo")
-      | .parsed
-      | strings
-      | select(startswith($tag + " "))]
-  | if $marked and length == 0 then error("an anchor memo that cannot be read") else .[] end
-  | if contains("\n") then error("an anchor memo of more than one line") else . end
+  | if (.transaction | type) == "array" and .transaction[1] == "base64"
+    then .transaction[0] else error("not the transaction as sent") end
 '
 
 write_anchor() {
@@ -105,11 +99,38 @@ write_anchor() {
   echo "written by ${address}: ${line}"
 }
 
-read_anchors() {
-  local key="$1" out="$2" before=null page signatures signature marked transaction pages=0 next
-  base58 "${key}" 32 44 || fail "the anchoring address is not one"
+# anchors <key> <signature> <marked>: the anchor lines of one transaction, last first, once the
+# key's signature of it has verified. None if the key did not sign it or it failed. <marked> says
+# that the node's list showed the tag in its memo: then, if the key signed it, a line must come.
+anchors() {
+  local key="$1" signature="$2" marked="$3" transaction encoded status=0
+  transaction="$(rpc getTransaction "$(jq -cn --arg signature "${signature}" \
+    '[$signature, {encoding: "base64", commitment: "finalized",
+      maxSupportedTransactionVersion: 0}]')")" || fail "could not fetch ${signature}"
+  encoded="$(jq -r "${effective}" <<<"${transaction}")" || fail "could not take in ${signature}"
+  [[ -n "${encoded}" ]] || return 0
+  base64 -d <<<"${encoded}" >"${work}/transaction" || fail "${signature} is not base64"
+
+  "${ANCHOR_VERIFY}" transaction "${key}" "${signature}" "${work}/transaction" \
+    "${work}/message" "${work}/signature" "${work}/public" >"${work}/memos" || status=$?
+  case "${status}" in
+    0) ;;
+    1) return 0 ;;
+    *) fail "could not read ${signature}" ;;
+  esac
+  openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "${work}/public" \
+    -in "${work}/message" -sigfile "${work}/signature" >/dev/null 2>&1 ||
+    fail "the anchoring key did not sign ${signature}, whatever the node says"
+  [[ "${marked}" == false || -s "${work}/memos" ]] ||
+    fail "an anchor memo that cannot be read in ${signature}"
+  cat -- "${work}/memos"
+}
+
+# history <key> <file>: writes the anchor lines that the node reports, newest first.
+history() {
+  local key="$1" lines="$2" before=null page signatures signature marked pages=0 next
   chain
-  : >"${work}/newest-first"
+  : >"${lines}"
   while :; do
     ((pages += 1))
     ((pages <= 1000)) || fail "the address has too long a history"
@@ -125,23 +146,49 @@ read_anchors() {
     while read -r signature marked; do
       [[ -n "${signature}" ]] || continue
       base58 "${signature}" 64 90 || fail "a signature in the list is not one"
-      transaction="$(rpc getTransaction "$(jq -cn --arg signature "${signature}" \
-        '[$signature, {encoding: "jsonParsed", commitment: "finalized",
-          maxSupportedTransactionVersion: 0}]')")" || fail "could not fetch ${signature}"
-      jq -r --arg key "${key}" --arg signature "${signature}" --arg tag "${tag}" \
-        --argjson marked "${marked}" "${memos}" <<<"${transaction}" >>"${work}/newest-first" ||
-        fail "could not take the anchors of ${signature}"
+      anchors "${key}" "${signature}" "${marked}" >>"${lines}"
     done <<<"${signatures}"
     next="$(jq -ce '.result[-1].signature | strings' <<<"${page}")" || fail "the list has no end"
     [[ "${next}" != "${before}" ]] || fail "the node lists the same transactions again"
     before="${next}"
   done
+}
+
+# The machine and port a URL reaches, so that one node is not asked twice and counted as two.
+node_of() {
+  local rest="${1#*://}"
+  rest="${rest%%[/?#]*}"
+  rest="${rest##*@}"
+  if [[ "$1" == https://* ]]; then rest="${rest%:443}"; else rest="${rest%:80}"; fi
+  rest="${rest,,}"
+  printf '%s\n' "${rest%.}"
+}
+
+read_anchors() {
+  local key="$1" out="$2" node number=0 seen=" "
+  shift 2
+  [[ -n "${ANCHOR_VERIFY:-}" && -x "${ANCHOR_VERIFY}" ]] || fail "set ANCHOR_VERIFY to the anchor_verify binary"
+  base58 "${key}" 32 44 || fail "the anchoring address is not one"
+  for node in "$@"; do
+    endpoint "${node}"
+    [[ "${seen}" != *" $(node_of "${node}") "* ]] || fail "${node} is a node already named"
+    seen+="$(node_of "${node}") "
+  done
+
+  for node in "$@"; do
+    ((number += 1))
+    url="${node}"
+    history "${key}" "${work}/node-${number}"
+    LC_ALL=C sort -u "${work}/node-${number}" >"${work}/set-${number}" || fail "could not compare"
+    cmp -s "${work}/set-1" "${work}/set-${number}" ||
+      fail "the nodes do not report the same anchors: one of them hides some or adds some"
+  done
 
   # Written whole or not at all.
   partial="$(mktemp -- "${out}.XXXXXX")" || fail "could not write ${out}"
-  tac -- "${work}/newest-first" >"${partial}" || fail "could not write ${out}"
+  tac -- "${work}/node-1" >"${partial}" || fail "could not write ${out}"
   mv -f -- "${partial}" "${out}" || fail "could not write ${out}"
-  echo "read $(wc -l <"${out}") anchor lines written by ${key}"
+  echo "read $(wc -l <"${out}") anchor lines written by ${key}, as ${number} nodes report them"
 }
 
 work="$(mktemp -d)" || fail "could not make a directory to work in"
@@ -155,9 +202,8 @@ case "${1:-}" in
     write_anchor "${@:3}"
     ;;
   read)
-    [[ $# -eq 4 ]] || fail "read takes a URL, the anchoring address and a file for the anchors"
-    endpoint "$2"
-    read_anchors "$3" "$4"
+    [[ $# -ge 5 ]] || fail "read takes the anchoring address, a file for the anchors and two nodes or more"
+    read_anchors "${@:2}"
     ;;
   *) fail "usage: anchor-solana.sh write|read <rpc-url> ..." ;;
 esac

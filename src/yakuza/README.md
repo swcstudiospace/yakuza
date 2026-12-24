@@ -11,7 +11,7 @@ Rattle is a research preview that its authors say is not for production use; see
 | `ledger_verify/` | Checks a ledger segment against a checkpoint, offline. |
 | `ledger_proof/` | Proves with Expander that a segment leads from one checkpoint to another. |
 | `anchor/` | Decides whether the anchors read from other chains hold for a ledger. |
-| `anchor_verify/` | Checks a ledger segment against files of anchors, offline. |
+| `anchor_verify/` | Checks a ledger segment against files of anchors, offline; parses Solana transactions. |
 | `anchor_solana/` | Writes anchors to Solana devnet and reads back the ones the anchoring key wrote. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
@@ -216,24 +216,30 @@ A line left out can hide a conflict.
 
 ```sh
 anchor_solana/anchor-solana.sh write <rpc-url> <key-file> <ledger-id> <count> <head>
-anchor_solana/anchor-solana.sh read  <rpc-url> <anchoring-address> <anchors-file>
+anchor_solana/anchor-solana.sh read  <anchoring-address> <anchors-file> <rpc-url> <rpc-url>...
 ```
 
 An anchor on Solana is the memo of a transaction signed by the anchoring key. `write` sends one,
 with the Solana command line and the key file that it is given, and waits for it to be final.
-`read` goes through every transaction that names the anchoring address and keeps the anchor memos
-of those that the key signed and that took effect, so a memo that someone else sends to the address
-is passed over. It needs only curl and jq. Both refuse any chain but devnet, unless
-`SOLANA_ANCHOR_CHAIN` names a local one, and always refuse mainnet. CI runs both against a chain on
-the runner (`toolchain/test-anchor-solana.sh`); nothing has been sent to devnet yet.
+`read` goes through every transaction that names the anchoring address. From each it takes the raw
+bytes, checks the anchoring key's signature of them itself (`openssl`), and keeps the anchor memos
+of those that took effect. It asks two nodes or more and refuses unless all report the same
+anchors. It needs curl, jq, openssl 3 and `anchor_verify`, which parses the transactions. Both
+directions refuse any chain but devnet, unless `SOLANA_ANCHOR_CHAIN` names a local one, and always
+refuse mainnet. CI runs both against a chain on the runner (`toolchain/test-anchor-solana.sh`);
+nothing has been sent to devnet yet.
 
 - The key stays on the host, outside every workload, in a file that only its owner can read, and
   signs nothing else. Whoever holds it can anchor a rewritten ledger, but cannot take back the
   earlier anchors, which then conflict.
 - A verifier has to know the anchoring address from somewhere the ledger's holder cannot change.
-- `read` trusts the RPC node to answer for that chain and to return the whole history. Public nodes
-  drop old transactions in time, and devnet can be reset. Either hides old anchors, so an anchor on
-  devnet is evidence for testing, not a lasting record.
+- **No node can make up an anchor,** because the signature is checked here.
+- **A node can hide one, or report a failed transaction as good.** That takes every node asked, so
+  choose nodes run by different parties, none by the ledger's holder. The script cannot tell that
+  two addresses are one party's.
+- Public nodes drop old transactions in time, and devnet can be reset. A read then fails if one
+  node still has an anchor, and misses it if none does. An anchor on devnet is evidence for
+  testing, not a lasting record.
 
 ICP, EXPchain and zkBridge are not written or read yet: that is the rest of roadmap Phase 9. Until
 ICP is, no ledger can pass `check` on anchors that were all read from a chain.
@@ -255,7 +261,8 @@ described above, and that its digest is SHA-256, is what its tests say, not what
 `anchor/` is proved never to panic and to terminate, and `anchored` to compute the rule in
 `anchor/specs/Lib.antt`: both required chains match and no witness conflicts. How `seen` reads a
 chain's anchors against the ledger is what the tests say. `anchor_verify/` is I/O in the Rust
-dialect, with tests only. `anchor_solana/` is a shell script with tests only.
+dialect, with tests only, as is its parser of Solana transactions. `anchor_solana/` is a shell
+script with tests only.
 
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.
