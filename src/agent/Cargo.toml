@@ -114,4 +114,4 @@ init-data = []
 seccomp = ["rustjail/seccomp"]
 # Ask the Yakuza verdict server before every AgentService request. The verdict covers the kind of
 # request; agent-policy, which this turns on, checks what the request asks for.
-yakuza-verdict = ["agent-policy"]
+yakuza-verdict = ["agent-policy", "rustjail/refuse-links"]

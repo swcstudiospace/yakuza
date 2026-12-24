@@ -36,6 +36,8 @@ use crate::cgroups_rs as cgroups;
 use crate::log_child;
 use safe_path::scoped_join;
 
+use crate::confine;
+
 // Info reveals information about a particular mounted filesystem. This
 // struct is populated from the content in the /proc/<pid>/mountinfo file.
 #[derive(std::fmt::Debug, PartialEq)]
@@ -321,9 +323,10 @@ pub fn init_rootfs(
                     .to_str()
                     .ok_or_else(|| anyhow::anyhow!("Failed to convert path to string"))?
                     .to_string();
+                let held = hold_confined(&dest)?;
                 mount(
                     None::<&str>,
-                    dest.as_str(),
+                    mount_name(&held, &dest).as_str(),
                     None::<&str>,
                     pgflags,
                     None::<&str>,
@@ -789,6 +792,23 @@ fn parse_mount(m: &Mount) -> (MsFlags, MsFlags, String) {
     (flags, pgflags, data.join(","))
 }
 
+/// Holds what is at `path` without following a link to it, when this build refuses links there.
+/// Mounting by the hold then acts on what is at `path` now, whatever is put under that name later.
+fn hold_confined(path: &str) -> Result<Option<confine::Pinned>> {
+    let path = Path::new(path);
+    (cfg!(feature = "refuse-links") && confine::is_confined(path))
+        .then(|| confine::existing(path))
+        .transpose()
+}
+
+/// The name to give a mount call: the hold's, or `path` itself when nothing is held.
+fn mount_name(held: &Option<confine::Pinned>, path: &str) -> String {
+    held.as_ref().map_or_else(
+        || path.to_string(),
+        |held| held.path().display().to_string(),
+    )
+}
+
 fn mount_from(
     cfd_log: RawFd,
     m: &Mount,
@@ -806,8 +826,38 @@ fn mount_from(
         .to_string();
 
     let mount_source = m.source().as_ref().unwrap().display().to_string();
-    let src = if mount_typ == "bind" {
-        let src = fs::canonicalize(&mount_source)?;
+    let held_source = if mount_typ == "bind" {
+        hold_confined(&mount_source)?
+    } else {
+        None
+    };
+    let confined_dest = cfg!(feature = "refuse-links") && confine::is_confined(Path::new(&dest));
+
+    let src = if confined_dest {
+        // Make the mount point here: the calls below would follow a link put at `dest` since it
+        // was resolved.
+        let target = Path::new(&dest);
+        if mount_typ == "bind" {
+            let source = mount_name(&held_source, &mount_source);
+            if Path::new(&source).is_dir() {
+                confine::directory(target)?;
+            } else {
+                confine::file(target)?;
+            }
+            source
+        } else {
+            confine::directory(target)?;
+            if mount_typ == "cgroup2" {
+                "cgroup2".to_string()
+            } else {
+                mount_source.to_string()
+            }
+        }
+    } else if mount_typ == "bind" {
+        let src = match &held_source {
+            Some(held) => held.path(),
+            None => fs::canonicalize(&mount_source)?,
+        };
         let dir = if src.is_dir() {
             Path::new(&dest)
         } else {
@@ -887,17 +937,22 @@ fn mount_from(
         }
     }
 
+    let held_dest = hold_confined(&dest)?;
     mount(
         Some(src.as_str()),
-        dest.as_str(),
+        mount_name(&held_dest, &dest).as_str(),
         Some(mount_typ.as_str()),
         flags,
         Some(d.as_str()).filter(|s| !s.is_empty()),
     )
     .inspect_err(|e| log_child!(cfd_log, "mount error: {:?}", e))?;
 
+    // The earlier hold is on what now lies under the mount, so hold `dest` anew.
+    let held_mount = hold_confined(&dest)?;
+    let mounted = mount_name(&held_mount, &dest);
+
     if !label.is_empty() && selinux::is_enabled()? && use_xattr {
-        xattr::set(dest.as_str(), "security.selinux", label.as_bytes())?;
+        xattr::set(mounted.as_str(), "security.selinux", label.as_bytes())?;
     }
 
     if flags.contains(MsFlags::MS_BIND)
@@ -911,8 +966,8 @@ fn mount_from(
         )
     {
         mount(
-            Some(dest.as_str()),
-            dest.as_str(),
+            Some(mounted.as_str()),
+            mounted.as_str(),
             None::<&str>,
             flags | MsFlags::MS_REMOUNT,
             None::<&str>,
@@ -1979,5 +2034,51 @@ mod tests {
         assert!(dev_rel_path(&PathBuf::from("dev/foo")).is_none());
         assert!(dev_rel_path(&PathBuf::from("")).is_none());
         assert!(dev_rel_path(&PathBuf::from("/dev")).is_none());
+    }
+
+    #[cfg(feature = "refuse-links")]
+    #[test]
+    fn mount_from_holds_what_lies_under_the_guest_root() {
+        skip_if_not_root!();
+
+        fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("mount-from-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["source", "rootfs", "outside"] {
+            fs::create_dir(base.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("outside"), base.join("link")).unwrap();
+        let rootfs = base.join("rootfs").display().to_string();
+        let bind = |source: PathBuf| {
+            let mut mount = oci::Mount::default();
+            mount.set_source(Some(source));
+            mount.set_typ(Some("bind".into()));
+            mount.set_destination(PathBuf::from("/data"));
+            mount
+        };
+
+        take_mount_calls();
+        mount_from(
+            -1,
+            &bind(base.join("source")),
+            &rootfs,
+            MsFlags::MS_BIND,
+            "",
+            "",
+        )
+        .unwrap();
+        let calls = take_mount_calls();
+        assert_eq!(calls.len(), 1);
+        for name in [calls[0].source.as_deref().unwrap(), &calls[0].target] {
+            assert!(name.starts_with("/proc/self/fd/"), "{}", name);
+        }
+        assert!(base.join("rootfs/data").is_dir());
+
+        let linked = bind(base.join("link"));
+        assert!(mount_from(-1, &linked, &rootfs, MsFlags::MS_BIND, "", "").is_err());
+        assert!(take_mount_calls().is_empty());
     }
 }

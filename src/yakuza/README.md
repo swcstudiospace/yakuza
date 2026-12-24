@@ -90,8 +90,12 @@ guest a disk needs rules of its own. A container's id may not contain `-` (Kuber
 For a stricter or looser image, give the builder your own `AGENT_POLICY_FILE`, and keep
 `policy/methods` in step with it.
 
-With a file system shared over virtio-fs, the host still controls what is in the shared directory,
-links included, and the path rules can't see through them.
+With a file system shared over virtio-fs, the host controls what is in the shared directory, links
+included, and the path rules can't see through them. A gated agent therefore walks each path under
+`/run/kata-containers` itself before it mounts from it or onto it, copies to or from it, or changes
+its owner or mode: a link anywhere on the way fails the request. What the host can still do there is
+change the contents of what it shares. Clean up also still unmounts, and removes empty directories,
+by name.
 
 ## What is proved
 

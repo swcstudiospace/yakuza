@@ -25,6 +25,7 @@ use rustix::mount::{
     fsconfig_create, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, move_mount,
     FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags,
 };
+use rustjail::confine::{self, Pinned};
 use slog::Logger;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::instrument;
@@ -37,7 +38,9 @@ use self::fs_handler::{OverlayfsHandler, VirtioFsHandler};
 use self::image_pull_handler::ImagePullHandler;
 use self::local_handler::LocalHandler;
 use self::multi_layer_erofs::{handle_multi_layer_erofs_group, is_multi_layer_storage};
-use crate::mount::{baremount_with_result, is_mounted, remove_mounts, MountResult};
+use crate::mount::{
+    baremount_with_result, hold_confined, is_mounted, refuses_links, remove_mounts, MountResult,
+};
 use crate::sandbox::{Sandbox, StorageState};
 
 mod bind_watcher_handler;
@@ -638,8 +641,18 @@ fn mount_storage(logger: &Logger, storage: &Storage) -> Result<MountGuard> {
 
     let mount_path = Path::new(&storage.mount_point);
     let src_path = Path::new(&storage.source);
-    create_mount_destination(src_path, mount_path, "", &storage.fstype)
+    if refuses_links(mount_path) {
+        // Made here, as the general helper would follow a link to get there.
+        if storage.fstype == "bind" && !src_path.is_dir() {
+            confine::file(mount_path)
+        } else {
+            confine::directory(mount_path)
+        }
         .context("Could not create mountpoint")?;
+    } else {
+        create_mount_destination(src_path, mount_path, "", &storage.fstype)
+            .context("Could not create mountpoint")?;
+    }
 
     let mount_options = parse_mount_options(&storage.options);
     if storage.fstype == "overlay"
@@ -712,7 +725,12 @@ pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
     let fs_group = storage.fs_group();
     let read_only = storage.options.contains(&String::from("ro"));
     let mount_path = Path::new(&storage.mount_point);
-    let metadata = mount_path.metadata().inspect_err(|err| {
+    // Held, so that a link swapped in for the mount point is not walked.
+    let held = hold_confined(mount_path)?;
+    let target = held
+        .as_ref()
+        .map_or_else(|| mount_path.to_path_buf(), Pinned::path);
+    let metadata = target.metadata().inspect_err(|err| {
         error!(logger, "failed to obtain metadata for mount path";
             "mount-path" => mount_path.to_str(),
             "error" => err.to_string(),
@@ -743,12 +761,25 @@ pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
         "mount-path" => mount_path.to_str(),
         "fs-group" => fs_group.group_id.to_string(),
     );
-    recursive_ownership_change(
-        mount_path,
-        None,
-        Some(Gid::from_raw(fs_group.group_id)),
-        read_only,
-    )
+    let gid = Some(Gid::from_raw(fs_group.group_id));
+    match held {
+        Some(held) => held_ownership_change(&held, gid, read_only),
+        None => recursive_ownership_change(mount_path, None, gid, read_only),
+    }
+}
+
+/// [`recursive_ownership_change`] on a tree the host may be changing: each name is opened from the
+/// directory already held, and a link is left alone.
+fn held_ownership_change(held: &Pinned, gid: Option<Gid>, read_only: bool) -> Result<()> {
+    if held.is_dir() {
+        for entry in fs::read_dir(held.path())? {
+            if let Some(child) = held.child(&entry?.file_name())? {
+                held_ownership_change(&child, gid, read_only)?;
+            }
+        }
+    }
+
+    change_ownership(&held.path(), None, gid, read_only)
 }
 
 #[instrument]
@@ -758,20 +789,32 @@ pub fn recursive_ownership_change(
     gid: Option<Gid>,
     read_only: bool,
 ) -> Result<()> {
-    let mut mask = if read_only { RO_MASK } else { RW_MASK };
+    // We do not want to change the permission of the underlying file
+    // using symlink. Hence we skip symlinks from recursive ownership
+    // and permission changes, and do not walk into one that names a directory.
+    if path.is_symlink() {
+        return Ok(());
+    }
+
     if path.is_dir() {
         for entry in fs::read_dir(path)? {
             recursive_ownership_change(entry?.path().as_path(), uid, gid, read_only)?;
         }
-        mask |= EXEC_MASK;
-        mask |= MODE_SETGID;
     }
 
-    // We do not want to change the permission of the underlying file
-    // using symlink. Hence we skip symlinks from recursive ownership
-    // and permission changes.
-    if path.is_symlink() {
-        return Ok(());
+    change_ownership(path, uid, gid, read_only)
+}
+
+fn change_ownership(
+    path: &Path,
+    uid: Option<Uid>,
+    gid: Option<Gid>,
+    read_only: bool,
+) -> Result<()> {
+    let mut mask = if read_only { RO_MASK } else { RW_MASK };
+    if path.is_dir() {
+        mask |= EXEC_MASK;
+        mask |= MODE_SETGID;
     }
 
     nix::unistd::chown(path, uid, gid)?;
@@ -2086,5 +2129,62 @@ mod tests {
         let dst_path = Path::new(dst);
 
         baremount(src_path, dst_path, "bind", MsFlags::MS_BIND, "", logger)
+    }
+
+    #[test]
+    fn ownership_change_does_not_walk_into_a_linked_directory() {
+        skip_if_not_root!();
+
+        let temp = tempfile::tempdir().unwrap();
+        let (volume, outside) = (temp.path().join("volume"), temp.path().join("outside"));
+        std::fs::create_dir(&volume).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("file"), "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, volume.join("link")).unwrap();
+        let before = std::fs::metadata(outside.join("file")).unwrap().gid();
+
+        recursive_ownership_change(&volume, None, Some(Gid::from_raw(before + 1234)), false)
+            .unwrap();
+
+        let after = std::fs::metadata(outside.join("file")).unwrap().gid();
+        assert_eq!(after, before);
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[test]
+    fn set_ownership_follows_no_link_under_the_guest_root() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("ownership-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("volume/sub")).unwrap();
+        std::fs::create_dir(base.join("outside")).unwrap();
+        std::fs::write(base.join("volume/sub/file"), "owned").unwrap();
+        std::fs::write(base.join("outside/file"), "kept").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("volume/link")).unwrap();
+        std::os::unix::fs::symlink(base.join("volume"), base.join("linked")).unwrap();
+        let gid = |path: &str| std::fs::metadata(base.join(path)).unwrap().gid();
+        let before = gid("outside/file");
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let owned_by = |mount_point: &str| {
+            let mut storage = Storage::new();
+            storage.mount_point = base.join(mount_point).display().to_string();
+            let mut group = protocols::agent::FSGroup::new();
+            group.group_id = before + 1234;
+            storage.fs_group = protobuf::MessageField::some(group);
+            set_ownership(&logger, &storage)
+        };
+
+        assert!(owned_by("linked").is_err());
+        owned_by("volume").unwrap();
+
+        assert_eq!(gid("volume"), before + 1234);
+        assert_eq!(gid("volume/sub/file"), before + 1234);
+        assert_eq!(gid("outside"), before);
+        assert_eq!(gid("outside/file"), before);
     }
 }

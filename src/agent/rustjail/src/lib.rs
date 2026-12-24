@@ -28,6 +28,7 @@ extern crate regex;
 pub mod capabilities;
 pub mod cgroups;
 pub mod cgroups_rs;
+pub mod confine;
 pub mod container;
 mod envd;
 pub mod mount;

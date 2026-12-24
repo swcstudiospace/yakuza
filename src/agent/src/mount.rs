@@ -14,6 +14,7 @@ use anyhow::{anyhow, Context, Result};
 use kata_sys_util::mount::{get_linux_mount_info, parse_mount_options};
 use nix::mount::MsFlags;
 use regex::Regex;
+use rustjail::confine::{self, Pinned};
 use slog::Logger;
 use tracing::instrument;
 
@@ -61,6 +62,19 @@ lazy_static! {
         InitMount{fstype: "devpts", src: "devpts", dest: "/dev/pts", options: vec!["nosuid", "noexec"]},
         InitMount{fstype: "tmpfs", src: "tmpfs", dest: "/run", options: vec!["nosuid", "nodev"]},
     ];
+}
+
+/// Whether a gated build refuses to follow a link on the way to `path`. See
+/// [`rustjail::confine`].
+pub(crate) fn refuses_links(path: &Path) -> bool {
+    cfg!(feature = "yakuza-verdict") && confine::is_confined(path)
+}
+
+/// Holds what is at `path` without following a link to it, when links are refused there.
+pub(crate) fn hold_confined(path: &Path) -> Result<Option<Pinned>> {
+    refuses_links(path)
+        .then(|| confine::existing(path))
+        .transpose()
 }
 
 #[instrument]
@@ -122,9 +136,20 @@ pub(crate) fn baremount_with_result(
         flags
     );
 
+    // Hold what is there and mount by the hold, so that no link the host left or swaps in is
+    // followed on the way.
+    let held_destination = hold_confined(destination)?;
+    let held_source = if flags.contains(MsFlags::MS_BIND) && !flags.contains(MsFlags::MS_REMOUNT) {
+        hold_confined(source)?
+    } else {
+        None
+    };
+    let source_name = held_source.as_ref().map(Pinned::path);
+    let destination_name = held_destination.as_ref().map(Pinned::path);
+
     nix::mount::mount(
-        Some(source),
-        destination,
+        Some(source_name.as_deref().unwrap_or(source)),
+        destination_name.as_deref().unwrap_or(destination),
         Some(fs_type),
         flags,
         Some(options),
@@ -1094,5 +1119,43 @@ mod tests {
             let expected_result = (d.result.0, d.result.1.to_owned());
             assert_eq!(expected_result, result, "{msg}");
         }
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[test]
+    fn baremount_follows_no_link_under_the_guest_root() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("baremount-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["source", "target", "outside"] {
+            std::fs::create_dir(base.join(dir)).unwrap();
+        }
+        std::fs::write(base.join("source/file"), "content").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("link")).unwrap();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let bind = |from: &str, to: &str| {
+            baremount(
+                &base.join(from),
+                &base.join(to),
+                "bind",
+                MsFlags::MS_BIND,
+                "",
+                &logger,
+            )
+        };
+
+        assert!(bind("link", "target").is_err());
+        assert!(bind("source", "link").is_err());
+        assert_eq!(std::fs::read_dir(base.join("outside")).unwrap().count(), 0);
+
+        bind("source", "target").unwrap();
+        let mounted = std::fs::read_to_string(base.join("target/file"));
+        nix::mount::umount(&base.join("target")).unwrap();
+        assert_eq!(mounted.unwrap(), "content");
     }
 }
