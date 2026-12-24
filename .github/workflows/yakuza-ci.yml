@@ -170,9 +170,46 @@ jobs:
           src/yakuza/toolchain/test-anchor-solana.sh "$RUNNER_TEMP/anchor/anchor_verify" \
             "$RUNNER_TEMP/solana-release/bin"
 
+  icp-anchor:
+    name: ICP anchor on a local network
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      # The Rattle compiler does not target WebAssembly, so the canister is ordinary Rust.
+      - name: Check, test and build the canister
+        working-directory: src/yakuza/anchor_icp/canister
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          rustup component add clippy rustfmt
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --release --target wasm32-unknown-unknown
+      - name: Install the pinned icp command line
+        run: npm install --global @icp-sdk/icp-cli@1.11.0
+      - name: Write, read and check anchors
+        env:
+          ICP_LAUNCHER_VERSION: v16.1.0-2026-12-11-03-25
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify"
+          src/yakuza/toolchain/test-anchor-icp.sh "$RUNNER_TEMP/anchor/anchor_verify" \
+            src/yakuza/anchor_icp/canister/target/wasm32-unknown-unknown/release/yakuza_anchor_canister.wasm
+
   gate:
     name: Yakuza CI
-    needs: [build-checks, govulncheck, rattle, ledger-proof, solana-anchor]
+    needs: [build-checks, govulncheck, rattle, ledger-proof, solana-anchor, icp-anchor]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -186,6 +223,7 @@ jobs:
           RATTLE: ${{ needs.rattle.result }}
           PROOF: ${{ needs.ledger-proof.result }}
           ANCHOR: ${{ needs.solana-anchor.result }}
+          ICP: ${{ needs.icp-anchor.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -199,6 +237,7 @@ jobs:
           if [[ "$RATTLE" == success ]]; then
             [[ "$PROOF" == success ]] || fail "The Expander proof of the ledger did not pass: $PROOF"
             [[ "$ANCHOR" == success ]] || fail "The Solana anchor test did not pass: $ANCHOR"
+            [[ "$ICP" == success ]] || fail "The ICP anchor test did not pass: $ICP"
             exit 0
           fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.
