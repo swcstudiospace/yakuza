@@ -1,0 +1,19 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.admission.crate.given use says-given
+from Rattle.admission.specs use granted, revoked
+from RattleGenerated.Prelude use ◌||◌, ◌∧◌, ◌≡◌
+
+-- What has been seen, or what is left to see, holds a grant or a revocation exactly when the
+-- whole list does.
+abbrev pub says {𝓁} : says-given {𝓁, _}
+says = record {
+  loop-statement = λ now.
+    (now.granted || granted now.statement-iterator now.authority.now now.deploy.now)
+      ≡ granted now.statements.now now.authority.now now.deploy.now
+    ∧ (now.revoked || revoked now.statement-iterator now.authority.now now.deploy.now)
+      ≡ revoked now.statements.now now.authority.now now.deploy.now;
+}
