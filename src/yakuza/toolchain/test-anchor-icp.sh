@@ -19,7 +19,7 @@ anchor="$(realpath "$(dirname "$0")/../anchor_icp/anchor-icp.sh")"
 icp="$(command -v "${ICP_BIN:-icp}")" || { echo "icp is not installed" >&2; exit 2; }
 export ICP_BIN="${icp}"
 work="$(mktemp -d)"
-export ICP_HOME="${work}/home"
+export ICP_HOME="${work}/home" DO_NOT_TRACK=1
 cleanup() {
   [[ ! -d "${work}/project" ]] ||
     (cd "${work}/project" && "${icp}" network stop local >/dev/null 2>&1) || true
@@ -158,8 +158,14 @@ expect 2 "another root key is refused" \
 expect 2 "other code is refused" \
   "${anchor}" read "${url}" "${root}" "${canister}" "$(printf '0%.0s' {1..64})" kept
 said "other code is refused" "does not run the code"
+# A well formed id that nothing was created at.
+absent="$(python3 -I -c 'import base64, zlib
+raw = (10**7).to_bytes(8, "big") + b"\x01\x01"
+text = base64.b32encode(zlib.crc32(raw).to_bytes(4, "big") + raw).decode().lower().rstrip("=")
+print("-".join(text[i:i + 5] for i in range(0, len(text), 5)))')"
 expect 2 "a canister that is not there is refused" \
-  "${anchor}" read "${url}" "${root}" aaaaa-bbbbb-ccccc-ddddd-cai "${module}" kept
+  "${anchor}" read "${url}" "${root}" "${absent}" "${module}" kept
+said "a canister that is not there is refused" "could not read the canister's controllers and code"
 expect 2 "a fetched root key is refused for another machine" \
   "${anchor}" read https://icp-api.io fetch "${canister}" "${module}" kept
 said "a fetched root key is refused for another machine" "only for a network on this machine"
