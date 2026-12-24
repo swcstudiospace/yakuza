@@ -259,6 +259,31 @@ async fn allows_an_image_the_guest_pulls_itself() {
     assert!(allows("CreateContainerRequest", &request).await);
 }
 
+/// A volume the guest watches for changes, as the runtime asks for a secret or a config map.
+fn watched(request: &mut agent::CreateContainerRequest, owner: &str) {
+    let name = format!("{owner}-0a1b-config");
+    let shared = format!("/run/kata-containers/shared/containers/{name}");
+    let copy = format!("/run/kata-containers/shared/containers/watchable/{name}");
+    let mut volume = storage("watchable-bind", "bind", &shared, &copy);
+    volume.options = strings(&["rbind", "ro", "rprivate"]);
+    request.storages.push(volume);
+    let spec = request.OCI.mut_or_insert_default();
+    spec.Mounts
+        .push(mount("/config", "bind", &copy, &["rbind", "ro"]));
+}
+
+#[tokio::test]
+async fn allows_a_watched_volume_and_what_the_whole_pod_shares() {
+    let mut request = container();
+    watched(&mut request, "c1");
+    let cache = "/run/kata-containers/shared/containers/sandbox-0a1b-cache";
+    let spec = request.OCI.mut_or_insert_default();
+    spec.Mounts
+        .push(mount("/pod-cache", "bind", cache, &["rbind"]));
+
+    assert!(allows("CreateContainerRequest", &request).await);
+}
+
 #[tokio::test]
 async fn refuses_a_container_that_reaches_further_into_the_guest() {
     type Change = fn(&mut agent::CreateContainerRequest);
@@ -455,6 +480,15 @@ async fn refuses_a_container_that_reaches_further_into_the_guest() {
             let point = "/run/kata-containers/shared/containers/c2";
             r.storages
                 .push(storage("ephemeral", "tmpfs", "tmpfs", point));
+        }),
+        ("another container's file", |r| {
+            let source = "/run/kata-containers/shared/containers/c2-0a1b-token";
+            spec(r).Mounts.push(mount("/t", "bind", source, &["rbind"]));
+        }),
+        ("another container's watched volume", |r| watched(r, "c2")),
+        ("a watched volume moved instead of copied", |r| {
+            watched(r, "c1");
+            r.storages.last_mut().unwrap().options.push("move".into());
         }),
         ("an agent device", |r| r.devices.push(Default::default())),
         ("a mount shared between containers", |r| {

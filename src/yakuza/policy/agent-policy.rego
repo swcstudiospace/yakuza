@@ -171,6 +171,22 @@ container_dir(path) if {
 	not contains(trim_prefix(path, share_dir), "-")
 }
 
+share_entry(path) if {
+	startswith(path, share_dir)
+	entry(path)
+}
+
+# The runtime names what it shares after the container it shares it for, or "sandbox" for what every
+# container of the pod gets, so no container is given another's files. Paths elsewhere pass.
+of_container(path, _) if not share_entry(path)
+
+of_container(path, id) if {
+	share_entry(path)
+	parts := split(path, "/")
+	some owner in {id, "sandbox"}
+	startswith(parts[count(parts) - 1], concat("", [owner, "-"]))
+}
+
 local_dir(path) if {
 	regex.match(local_volume, path)
 	not climbs(path)
@@ -243,6 +259,9 @@ storage_kind(storage) if {
 	storage.driver == "watchable-bind"
 	storage.fstype == "bind"
 	bind_source(storage.source)
+	every option in storage.options {
+		option in bind_options
+	}
 }
 
 names_directory(option) if contains(option, "dir=")
@@ -291,12 +310,15 @@ CreateContainerRequest if {
 	count(input.shared_mounts) == 0
 	every storage in input.storages {
 		container_storage_ok(storage, input.container_id)
+		of_container(storage.source, input.container_id)
+		of_container(storage.mount_point, input.container_id)
 	}
 	oci := input.OCI
 	no_hooks(oci.Hooks)
 	container_root(input.container_id, oci.Root.Path)
 	every mount in oci.Mounts {
 		mount_ok(mount)
+		of_container(mount.source, input.container_id)
 	}
 	every name, _ in oci.Annotations {
 		not startswith(name, "cdi.k8s.io/")

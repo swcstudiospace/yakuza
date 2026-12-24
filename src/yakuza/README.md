@@ -78,6 +78,8 @@ guest than an ordinary unprivileged one, so these are refused:
 
 - privileged containers, added capabilities, devices, OCI hooks and CDI devices;
 - mounts and storage that reach guest directories or the guest's own disk;
+- another container's root or files (what the runtime shares for every container of a pod stays
+  shared);
 - the guest's own IPC or UTS namespace, so `hostIPC` pods fail, and a root that shares its mounts
   back to the guest;
 - exec into a container and writing to its input, so exec probes, `kubectl exec` and `attach` fail;
