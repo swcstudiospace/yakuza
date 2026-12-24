@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The offline ledger verifier: `ledger_verify <segment-file> <count> <head>`.
+//!
+//! The segment holds records from the start of a ledger, back to back. The count and the head
+//! (64 hexadecimal digits) are the checkpoint it has to end at, and have to come from somewhere
+//! other than the holder of the segment. It exits 0 if the segment holds, 1 if it does not and 2
+//! if it could not check.
+//!
+//! This file is the I/O around the chain core. It is in the Rust dialect, which is checked for
+//! memory safety but has no contract, so only its tests say what it does. Whether a record
+//! follows comes from `ledger::advance`.
+
+#![dialect(Rust)]
+
+use std::io::{self, BufReader, ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::{env, fs, process};
+
+/// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set.
+const O_NONBLOCK: i32 = 0o4000;
+
+/// What checking a segment found.
+#[derive(Debug, PartialEq)]
+enum Finding {
+    /// It ends at the checkpoint.
+    Holds,
+    /// The record with this number, counting from 0, does not follow the one before it.
+    Broken(u64),
+    /// The segment ends inside the record with this number.
+    Partial(u64),
+    /// Every record follows, but the segment ends after this many, short of the checkpoint.
+    Short(u64),
+    /// There is more in the segment after the checkpoint's last record.
+    Longer,
+    /// It has the checkpoint's number of records and a different last record.
+    Head,
+}
+
+/// The next record, `None` at a clean end, or how many bytes of a partial one there were.
+fn next_record(input: &mut impl Read) -> io::Result<Result<Option<[u8; ledger::RECORD]>, usize>> {
+    let mut record = [0; ledger::RECORD];
+    let mut len = 0;
+    while len < ledger::RECORD {
+        match input.read(&mut record[len..]) {
+            Ok(0) if len == 0 => return Ok(Ok(None)),
+            Ok(0) => return Ok(Err(len)),
+            Ok(count) => len += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Ok(Some(record)))
+}
+
+/// Follows the segment from the start of the ledger and compares where it ends with `to`.
+///
+/// It reads no further than one record past the checkpoint's count, so whoever holds the segment
+/// can't keep it from answering by making the segment longer, even while it is being read.
+fn check(mut input: impl Read, to: &ledger::Checkpoint) -> io::Result<Finding> {
+    let mut at = ledger::start();
+    while at.count < to.count {
+        match next_record(&mut input)? {
+            Ok(None) => return Ok(Finding::Short(at.count)),
+            Ok(Some(record)) => match ledger::advance(&at, &record) {
+                Some(next) => at = next,
+                None => return Ok(Finding::Broken(at.count)),
+            },
+            Err(_) => return Ok(Finding::Partial(at.count)),
+        }
+    }
+    Ok(match next_record(&mut input)? {
+        Ok(None) if at.head == to.head => Finding::Holds,
+        Ok(None) => Finding::Head,
+        Ok(Some(_)) | Err(_) => Finding::Longer,
+    })
+}
+
+/// The checkpoint written as a decimal count and 64 hexadecimal digits.
+fn checkpoint(count: &str, head: &str) -> Option<ledger::Checkpoint> {
+    if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let count = count.parse().ok()?;
+    let digits = head.as_bytes();
+    if digits.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let high = char::from(digits[2 * index]).to_digit(16)?;
+        let low = char::from(digits[2 * index + 1]).to_digit(16)?;
+        *byte = (high * 16 + low) as u8;
+    }
+    Some(ledger::Checkpoint { count, head: bytes })
+}
+
+/// Opens the segment without blocking and refuses anything but a regular file.
+fn open(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "the segment is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn main() {
+    let arguments: Vec<_> = env::args_os().collect();
+    let to = match arguments.as_slice() {
+        [_, _, count, head] => count
+            .to_str()
+            .zip(head.to_str())
+            .and_then(|(count, head)| checkpoint(count, head)),
+        _ => None,
+    };
+    let Some(to) = to else {
+        eprintln!("usage: ledger_verify <segment-file> <count> <head, 64 hexadecimal digits>");
+        process::exit(2);
+    };
+    let found = open(Path::new(&arguments[1])).and_then(|file| check(BufReader::new(file), &to));
+    match found {
+        Ok(Finding::Holds) => println!("holds: {} records end at the checkpoint", to.count),
+        Ok(Finding::Broken(number)) => {
+            println!("broken: record {number} does not follow the one before it");
+            process::exit(1);
+        }
+        Ok(Finding::Partial(number)) => {
+            println!("broken: the segment ends inside record {number}");
+            process::exit(1);
+        }
+        Ok(Finding::Short(count)) => {
+            println!(
+                "broken: {count} records, and the checkpoint has {}",
+                to.count
+            );
+            process::exit(1);
+        }
+        Ok(Finding::Longer) => {
+            println!(
+                "broken: the segment goes on after the checkpoint's {} records",
+                to.count
+            );
+            process::exit(1);
+        }
+        Ok(Finding::Head) => {
+            println!("broken: the last record is not the checkpoint's");
+            process::exit(1);
+        }
+        Err(error) => {
+            eprintln!("ledger_verify: {error}");
+            process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Three records from the start, and where they end.
+    fn segment() -> (Vec<u8>, ledger::Checkpoint) {
+        let mut bytes = Vec::new();
+        let mut at = ledger::start();
+        for method in 0..3 {
+            let record = ledger::write(&at, method, 1).unwrap();
+            bytes.extend_from_slice(&record);
+            at = ledger::advance(&at, &record).unwrap();
+        }
+        (bytes, at)
+    }
+
+    fn found(bytes: &[u8], to: &ledger::Checkpoint) -> Finding {
+        check(bytes, to).unwrap()
+    }
+
+    #[test]
+    fn a_whole_segment_holds() {
+        let (bytes, end) = segment();
+        assert_eq!(found(&bytes, &end), Finding::Holds);
+    }
+
+    #[test]
+    fn the_finding_names_the_record() {
+        let (mut bytes, end) = segment();
+        bytes[ledger::RECORD + 9] ^= 1;
+        assert_eq!(found(&bytes, &end), Finding::Broken(1));
+    }
+
+    #[test]
+    fn a_cut_segment_is_found() {
+        let (bytes, end) = segment();
+        assert_eq!(found(&bytes[..ledger::RECORD + 1], &end), Finding::Partial(1));
+        assert_eq!(found(&bytes[..2 * ledger::RECORD], &end), Finding::Short(2));
+    }
+
+    /// A chain that never stops growing.
+    struct Endless {
+        at: ledger::Checkpoint,
+        record: [u8; ledger::RECORD],
+        sent: usize,
+    }
+
+    impl Read for Endless {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.sent == ledger::RECORD {
+                self.record = ledger::write(&self.at, 0, 1).unwrap();
+                self.at = ledger::advance(&self.at, &self.record).unwrap();
+                self.sent = 0;
+            }
+            let count = buffer.len().min(ledger::RECORD - self.sent);
+            buffer[..count].copy_from_slice(&self.record[self.sent..self.sent + count]);
+            self.sent += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn a_segment_that_never_ends_gets_an_answer() {
+        let mut at = ledger::start();
+        for _ in 0..3 {
+            at = ledger::advance(&at, &ledger::write(&at, 0, 1).unwrap()).unwrap();
+        }
+        let endless = Endless {
+            at: ledger::start(),
+            record: [0; ledger::RECORD],
+            sent: ledger::RECORD,
+        };
+        assert_eq!(check(endless, &at).unwrap(), Finding::Longer);
+    }
+
+    #[test]
+    fn a_changed_last_record_is_found() {
+        let (mut bytes, end) = segment();
+        bytes[3 * ledger::RECORD - 1] ^= 1;
+        assert_eq!(found(&bytes, &end), Finding::Head);
+    }
+
+    #[test]
+    fn a_checkpoint_is_read_strictly() {
+        let head = "ab".repeat(32);
+        let read = checkpoint("7", &head).unwrap();
+        assert!(read.count == 7 && read.head == [0xab; 32]);
+        for (count, head) in [
+            ("", head.as_str()),
+            ("+7", head.as_str()),
+            ("18446744073709551616", head.as_str()),
+            ("7", "ab"),
+            ("7", &"zz".repeat(32)),
+        ] {
+            assert!(checkpoint(count, head).is_none());
+        }
+    }
+
+    fn hex(digest: [u8; 32]) -> String {
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn digests_match_another_implementation() {
+        // Computed with Python's hashlib. Each record follows the checkpoint it is given.
+        let counting: [u8; ledger::RECORD] = std::array::from_fn(|i| i as u8);
+        let mut high = [0xff; ledger::RECORD];
+        high[7] = 0xfe;
+        for (record, expected) in [
+            (
+                [0; ledger::RECORD],
+                "859732b97382a08583d6a67f5842486505e50bee754bd9b57ac3abf81b9714f2",
+            ),
+            (
+                counting,
+                "c033843682818c475e187d260d5e2edf0469862dfa3bb0c116f6816a29edbf60",
+            ),
+            (
+                high,
+                "ca9cb6aac68c82d621be8f04c2fd92548401a6fe29056e2aadb1885bac7d3493",
+            ),
+        ] {
+            let mut head = [0; 32];
+            head.copy_from_slice(&record[8..40]);
+            let mut count = [0; 8];
+            count.copy_from_slice(&record[..8]);
+            let at = ledger::Checkpoint {
+                count: u64::from_be_bytes(count),
+                head,
+            };
+            let next = ledger::advance(&at, &record).unwrap();
+            assert_eq!(hex(next.head), expected);
+        }
+    }
+
+    /// The segment made of the records at `order`, in that order.
+    fn pick(bytes: &[u8], order: &[usize]) -> Vec<u8> {
+        order
+            .iter()
+            .flat_map(|&n| &bytes[n * ledger::RECORD..(n + 1) * ledger::RECORD])
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn an_empty_segment_stays_where_it_was() {
+        assert!(ledger::holds(ledger::start(), &[], &ledger::start()));
+    }
+
+    #[test]
+    fn any_changed_byte_is_found() {
+        let (bytes, end) = segment();
+        assert!(ledger::holds(ledger::start(), &bytes, &end));
+        for index in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[index] ^= 1;
+            assert_ne!(found(&changed, &end), Finding::Holds, "byte {index}");
+            assert!(!ledger::holds(ledger::start(), &changed, &end));
+        }
+    }
+
+    #[test]
+    fn a_dropped_reordered_or_added_record_is_found() {
+        let (bytes, end) = segment();
+        for order in [
+            &[1, 2][..],
+            &[0, 2],
+            &[0, 1],
+            &[1, 0, 2],
+            &[0, 2, 1],
+            &[2, 1, 0],
+            &[0, 1, 2, 2],
+        ] {
+            let other = pick(&bytes, order);
+            assert_ne!(found(&other, &end), Finding::Holds, "{order:?}");
+            assert!(!ledger::holds(ledger::start(), &other, &end));
+        }
+    }
+
+    #[test]
+    fn a_chain_written_again_ends_somewhere_else() {
+        let (_, end) = segment();
+        let mut at = ledger::start();
+        for method in 0..3 {
+            at = ledger::advance(&at, &ledger::write(&at, method, 0).unwrap()).unwrap();
+        }
+        assert!(at.count == end.count);
+        assert!(at.head != end.head);
+    }
+
+    #[test]
+    fn the_last_number_takes_no_more() {
+        let full = ledger::Checkpoint {
+            count: u64::MAX,
+            head: [0; 32],
+        };
+        assert!(ledger::write(&full, 0, 0).is_none());
+        assert!(ledger::advance(&full, &[0xff; ledger::RECORD]).is_none());
+    }
+}

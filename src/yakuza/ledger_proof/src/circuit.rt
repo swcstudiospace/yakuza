@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A circuit over GF(2) as a list of constraints of degree two, each of which has to come to zero.
+//!
+//! Every value in between is an input of its own, so the circuit is one layer deep whatever it
+//! computes: a gate multiplies or passes on inputs and adds into the output of its constraint.
+
+#![dialect(Rust)]
+
+/// A sum (exclusive or) of inputs and a constant.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Lin {
+    /// The inputs in the sum, in increasing order, each once.
+    pub vars: Vec<u32>,
+    pub one: bool,
+}
+
+impl Lin {
+    pub fn constant(one: bool) -> Lin {
+        Lin {
+            vars: Vec::new(),
+            one,
+        }
+    }
+
+    /// The sum of two sums. An input that is in both cancels.
+    pub fn xor(&self, other: &Lin) -> Lin {
+        let (a, b) = (&self.vars, &other.vars);
+        let mut vars = Vec::with_capacity(a.len() + b.len());
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i] < b[j] {
+                vars.push(a[i]);
+                i += 1;
+            } else if b[j] < a[i] {
+                vars.push(b[j]);
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+        vars.extend_from_slice(&a[i..]);
+        vars.extend_from_slice(&b[j..]);
+        Lin {
+            vars,
+            one: self.one != other.one,
+        }
+    }
+}
+
+/// The gates of a number of constraints.
+#[derive(Default, PartialEq, Debug)]
+pub struct Gates {
+    /// `[left input, right input, constraint]`: adds the product of the two inputs.
+    pub mul: Vec<[u32; 3]>,
+    /// `[input, constraint]`: adds the input.
+    pub add: Vec<[u32; 2]>,
+    /// Constraints to which one is added.
+    pub one: Vec<u32>,
+    /// How many constraints there are.
+    pub count: u32,
+}
+
+/// Builds constraints and, at the same time, an assignment of the inputs that meets them.
+///
+/// Which gates come out depends only on the calls made, never on the values.
+#[derive(Default)]
+pub struct Builder {
+    pub values: Vec<bool>,
+    pub gates: Gates,
+}
+
+impl Builder {
+    pub fn input(&mut self, value: bool) -> Lin {
+        let index = self.values.len() as u32;
+        self.values.push(value);
+        Lin {
+            vars: vec![index],
+            one: false,
+        }
+    }
+
+    pub fn value(&self, lin: &Lin) -> bool {
+        lin.vars
+            .iter()
+            .fold(lin.one, |sum, &var| sum ^ self.values[var as usize])
+    }
+
+    /// Requires `a * b + c` to be zero.
+    pub fn product(&mut self, a: &Lin, b: &Lin, c: &Lin) {
+        let out = self.gates.count;
+        self.gates.count += 1;
+        for &left in &a.vars {
+            for &right in &b.vars {
+                self.gates.mul.push([left, right, out]);
+            }
+        }
+        // What is left once the two-input terms are taken out is one sum.
+        let mut rest = c.clone();
+        if a.one {
+            rest = rest.xor(&Lin {
+                vars: b.vars.clone(),
+                one: false,
+            });
+        }
+        if b.one {
+            rest = rest.xor(&Lin {
+                vars: a.vars.clone(),
+                one: false,
+            });
+        }
+        for &var in &rest.vars {
+            self.gates.add.push([var, out]);
+        }
+        if rest.one != (a.one && b.one) {
+            self.gates.one.push(out);
+        }
+    }
+
+    /// Requires `lin` to be zero.
+    pub fn zero(&mut self, lin: &Lin) {
+        self.product(&Lin::constant(false), &Lin::constant(false), lin);
+    }
+
+    /// A new input that has to equal `lin`.
+    pub fn commit(&mut self, lin: &Lin) -> Lin {
+        let input = self.input(self.value(lin));
+        self.zero(&input.xor(lin));
+        input
+    }
+}

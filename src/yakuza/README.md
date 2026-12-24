@@ -7,6 +7,11 @@ Rattle is a research preview that its authors say is not for production use; see
 |---|---|
 | `verdict/` | Decides whether the guest agent may run a request, and reads the policy. Deny by default. |
 | `verdictd/` | Serves that decision to the process that starts it. |
+| `ledger/` | Chains a record of each action and its verdict, so that a change shows. |
+| `ledger_verify/` | Checks a ledger segment against a checkpoint, offline. |
+| `ledger_proof/` | Proves with Expander that a segment leads from one checkpoint to another. |
+| `anchor/` | Decides whether the anchors read from other chains hold for a ledger. |
+| `anchor_verify/` | Checks a ledger segment against files of anchors, offline. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
@@ -33,11 +38,11 @@ an image built by hand with `src/kata-opa/allow-all.rego` lets any contents thro
 ## The server and its channel
 
 ```sh
-verdictd <policy-file>
+verdictd <policy-file> <ledger-file>
 ```
 
-The agent starts it from `/usr/bin/yakuza-verdictd` with the policy `/etc/yakuza/policy`, and gives
-it one end of a socket pair as its standard input and output. There is no socket in the file system,
+The agent starts it from `/usr/bin/yakuza-verdictd` with the policy `/etc/yakuza/policy` and the
+ledger `/run/yakuza/ledger`, and gives it one end of a socket pair as its standard input and output. There is no socket in the file system,
 so no other process can connect to it, take its place or answer for it. Without the server
 and its policy a gated agent denies everything.
 
@@ -51,6 +56,11 @@ number, most significant byte first) and reads two: the sequence byte again and 
 run the request only if the answer is 1. The agent drops the channel on any other reply, on extra
 bytes, or when no reply comes in five seconds, and then denies every request until the guest
 restarts.
+
+The server writes each answer to the ledger before it sends it, and ends without answering if it
+can't, so a request runs only once it is on record (see "The ledger" for the one kind of repeat it
+does not write again). It creates the ledger file and never continues
+or replaces one.
 
 A process that is already root inside the guest can still tamper with the agent or the server in
 memory, or replace the server's binary before the agent starts it. The content check is what stands
@@ -96,6 +106,113 @@ included, and the path rules can't see through them. A gated agent therefore wal
 its owner or mode, or unmounts and removes it: a link anywhere on the way fails the request. What
 the host can still do there is change the contents of what it shares.
 
+## The ledger
+
+A record is 43 bytes: its number (8), the SHA-256 digest of the record before it (32, zeros in the
+first), the method (2) and the verdict (1), numbers most significant byte first. A checkpoint is a
+record count and the digest of the last record.
+
+```sh
+ledger_verify <segment-file> <count> <head, 64 hexadecimal digits>
+```
+
+It exits 0 if every record follows the one before and the segment ends at the checkpoint, 1 if not
+and 2 if it could not check. A changed, dropped, added or reordered record fails.
+
+It reads no further than one record past the checkpoint's count, so making the segment longer
+can't keep it from answering.
+
+`verdictd` records the questions it is asked and what it answered. The exception keeps the ledger,
+which is in the guest's memory, from growing without end: allowing `ReadStdout`, `ReadStderr`,
+`StatsContainer`, `GetMetrics`, `GetOOMEvent` or `GetVolumeStats`, which a client calls over and
+over and which only read, is recorded the first time only. Every refusal is recorded. A record says what the check of
+the request's kind answered, not what then ran: the content check can still refuse an allowed
+request. `SetPolicy`, and any request after the agent has lost the server, is refused without
+asking, so it has no record.
+
+After each record the server writes `verdictd: ledger checkpoint <count> <head>` to its standard
+error, which is the agent's. The checkpoint has to come from somewhere that the holder of the
+segment can't write: whoever can write both can write a new chain that verifies. A line that was
+collected outside the guest before the guest was tampered with is such a place against someone who
+is root inside the guest, though not against the host that collected it; the ledger file and
+anything read back from the guest afterwards are not. Nothing collects those lines yet, and checkpoints
+are not signed or written to a chain (see "Anchoring").
+
+## The Expander proof
+
+A proof says that there are records leading from one checkpoint to another, so someone who has the
+two checkpoints and the proof can check that without the records.
+
+```sh
+toolchain/build-expander.sh /path/to/expander     # needs git, rustup, libopenmpi-dev and AVX2
+bazel build //ledger_proof
+export LEDGER_PROOF="$PWD/bazel-bin/ledger_proof/ledger_proof"
+export EXPANDER_EXEC=/path/to/expander/target/release/expander-exec
+
+ledger_proof/ledger-proof.sh prove  <segment> <from-count> <from-head> <count> <head> <proof>
+ledger_proof/ledger-proof.sh verify <proof> <from-count> <from-head> <count> <head>
+```
+
+The segment holds just the records between the two checkpoints. It exits 0 if the proof was made
+or accepted, 1 if the segment does not hold or the proof is refused and 2 if it could not tell.
+`toolchain/test-ledger-proof.sh` proves segments and checks that a changed record, another
+checkpoint and a damaged proof are all refused; CI runs it.
+
+[Expander](https://github.com/PolyhedraZK/Expander) is Polyhedra Network's prover (AGPL-3.0). It
+runs as a separate program, built from the commit in `toolchain/EXPANDER_COMMIT`; Yakuza contains
+none of its code. `ledger_proof` writes Expander's circuit and witness files itself. The circuit
+is over GF(2) and one layer deep: every SHA-256 value in between is an input, each tied down by a
+constraint of degree two, about 31,000 inputs a record.
+
+What to know before relying on it:
+
+- **Expander's own `verify` is not enough.** It checks a proof against the output the proof claims
+  and does not require that output to be zero, so it accepts a proof of a segment that fails.
+  `ledger_proof claim` makes that check, and the CI test shows both halves. Verify with
+  `ledger-proof.sh`, never with `expander-exec` alone.
+- **It reads a setup file from `/tmp`.** Expander loads `/tmp/kzg_srs_<n>.bin` if it exists, and
+  whoever writes it chooses what proofs are checked against. The script counts a run only if the
+  file was the caller's alone throughout.
+- **What a verification trusts** is the two programs, the script and the checkpoints, not the
+  segment or the proof. That the circuit says what a ledger is comes from its tests, not from a
+  proof about the code. Expander's soundness is its authors' claim; we have not reviewed it.
+- **The proof does not save space yet.** It is 1.7 to 3.6 MB, far more than the 43 bytes a record of
+  the segments it covers. It is not zero-knowledge either: treat it as revealing the records.
+- **Size and cost.** A proof covers 1 to 128 records. At 128, proving took 7 seconds and 4.2 GB of
+  memory, and verifying 3 seconds and 2.7 GB, on four cores with AVX-512. Longer stretches are
+  proved in pieces: each proof names its two checkpoints, so pieces that meet link up.
+
+## Anchoring
+
+An anchor is a checkpoint written where the ledger's holder can't rewrite it, as one line:
+`yakuza-anchor-v1 <ledger-id> <count> <head>`. The id is 32 bytes chosen for each ledger, so that
+ledgers don't answer for each other.
+
+```sh
+anchor_verify line  <ledger-id> <count> <head>
+anchor_verify check <ledger-id> <segment> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]
+```
+
+`check` replays the segment from the start of the ledger and reads each file of anchor lines. It
+exits 0 if the files' anchors fit the ledger, 1 if not and 2 if it could not check.
+
+**Fitting is not being anchored.** No chain is read, so whoever writes the files decides the
+answer: a holder of the ledger can write lines that fit a ledger they rewrote and leave out the
+ones that do not. Do not rely on it against the holder until the files come from a step that reads
+the chains and checks who wrote each line.
+
+- Solana and ICP are both required. Each needs an anchor where the ledger now ends, and one file
+  cannot be given for two chains.
+- On every chain, every anchor for the ledger has to fit it, earlier ones too. A ledger that was
+  written again or cut short after being anchored is refused, even if its new end was anchored.
+- EXPchain and the zkBridge copy are witnesses: leaving one out changes nothing, and a conflict
+  on one refuses.
+
+What it does not do yet: **nothing writes to or reads from any chain.** The files have to be
+filled with every line that the ledger's anchoring key wrote on that chain and no others. A line
+left out can hide a conflict, and checking who wrote a line belongs to the step that reads the
+chain. Those steps are the rest of roadmap Phase 9.
+
 ## What is proved
 
 `verdict/specs/Lib.antt` and the contracts in `verdict/src/lib.rt` are the claim: `decide` returns
@@ -106,6 +223,15 @@ file exactly as the specification says, and `answer` replies 1 only to `Allow`.
 `verdictd/` is not proved: it is the I/O around those functions, written in Rattle's Rust dialect,
 and only its tests say what it does.
 
+`ledger/` is proved only never to panic and to terminate. That `replay` accepts exactly the chains
+described above, and that its digest is SHA-256, is what its tests say, not what a proof says.
+`ledger_verify/` is I/O in the Rust dialect, with tests only.
+
+`anchor/` is proved never to panic and to terminate, and `anchored` to compute the rule in
+`anchor/specs/Lib.antt`: both required chains match and no witness conflicts. How `seen` reads a
+chain's anchors against the ledger is what the tests say. `anchor_verify/` is I/O in the Rust
+dialect, with tests only.
+
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.
 
@@ -113,8 +239,8 @@ a verdict, and it does not cover how a caller reads the frame or acts on the ans
 
 ```sh
 toolchain/fetch-rattle.sh          # the pinned Rattle source, into .rattle
-bazel build //verdict:verdict //verdictd:verdictd  # builds and checks every proof
-bazel test //verdict:verdict_test //verdictd:verdictd_test
+bazel build //...   # builds and checks every proof
+bazel test //...
 toolchain/check-methods.sh         # the method count still matches agent.proto
 ```
 
