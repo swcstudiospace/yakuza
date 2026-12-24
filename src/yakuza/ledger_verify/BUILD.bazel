@@ -1,7 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
 
 rattle_binary(
-    name = "ledger-verify",
+    name = "ledger_verify",
     const_eval = True,
     visibility = ["//visibility:public"],
     deps = [
@@ -11,7 +11,7 @@ rattle_binary(
 )
 
 rattle_test(
-    name = "ledger-verify_test",
-    crate = ":ledger-verify",
+    name = "ledger_verify_test",
+    crate = ":ledger_verify",
     proved = False,
 )

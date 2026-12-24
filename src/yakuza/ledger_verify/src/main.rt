@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The offline ledger verifier: `ledger-verify <segment-file> <count> <head>`.
+//! The offline ledger verifier: `ledger_verify <segment-file> <count> <head>`.
 //!
 //! The segment holds records from the start of a ledger, back to back. The count and the head
 //! (64 hexadecimal digits) are the checkpoint it has to end at, and have to come from somewhere
@@ -118,7 +118,7 @@ fn main() {
         _ => None,
     };
     let Some(to) = to else {
-        eprintln!("usage: ledger-verify <segment-file> <count> <head, 64 hexadecimal digits>");
+        eprintln!("usage: ledger_verify <segment-file> <count> <head, 64 hexadecimal digits>");
         process::exit(2);
     };
     let found = open(Path::new(&arguments[1])).and_then(|file| check(BufReader::new(file), &to));
@@ -144,7 +144,7 @@ fn main() {
             process::exit(1);
         }
         Err(error) => {
-            eprintln!("ledger-verify: {error}");
+            eprintln!("ledger_verify: {error}");
             process::exit(2);
         }
     }
