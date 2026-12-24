@@ -1,0 +1,25 @@
+# The canister is ordinary Rust: the Rattle compiler targets x86-64 only, not WebAssembly.
+[package]
+name = "yakuza-anchor-canister"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+candid = "=0.10.42"
+ic-cdk = "=0.20.4"
+
+# A workspace of its own, apart from Kata's.
+[workspace]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true

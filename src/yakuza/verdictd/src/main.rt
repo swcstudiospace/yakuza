@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The verdict server: `verdictd <policy-file>`.
+//! The verdict server: `verdictd <policy-file> <ledger-file>`.
 //!
 //! Its client is the process that starts it, which gives it one end of a socket pair as both
 //! standard input and standard output. Nothing else can connect: there is no path to bind, replace
@@ -9,6 +9,12 @@
 //! sequence byte and the answer, so that a reply can't be taken for another question's. The client
 //! may run the request only if the answer is 1. The server ends when the client closes the channel.
 //!
+//! An answer is first written to the ledger (see the `ledger` crate), so that a request runs only
+//! once it is on record. The one answer not written again is a repeated `Allow` of a polled read
+//! (see `POLLED`). A record that can't be written ends the server with no answer, which its
+//! client takes as a denial of this request and of every later one. After each record the server
+//! writes the ledger's checkpoint to standard error, for whoever collects it outside the guest.
+//!
 //! This file is the I/O around the proved core. It is in the Rust dialect, which is checked for
 //! memory safety but has no contract, so only its tests say what it does. Every answer it sends
 //! comes from `verdict::answer`.
@@ -16,7 +22,7 @@
 #![dialect(Rust)]
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::{env, fs, process};
 
@@ -26,6 +32,12 @@ const QUESTION: usize = 4;
 const POLICY_LIMIT: u64 = 64 * 1024;
 /// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set.
 const O_NONBLOCK: i32 = 0o4000;
+/// The numbers of the methods that only read and that a client calls over and over:
+/// `StatsContainer`, `ReadStdout`, `ReadStderr`, `GetMetrics`, `GetOOMEvent` and `GetVolumeStats`.
+/// Allowing one goes on record the first time only. The ledger is held in the guest's memory, and
+/// would otherwise grow for as long as a container wrote output, until the guest could not record
+/// and so could not run anything. Every refusal is recorded.
+const POLLED: [u16; 6] = [8, 14, 15, 25, 36, 39];
 
 /// The next question, or `None` when the channel closes between questions.
 ///
@@ -51,14 +63,87 @@ fn read_question(input: &mut impl Read) -> io::Result<Option<[u8; QUESTION]>> {
     Ok(Some(question))
 }
 
+/// The ledger of the answers given, and where its checkpoints go.
+struct Log<R: Write, W: Write> {
+    at: ledger::Checkpoint,
+    records: R,
+    witness: W,
+    /// A bit for each polled method whose `Allow` is on record.
+    polled: u64,
+}
+
+impl<R: Write, W: Write> Log<R, W> {
+    fn new(records: R, witness: W) -> Self {
+        Log {
+            at: ledger::start(),
+            records,
+            witness,
+            polled: 0,
+        }
+    }
+
+    /// Puts one answer on record, unless it repeats the `Allow` of a polled read.
+    fn record(&mut self, method: u16, answer: u8) -> io::Result<()> {
+        // Only a method that the policy lists is allowed, so its number is below 42.
+        let bit = if answer == 1 && POLLED.contains(&method) {
+            1u64 << method
+        } else {
+            0
+        };
+        if self.polled & bit != 0 {
+            return Ok(());
+        }
+        let record = ledger::write(&self.at, method, answer)
+            .ok_or_else(|| io::Error::new(ErrorKind::Other, "the ledger is full"))?;
+        let next = ledger::advance(&self.at, &record).ok_or_else(|| {
+            io::Error::new(ErrorKind::Other, "a new record does not follow the ledger")
+        })?;
+        self.records.write_all(&record)?;
+        self.records.flush()?;
+        self.at = next;
+        self.polled |= bit;
+        let head: String = next.head.iter().map(|byte| format!("{byte:02x}")).collect();
+        // The record is what counts. A witness that has gone away does not stop the server.
+        let _ = writeln!(
+            self.witness,
+            "verdictd: ledger checkpoint {} {head}",
+            next.count
+        );
+        Ok(())
+    }
+}
+
 /// Answers each question in turn, for as long as the channel is open.
-fn serve(policy: &[u16], mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+fn serve<R: Write, W: Write>(
+    policy: &[u16],
+    log: &mut Log<R, W>,
+    mut input: impl Read,
+    mut output: impl Write,
+) -> io::Result<()> {
     while let Some(question) = read_question(&mut input)? {
         let frame = [question[1], question[2], question[3]];
-        output.write_all(&[question[0], verdict::answer(policy, &frame)])?;
+        let answer = verdict::answer(policy, &frame);
+        log.record(u16::from_be_bytes([question[2], question[3]]), answer)?;
+        output.write_all(&[question[0], answer])?;
         output.flush()?;
     }
     Ok(())
+}
+
+/// Creates the ledger file, and its directory if there is none, for the server's user alone. A
+/// file that is already there is an error: a ledger is never continued or written over.
+fn create_ledger(path: &Path) -> io::Result<fs::File> {
+    if let Some(directory) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }
 
 /// Reads and checks the policy file. A file that is not understood is an error, not a policy.
@@ -95,12 +180,17 @@ fn load(path: &Path) -> io::Result<Vec<u16>> {
 
 fn main() {
     let arguments: Vec<_> = env::args_os().collect();
-    if arguments.len() != 2 {
-        eprintln!("usage: verdictd <policy-file>, with the client's channel as stdin and stdout");
+    if arguments.len() != 3 {
+        eprintln!(
+            "usage: verdictd <policy-file> <ledger-file>, with the client's channel as stdin and stdout"
+        );
         process::exit(2);
     }
-    let served = load(Path::new(&arguments[1]))
-        .and_then(|policy| serve(&policy, io::stdin().lock(), io::stdout().lock()));
+    let served = load(Path::new(&arguments[1])).and_then(|policy| {
+        let records = create_ledger(Path::new(&arguments[2]))?;
+        let mut log = Log::new(records, io::stderr());
+        serve(&policy, &mut log, io::stdin().lock(), io::stdout().lock())
+    });
     if let Err(error) = served {
         eprintln!("verdictd: {error}");
         process::exit(1);
@@ -126,10 +216,15 @@ mod tests {
         directory
     }
 
+    /// A log kept in memory.
+    fn memory() -> Log<Vec<u8>, Vec<u8>> {
+        Log::new(Vec::new(), Vec::new())
+    }
+
     /// All that a server which allows method 0 sends back for `input`, and how it ends.
     fn replies(input: &[u8]) -> (io::Result<()>, Vec<u8>) {
         let mut output = Vec::new();
-        let ended = serve(&[0], input, &mut output);
+        let ended = serve(&[0], &mut memory(), input, &mut output);
         (ended, output)
     }
 
@@ -182,7 +277,7 @@ mod tests {
             bytes: &[3, 1, 0, 0],
             interrupted: false,
         };
-        serve(&[0], input, &mut output).unwrap();
+        serve(&[0], &mut memory(), input, &mut output).unwrap();
         assert!(output == [3, 1]);
     }
 
@@ -190,7 +285,7 @@ mod tests {
     fn a_client_is_answered_over_a_socket_pair() {
         let (mut client, server) = UnixStream::pair().unwrap();
         let output = server.try_clone().unwrap();
-        let serving = thread::spawn(move || serve(&[0], server, output));
+        let serving = thread::spawn(move || serve(&[0], &mut memory(), server, output));
         for (question, expected) in [([0, 1, 0, 0], 1), ([1, 1, 0, 1], 0), ([2, 1, 0, 0], 1)] {
             client.write_all(&question).unwrap();
             let mut reply = [9, 9];
@@ -218,6 +313,106 @@ mod tests {
         assert!(load(Path::new("/dev/null")).is_err());
         let directory = scratch("policynotfile");
         assert!(load(&directory).is_err());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A writer that always fails.
+    struct Broken;
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn every_answer_is_on_record_and_the_record_verifies() {
+        let mut log = memory();
+        let mut output = Vec::new();
+        // Allowed, not listed, and another version.
+        let input: &[u8] = &[0, 1, 0, 0, 1, 1, 0, 1, 2, 2, 0, 0];
+        serve(&[0], &mut log, input, &mut output).unwrap();
+
+        let mut at = ledger::start();
+        for (method, answer) in [(0, 1), (1, 0), (0, 0)] {
+            let record = ledger::write(&at, method, answer).unwrap();
+            let start = at.count as usize * ledger::RECORD;
+            assert!(log.records[start..start + ledger::RECORD] == record[..]);
+            at = ledger::advance(&at, &record).unwrap();
+        }
+        assert!(log.records.len() == 3 * ledger::RECORD);
+        assert!(ledger::holds(ledger::start(), &log.records, &log.at));
+        assert!(log.at.count == 3 && log.at.head == at.head);
+
+        let witnessed = String::from_utf8(log.witness).unwrap();
+        let head: String = at.head.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(witnessed.lines().count() == 3);
+        assert!(witnessed.ends_with(&format!("verdictd: ledger checkpoint 3 {head}\n")));
+    }
+
+    #[test]
+    fn a_polled_read_is_on_record_once_and_its_refusals_every_time() {
+        // ReadStdout (14) twice, CreateContainer (0), ReadStdout, CreateContainer.
+        let input: &[u8] = &[0, 1, 0, 14, 1, 1, 0, 14, 2, 1, 0, 0, 3, 1, 0, 14, 4, 1, 0, 0];
+        let mut log = memory();
+        let mut output = Vec::new();
+        serve(&[0, 14], &mut log, input, &mut output).unwrap();
+        assert!(output == [0, 1, 1, 1, 2, 1, 3, 1, 4, 1]);
+        let methods: Vec<u8> = log
+            .records
+            .chunks(ledger::RECORD)
+            .map(|record| record[41])
+            .collect();
+        assert!(methods == [14, 0, 0]);
+        assert!(ledger::holds(ledger::start(), &log.records, &log.at));
+
+        let mut refused = memory();
+        serve(&[], &mut refused, input, &mut Vec::new()).unwrap();
+        assert!(refused.at.count == 5);
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_recorded_is_not_given() {
+        let mut log = Log::new(Broken, Vec::new());
+        let mut output = Vec::new();
+        let input: &[u8] = &[0, 1, 0, 0];
+        assert!(serve(&[0], &mut log, input, &mut output).is_err());
+        assert!(output.is_empty());
+        assert!(log.witness.is_empty());
+    }
+
+    #[test]
+    fn an_answer_is_recorded_before_it_is_sent() {
+        let mut log = memory();
+        let input: &[u8] = &[0, 1, 0, 0];
+        assert!(serve(&[0], &mut log, input, Broken).is_err());
+        assert!(log.records.len() == ledger::RECORD);
+    }
+
+    #[test]
+    fn a_witness_that_has_gone_does_not_stop_the_server() {
+        let mut log = Log::new(Vec::new(), Broken);
+        let mut output = Vec::new();
+        let input: &[u8] = &[0, 1, 0, 0];
+        serve(&[0], &mut log, input, &mut output).unwrap();
+        assert!(output == [0, 1]);
+        assert!(log.records.len() == ledger::RECORD);
+    }
+
+    #[test]
+    fn a_ledger_is_private_and_never_written_over() {
+        let directory = scratch("ledger");
+        let path = directory.join("yakuza").join("ledger");
+        create_ledger(&path).unwrap().write_all(b"record").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert!(mode(&directory.join("yakuza")) == 0o700);
+        assert!(mode(&path) == 0o600);
+        assert!(create_ledger(&path).is_err());
+        assert!(fs::read(&path).unwrap() == b"record");
         fs::remove_dir_all(&directory).unwrap();
     }
 }

@@ -7,6 +7,13 @@ Rattle is a research preview that its authors say is not for production use; see
 |---|---|
 | `verdict/` | Decides whether the guest agent may run a request, and reads the policy. Deny by default. |
 | `verdictd/` | Serves that decision to the process that starts it. |
+| `ledger/` | Chains a record of each action and its verdict, so that a change shows. |
+| `ledger_verify/` | Checks a ledger segment against a checkpoint, offline. |
+| `ledger_proof/` | Proves with Expander that a segment leads from one checkpoint to another. |
+| `anchor/` | Decides whether the anchors read from other chains hold for a ledger. |
+| `anchor_verify/` | Checks a ledger segment against files of anchors, offline; parses Solana transactions. |
+| `anchor_solana/` | Writes anchors to Solana devnet and reads back the ones the anchoring key wrote. |
+| `anchor_icp/` | A canister that keeps anchors on the Internet Computer, and the script that writes and reads them. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
@@ -33,11 +40,11 @@ an image built by hand with `src/kata-opa/allow-all.rego` lets any contents thro
 ## The server and its channel
 
 ```sh
-verdictd <policy-file>
+verdictd <policy-file> <ledger-file>
 ```
 
-The agent starts it from `/usr/bin/yakuza-verdictd` with the policy `/etc/yakuza/policy`, and gives
-it one end of a socket pair as its standard input and output. There is no socket in the file system,
+The agent starts it from `/usr/bin/yakuza-verdictd` with the policy `/etc/yakuza/policy` and the
+ledger `/run/yakuza/ledger`, and gives it one end of a socket pair as its standard input and output. There is no socket in the file system,
 so no other process can connect to it, take its place or answer for it. Without the server
 and its policy a gated agent denies everything.
 
@@ -51,6 +58,11 @@ number, most significant byte first) and reads two: the sequence byte again and 
 run the request only if the answer is 1. The agent drops the channel on any other reply, on extra
 bytes, or when no reply comes in five seconds, and then denies every request until the guest
 restarts.
+
+The server writes each answer to the ledger before it sends it, and ends without answering if it
+can't, so a request runs only once it is on record (see "The ledger" for the one kind of repeat it
+does not write again). It creates the ledger file and never continues
+or replaces one.
 
 A process that is already root inside the guest can still tamper with the agent or the server in
 memory, or replace the server's binary before the agent starts it. The content check is what stands
@@ -96,6 +108,232 @@ included, and the path rules can't see through them. A gated agent therefore wal
 its owner or mode, or unmounts and removes it: a link anywhere on the way fails the request. What
 the host can still do there is change the contents of what it shares.
 
+## The ledger
+
+A record is 43 bytes: its number (8), the SHA-256 digest of the record before it (32, zeros in the
+first), the method (2) and the verdict (1), numbers most significant byte first. A checkpoint is a
+record count and the digest of the last record.
+
+```sh
+ledger_verify <segment-file> <count> <head, 64 hexadecimal digits>
+```
+
+It exits 0 if every record follows the one before and the segment ends at the checkpoint, 1 if not
+and 2 if it could not check. A changed, dropped, added or reordered record fails.
+
+It reads no further than one record past the checkpoint's count, so making the segment longer
+can't keep it from answering.
+
+`verdictd` records the questions it is asked and what it answered. The exception keeps the ledger,
+which is in the guest's memory, from growing without end: allowing `ReadStdout`, `ReadStderr`,
+`StatsContainer`, `GetMetrics`, `GetOOMEvent` or `GetVolumeStats`, which a client calls over and
+over and which only read, is recorded the first time only. Every refusal is recorded. A record says what the check of
+the request's kind answered, not what then ran: the content check can still refuse an allowed
+request. `SetPolicy`, and any request after the agent has lost the server, is refused without
+asking, so it has no record.
+
+After each record the server writes `verdictd: ledger checkpoint <count> <head>` to its standard
+error, which is the agent's. The checkpoint has to come from somewhere that the holder of the
+segment can't write: whoever can write both can write a new chain that verifies. A line that was
+collected outside the guest before the guest was tampered with is such a place against someone who
+is root inside the guest, though not against the host that collected it; the ledger file and
+anything read back from the guest afterwards are not. Nothing collects those lines yet, and checkpoints
+are not signed or written to a chain (see "Anchoring").
+
+## The Expander proof
+
+A proof says that there are records leading from one checkpoint to another, so someone who has the
+two checkpoints and the proof can check that without the records.
+
+```sh
+toolchain/build-expander.sh /path/to/expander     # needs git, rustup, libopenmpi-dev and AVX2
+bazel build //ledger_proof
+export LEDGER_PROOF="$PWD/bazel-bin/ledger_proof/ledger_proof"
+export EXPANDER_EXEC=/path/to/expander/target/release/expander-exec
+
+ledger_proof/ledger-proof.sh prove  <segment> <from-count> <from-head> <count> <head> <proof>
+ledger_proof/ledger-proof.sh verify <proof> <from-count> <from-head> <count> <head>
+```
+
+The segment holds just the records between the two checkpoints. It exits 0 if the proof was made
+or accepted, 1 if the segment does not hold or the proof is refused and 2 if it could not tell.
+`toolchain/test-ledger-proof.sh` proves segments and checks that a changed record, another
+checkpoint and a damaged proof are all refused; CI runs it.
+
+[Expander](https://github.com/PolyhedraZK/Expander) is Polyhedra Network's prover (AGPL-3.0). It
+runs as a separate program, built from the commit in `toolchain/EXPANDER_COMMIT`; Yakuza contains
+none of its code. `ledger_proof` writes Expander's circuit and witness files itself. The circuit
+is over GF(2) and one layer deep: every SHA-256 value in between is an input, each tied down by a
+constraint of degree two, about 31,000 inputs a record.
+
+What to know before relying on it:
+
+- **Expander's own `verify` is not enough.** It checks a proof against the output the proof claims
+  and does not require that output to be zero, so it accepts a proof of a segment that fails.
+  `ledger_proof claim` makes that check, and the CI test shows both halves. Verify with
+  `ledger-proof.sh`, never with `expander-exec` alone.
+- **It reads a setup file from `/tmp`.** Expander loads `/tmp/kzg_srs_<n>.bin` if it exists, and
+  whoever writes it chooses what proofs are checked against. The script counts a run only if the
+  file was the caller's alone throughout.
+- **What a verification trusts** is the two programs, the script and the checkpoints, not the
+  segment or the proof. That the circuit says what a ledger is comes from its tests, not from a
+  proof about the code. Expander's soundness is its authors' claim; we have not reviewed it.
+- **The proof does not save space yet.** It is 1.7 to 3.6 MB, far more than the 43 bytes a record of
+  the segments it covers. It is not zero-knowledge either: treat it as revealing the records.
+- **Size and cost.** A proof covers 1 to 128 records. At 128, proving took 7 seconds and 4.2 GB of
+  memory, and verifying 3 seconds and 2.7 GB, on four cores with AVX-512. Longer stretches are
+  proved in pieces: each proof names its two checkpoints, so pieces that meet link up.
+
+## Anchoring
+
+An anchor is a checkpoint written where the ledger's holder can't rewrite it, as one line:
+`yakuza-anchor-v1 <ledger-id> <count> <head>`. The id is 32 bytes chosen for each ledger, so that
+ledgers don't answer for each other.
+
+```sh
+anchor_verify line  <ledger-id> <count> <head>
+anchor_verify check <ledger-id> <segment> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]
+```
+
+`check` replays the segment from the start of the ledger and reads each file of anchor lines. It
+exits 0 if the files' anchors fit the ledger, 1 if not and 2 if it could not check.
+
+**Fitting is not being anchored.** `anchor_verify` reads no chain, so whoever writes the files
+decides the answer: a holder of the ledger can write lines that fit a ledger they rewrote and leave
+out the ones that do not. Rely on it against the holder only for files that you read from the
+chains yourself, which `anchor_solana/` and `anchor_icp/` do.
+
+- Solana and ICP are both required. Each needs an anchor where the ledger now ends, and one file
+  cannot be given for two chains.
+- On every chain, every anchor for the ledger has to fit it, earlier ones too. A ledger that was
+  written again or cut short after being anchored is refused, even if its new end was anchored.
+- EXPchain and the zkBridge copy are witnesses: leaving one out changes nothing, and a conflict
+  on one refuses.
+
+A chain's file has to hold every line that the ledger's anchoring key wrote on it and no others.
+A line left out can hide a conflict.
+
+### Solana
+
+```sh
+anchor_solana/anchor-solana.sh write <rpc-url> <key-file> <ledger-id> <count> <head>
+anchor_solana/anchor-solana.sh read  <anchoring-address> <anchors-file> <rpc-url> <rpc-url>...
+```
+
+An anchor on Solana is the memo of a transaction signed by the anchoring key. `write` sends one,
+with the Solana command line and the key file that it is given, and waits for it to be final.
+`read` goes through every transaction that names the anchoring address. From each it takes the raw
+bytes, checks the anchoring key's signature of them itself (`openssl`), and keeps the anchor memos
+of those that took effect. It asks two nodes or more and refuses unless all report the same
+anchors. It needs curl, jq, openssl 3 and `anchor_verify`, which parses the transactions. Both
+directions refuse any chain but devnet, unless `SOLANA_ANCHOR_CHAIN` names a local one, and always
+refuse mainnet. CI runs both against a chain on the runner (`toolchain/test-anchor-solana.sh`);
+nothing has been sent to devnet yet.
+
+- The key stays on the host, outside every workload, in a file that only its owner can read, and
+  signs nothing else. Whoever holds it can anchor a rewritten ledger, but cannot take back the
+  earlier anchors, which then conflict.
+- A verifier has to know the anchoring address from somewhere the ledger's holder cannot change.
+- **No node can make up an anchor,** because the signature is checked here.
+- **A node can hide one, or report a failed transaction as good.** That takes every node asked, so
+  choose nodes run by different parties, none by the ledger's holder. The script cannot tell that
+  two addresses are one party's.
+- Public nodes drop old transactions in time, and devnet can be reset. A read then fails if one
+  node still has an anchor, and misses it if none does. An anchor on devnet is evidence for
+  testing, not a lasting record.
+
+### Internet Computer
+
+```sh
+anchor_icp/anchor-icp.sh write <url> <root-key> <canister> <module-sha256> <identity> <ledger-id> <count> <head>
+anchor_icp/anchor-icp.sh read  <url> <root-key> <canister> <module-sha256> <anchors-file>
+```
+
+An anchor on ICP is a line in an anchor canister (`anchor_icp/canister/`): a list that the one
+identity named at install adds to and anyone reads, with no way to change or remove a line. It is
+ordinary Rust, since the Rattle compiler does not target WebAssembly. Both of its methods are
+update calls, so the subnet signs every answer, and `read` checks the signature against the
+network's root key. `write` and `read` both refuse a canister that has a controller or runs other
+code than the hash given, because a controller could reinstall it and start the list again. They need the
+`icp` command line and jq. CI runs both against a local network (`toolchain/test-anchor-icp.sh`);
+no canister has been deployed publicly.
+
+To deploy one, which spends cycles:
+
+```sh
+cd anchor_icp/canister
+cargo build --locked --release --target wasm32-unknown-unknown
+icp canister create --detached --network ic
+icp canister install <canister> --network ic \
+  --wasm target/wasm32-unknown-unknown/release/yakuza_anchor_canister.wasm \
+  --args '(principal "<anchoring-identity-principal>")'
+icp canister settings update <canister> --remove-controller <your-principal> --network ic
+```
+
+- Anchors are written only after the last command. It cannot be undone: after it nobody can change or delete the canister through its
+  settings. Keep the wasm you deployed, since readers need its SHA-256.
+- The canister pays for every call, and anyone can read it, so keep it topped up with cycles
+  (anyone can top it up). One that runs out is in time removed with its list, and reads then fail.
+- A reader must get the canister id, the module hash and the root key from somewhere the ledger's
+  holder cannot change. `read` trusts the subnet that runs the canister and the network's
+  governance, which can change any canister. No single node or gateway can forge an answer.
+
+### EXPchain and zkBridge
+
+```sh
+anchor_evm/anchor-evm.sh write <rpc-url> <keystore> <password-file> <contract> <code-sha256> <ledger-id> <count> <head>
+anchor_evm/anchor-evm.sh relay <rpc-url> <keystore> <password-file> <contract> <code-sha256> <copy-chain> <witness> <ledger-id> <count> <head>
+anchor_evm/anchor-evm.sh read      <contract> <code-sha256> <writer> <anchors-file> <rpc-url> <rpc-url>...
+anchor_evm/anchor-evm.sh read-copy <copy-chain> <witness> <code-sha256> <contract> <anchors-file> <rpc-url> <rpc-url>...
+anchor_evm/anchor-evm.sh hash <artifact>
+```
+
+These are witnesses beside the two required chains. `YakuzaAnchor` (`anchor_evm/src/`) on EXPchain
+testnet keeps the lines that one writer adds; `relay` has it send one of them through zkBridge to a
+`YakuzaWitness` on Sepolia or BSC testnet (`<copy-chain>` is `sepolia` or `bsc-testnet`), which
+takes a line only from zkBridge and only as sent by that contract. Both take only lines in the form
+of an anchor. Neither has an owner, an upgrade or a way to remove a line. `read`'s file goes to `anchor_verify check --expchain` and
+`read-copy`'s to `--bridge`; leaving either out changes nothing, and a conflict on either refuses.
+The script needs Foundry's `cast`, jq and, to write, `anchor_verify`. CI installs the Foundry that
+`anchor_evm/tools/package-lock.json` pins by hash, and runs the script against chains
+on the runner with a stand-in for zkBridge (`toolchain/test-anchor-evm.sh`). **Nothing has been
+deployed or sent to any testnet, so neither EXPchain nor the real zkBridge has been tried.**
+
+To deploy, which spends testnet gas that the owner claims from the faucet:
+
+```sh
+cd anchor_evm
+cast wallet new ~/.yakuza anchoring  # an encrypted key, kept outside the repository
+# Put its password in ~/.yakuza/password, then: chmod 600 ~/.yakuza/anchoring ~/.yakuza/password
+bridge=0xa8a4547Be2eCe6Dde2Dd91b4A5adFe4A043b21C7     # zkBridge, on all three testnets
+forge create src/YakuzaAnchor.sol:YakuzaAnchor --broadcast --rpc-url <expchain> \
+  --keystore ~/.yakuza/anchoring --password-file ~/.yakuza/password --constructor-args <writer> $bridge
+forge create src/YakuzaWitness.sol:YakuzaWitness --broadcast --rpc-url <sepolia> \
+  --keystore ~/.yakuza/anchoring --password-file ~/.yakuza/password --constructor-args $bridge 131 <anchor-contract>
+./anchor-evm.sh hash out/YakuzaAnchor.sol/YakuzaAnchor.json     # <code-sha256> for write and read
+./anchor-evm.sh hash out/YakuzaWitness.sol/YakuzaWitness.json   # and for read-copy
+```
+
+The chain ids in the constructor and in zkBridge's calls are zkBridge's own (EXPchain testnet 131,
+Sepolia 119, BSC testnet 103). Polyhedra's [RPC](https://docs.polyhedra.network/expchain/rpc),
+[faucet](https://docs.polyhedra.network/expchain/faucet) and
+[zkBridge](https://docs.polyhedra.network/expchain/zkbridge) pages give the endpoints.
+
+- A reader gets the addresses, the writer and the code hashes from somewhere the ledger's holder
+  cannot change. The code hash is that of the source here, so build it yourself.
+- An answer from an EVM node carries no proof, so two nodes or more must agree. One honest node is
+  enough to stop another from hiding or adding a line. The script refuses the same host twice and
+  URLs that hide their host, and cannot tell that two hosts are one server: take the addresses from
+  nobody who holds the ledger.
+- zkBridge is a hosted service behind a contract that its operator can upgrade. It could deliver
+  late, not at all, or something that was never sent. That is why its copy is only a witness. A
+  false line in the copy makes `check --bridge` refuse the ledger for as long as it is given: the
+  file from `read` shows whether the line was ever written on EXPchain.
+- A testnet can be reset, so these anchors are evidence for testing, not a lasting record.
+
+On local networks every chain of roadmap Phase 9 is now written and read. On public ones nothing is
+anchored until the owner deploys and sends.
+
 ## What is proved
 
 `verdict/specs/Lib.antt` and the contracts in `verdict/src/lib.rt` are the claim: `decide` returns
@@ -106,6 +344,17 @@ file exactly as the specification says, and `answer` replies 1 only to `Allow`.
 `verdictd/` is not proved: it is the I/O around those functions, written in Rattle's Rust dialect,
 and only its tests say what it does.
 
+`ledger/` is proved only never to panic and to terminate. That `replay` accepts exactly the chains
+described above, and that its digest is SHA-256, is what its tests say, not what a proof says.
+`ledger_verify/` is I/O in the Rust dialect, with tests only.
+
+`anchor/` is proved never to panic and to terminate, and `anchored` to compute the rule in
+`anchor/specs/Lib.antt`: both required chains match and no witness conflicts. How `seen` reads a
+chain's anchors against the ledger is what the tests say. `anchor_verify/` is I/O in the Rust
+dialect, with tests only, as is its parser of Solana transactions. `anchor_solana/` is a shell
+script with tests only, as is `anchor_icp/`, whose canister is ordinary Rust with unit tests.
+`anchor_evm/` is Solidity and a shell script with tests only.
+
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.
 
@@ -113,8 +362,8 @@ a verdict, and it does not cover how a caller reads the frame or acts on the ans
 
 ```sh
 toolchain/fetch-rattle.sh          # the pinned Rattle source, into .rattle
-bazel build //verdict:verdict //verdictd:verdictd  # builds and checks every proof
-bazel test //verdict:verdict_test //verdictd:verdictd_test
+bazel build //...   # builds and checks every proof
+bazel test //...
 toolchain/check-methods.sh         # the method count still matches agent.proto
 ```
 

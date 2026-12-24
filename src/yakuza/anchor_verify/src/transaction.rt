@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads one Solana transaction as it travels: whether a key is among its signers, the bytes that
+//! were signed, that key's signature, and the anchor memos it carries.
+//!
+//! **Nothing here verifies the signature.** The caller has to, over exactly the message bytes
+//! returned; only then are the memos the key's own.
+
+#![dialect(Rust)]
+
+/// The memo programs, by the address each is deployed at.
+pub const MEMO_PROGRAMS: [&str; 3] = [
+    "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo",
+    "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+    "Memo4c2pN8afCj432Lb7RMVKi9PbQnnW7ewFFaV3oAH",
+];
+
+const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Exactly `N` bytes written in base58, one way only.
+pub fn base58<const N: usize>(text: &str) -> Option<[u8; N]> {
+    // No value of N bytes needs more than two characters a byte.
+    if text.len() > 2 * N {
+        return None;
+    }
+    let mut bytes = [0u8; N];
+    for character in text.bytes() {
+        let mut carry = ALPHABET.iter().position(|&digit| digit == character)? as u32;
+        for byte in bytes.iter_mut().rev() {
+            carry += u32::from(*byte) * 58;
+            *byte = carry as u8;
+            carry >>= 8;
+        }
+        if carry != 0 {
+            return None;
+        }
+    }
+    let ones = text
+        .bytes()
+        .take_while(|&character| character == b'1')
+        .count();
+    let zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
+    (ones == zeros).then_some(bytes)
+}
+
+struct Cursor<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        if self.rest.len() < count {
+            return None;
+        }
+        let (taken, rest) = self.rest.split_at(count);
+        self.rest = rest;
+        Some(taken)
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    /// Solana's short length: seven bits a byte, lowest first, written as short as it can be.
+    fn length(&mut self) -> Option<usize> {
+        let mut value = 0usize;
+        for shift in [0, 7, 14] {
+            let byte = self.byte()?;
+            value |= usize::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                let shortest = shift == 0 || byte != 0;
+                return (shortest && value <= usize::from(u16::MAX)).then_some(value);
+            }
+        }
+        None
+    }
+
+    /// A length and that many bytes.
+    fn counted(&mut self) -> Option<&'a [u8]> {
+        let count = self.length()?;
+        self.take(count)
+    }
+}
+
+/// Why a transaction gives no memos.
+#[derive(Debug, PartialEq)]
+pub enum Refusal {
+    /// The bytes are not one whole transaction of a kind that is read.
+    Malformed,
+    /// It is a different transaction from the one asked for.
+    Another,
+    /// The key is not among its signers.
+    NotSigned,
+    /// An anchor memo holds more than one line.
+    TwoLines,
+}
+
+/// A transaction that names the key as a signer. None of this is the key's until the signature
+/// verifies over the message.
+#[derive(Debug, PartialEq)]
+pub struct Signed<'a> {
+    pub message: &'a [u8],
+    pub signature: &'a [u8],
+    /// The memos that start with the tag, in the order of their instructions.
+    pub memos: Vec<&'a str>,
+}
+
+struct Parsed<'a> {
+    signatures: Vec<&'a [u8]>,
+    message: &'a [u8],
+    keys: Vec<&'a [u8]>,
+    signers: usize,
+    /// Each instruction's program, as an index into the keys, and its data.
+    instructions: Vec<(usize, &'a [u8])>,
+}
+
+/// A legacy or version 0 transaction, with nothing left over.
+fn parse(bytes: &[u8]) -> Option<Parsed<'_>> {
+    let mut cursor = Cursor { rest: bytes };
+    let count = cursor.length()?;
+    let mut signatures = Vec::new();
+    for _ in 0..count {
+        signatures.push(cursor.take(64)?);
+    }
+    let message = cursor.rest;
+
+    let first = cursor.byte()?;
+    let versioned = first & 0x80 != 0;
+    let signers = if versioned {
+        if first != 0x80 {
+            return None;
+        }
+        cursor.byte()?
+    } else {
+        first
+    };
+    // How many of the keys are read-only does not matter here.
+    cursor.take(2)?;
+
+    let mut keys = Vec::new();
+    for _ in 0..cursor.length()? {
+        keys.push(cursor.take(32)?);
+    }
+    // The recent block hash.
+    cursor.take(32)?;
+
+    let mut instructions = Vec::new();
+    for _ in 0..cursor.length()? {
+        let program = usize::from(cursor.byte()?);
+        cursor.counted()?;
+        instructions.push((program, cursor.counted()?));
+    }
+    if versioned {
+        for _ in 0..cursor.length()? {
+            cursor.take(32)?;
+            cursor.counted()?;
+            cursor.counted()?;
+        }
+    }
+
+    let signers = usize::from(signers);
+    let whole = cursor.rest.is_empty()
+        && signers >= 1
+        && signers == signatures.len()
+        && signers <= keys.len();
+    whole.then_some(Parsed {
+        signatures,
+        message,
+        keys,
+        signers,
+        instructions,
+    })
+}
+
+/// The transaction named `id` (its first signature), as far as the key `signer` is concerned.
+pub fn read<'a>(
+    bytes: &'a [u8],
+    id: &[u8; 64],
+    signer: &[u8; 32],
+    tag: &str,
+) -> Result<Signed<'a>, Refusal> {
+    let parsed = parse(bytes).ok_or(Refusal::Malformed)?;
+    if parsed.signatures.first() != Some(&id.as_slice()) {
+        return Err(Refusal::Another);
+    }
+    let at = parsed.keys[..parsed.signers]
+        .iter()
+        .position(|&key| key == signer.as_slice())
+        .ok_or(Refusal::NotSigned)?;
+
+    let mut memos = Vec::new();
+    for &(program, data) in &parsed.instructions {
+        // A program is one of the transaction's own keys, never one looked up in a table.
+        let program = *parsed.keys.get(program).ok_or(Refusal::Malformed)?;
+        let is_memo = MEMO_PROGRAMS
+            .iter()
+            .any(|memo| base58::<32>(memo).is_some_and(|memo| program == memo.as_slice()));
+        if !is_memo {
+            continue;
+        }
+        let tagged = data
+            .strip_prefix(tag.as_bytes())
+            .is_some_and(|rest| rest.starts_with(b" "));
+        if !tagged {
+            continue;
+        }
+        let text = std::str::from_utf8(data).map_err(|_| Refusal::Malformed)?;
+        if text.contains(|character| character == '\n' || character == '\r') {
+            return Err(Refusal::TwoLines);
+        }
+        memos.push(text);
+    }
+    Ok(Signed {
+        message: parsed.message,
+        signature: parsed.signatures[at],
+        memos,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TAG: &str = "tag";
+    const KEY: [u8; 32] = [7; 32];
+    const OTHER: [u8; 32] = [8; 32];
+
+    fn memo_program() -> [u8; 32] {
+        base58::<32>(MEMO_PROGRAMS[1]).unwrap()
+    }
+
+    /// A transaction with these signers and one instruction of `program` for each datum.
+    fn wire(versioned: bool, signers: &[[u8; 32]], program: [u8; 32], data: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = vec![signers.len() as u8];
+        for (index, _) in signers.iter().enumerate() {
+            bytes.extend([index as u8 + 1; 64]);
+        }
+        if versioned {
+            bytes.push(0x80);
+        }
+        bytes.extend([signers.len() as u8, 0, 1]);
+        bytes.push(signers.len() as u8 + 1);
+        for signer in signers {
+            bytes.extend(signer);
+        }
+        bytes.extend(program);
+        bytes.extend([0; 32]);
+        bytes.push(data.len() as u8);
+        for datum in data {
+            bytes.push(signers.len() as u8);
+            bytes.push(0);
+            bytes.push(datum.len() as u8);
+            bytes.extend(*datum);
+        }
+        if versioned {
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    const ID: [u8; 64] = [1; 64];
+
+    #[test]
+    fn a_signers_memos_are_read_with_what_it_signed() {
+        for versioned in [false, true] {
+            let data: &[&[u8]] = &[b"tag one", b"a note", b"tag two"];
+            let bytes = wire(versioned, &[OTHER, KEY], memo_program(), data);
+            let signed = read(&bytes, &ID, &KEY, TAG).unwrap();
+            assert_eq!(signed.memos, ["tag one", "tag two"]);
+            assert_eq!(signed.signature, [2; 64]);
+            assert_eq!(signed.message, &bytes[1 + 2 * 64..]);
+        }
+    }
+
+    #[test]
+    fn a_key_that_did_not_sign_gets_nothing() {
+        let bytes = wire(false, &[OTHER], memo_program(), &[b"tag one"]);
+        assert_eq!(read(&bytes, &ID, &KEY, TAG), Err(Refusal::NotSigned));
+    }
+
+    #[test]
+    fn another_program_is_no_memo() {
+        let bytes = wire(false, &[KEY], OTHER, &[b"tag one"]);
+        assert!(read(&bytes, &ID, &KEY, TAG).unwrap().memos.is_empty());
+    }
+
+    #[test]
+    fn what_is_not_the_transaction_asked_for_is_refused() {
+        let bytes = wire(false, &[KEY], memo_program(), &[b"tag one"]);
+        assert_eq!(read(&bytes, &[9; 64], &KEY, TAG), Err(Refusal::Another));
+        for end in 0..bytes.len() {
+            assert_eq!(read(&bytes[..end], &ID, &KEY, TAG), Err(Refusal::Malformed));
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(read(&longer, &ID, &KEY, TAG), Err(Refusal::Malformed));
+    }
+
+    #[test]
+    fn an_anchor_memo_is_one_line() {
+        for datum in [b"tag one\ntag two".as_slice(), b"tag one\r"] {
+            let bytes = wire(false, &[KEY], memo_program(), &[datum]);
+            assert_eq!(read(&bytes, &ID, &KEY, TAG), Err(Refusal::TwoLines));
+        }
+    }
+
+    #[test]
+    fn a_length_is_written_one_way() {
+        let length = |bytes: &[u8]| Cursor { rest: bytes }.length();
+        assert_eq!(length(&[0]), Some(0));
+        assert_eq!(length(&[0x80, 1]), Some(128));
+        assert_eq!(length(&[0xff, 0xff, 3]), Some(65535));
+        assert_eq!(length(&[0x80, 0]), None);
+        assert_eq!(length(&[0xff, 0xff, 4]), None);
+        assert_eq!(length(&[0x80, 0x80, 0x80]), None);
+    }
+
+    #[test]
+    fn base58_gives_exactly_the_bytes() {
+        assert_eq!(
+            base58::<32>("11111111111111111111111111111111"),
+            Some([0; 32])
+        );
+        assert_eq!(base58::<2>("121"), Some([0, 58]));
+        assert_eq!(base58::<2>("5S"), Some([1, 1]));
+        // A leading zero byte is written, and too much or too little is refused.
+        assert_eq!(base58::<2>("21"), None);
+        assert_eq!(base58::<1>("5S"), None);
+        assert_eq!(base58::<32>("1"), None);
+        assert_eq!(base58::<32>("0OIl"), None);
+        assert!(
+            MEMO_PROGRAMS
+                .iter()
+                .all(|memo| base58::<32>(memo).is_some())
+        );
+    }
+}

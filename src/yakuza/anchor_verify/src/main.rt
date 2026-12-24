@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks a ledger against files of anchors, offline.
+//!
+//! ```text
+//! anchor_verify line  <ledger-id> <count> <head>
+//! anchor_verify check <ledger-id> <segment> --solana <file> --icp <file>
+//!                     [--expchain <file>] [--bridge <file>]
+//! anchor_verify transaction <address> <id> <file> <message> <signature> <public-key>
+//! ```
+//!
+//! `line` prints the line to write on a chain for a checkpoint. `check` replays the segment, which
+//! holds the ledger's records from the start, and compares it with each file of anchor lines. It
+//! exits 0 if the files' anchors fit the ledger, 1 if not and 2 if it could not check. Ids and
+//! heads are 64 lowercase hexadecimal digits.
+//!
+//! `transaction` serves the step that reads Solana. It takes a transaction's bytes, prints the
+//! anchor memos, last first, and writes the message, the address's signature of it and the
+//! address's public key, for the caller to verify: **it verifies nothing itself.** It exits 0 if
+//! the address is among the signers, 1 if not and 2 if the file is not the transaction `id`.
+//!
+//! **It reads no chain, so fitting is not being anchored.** Whoever writes the files decides the
+//! answer: anyone who holds the ledger can write lines that fit it and leave out the ones that do
+//! not. The answer means something only as far as the files can be trusted to hold what the chains
+//! hold.
+//!
+//! An anchor line is `yakuza-anchor-v1 <ledger-id> <count> <head>`, written exactly one way. A
+//! file holds one a line, and any other line is an error, not something to pass over. One file
+//! cannot stand for two chains. Whoever
+//! fills a file has to put in every line that the ledger's anchoring key wrote on that chain, and
+//! only those: a line left out can hide a conflict, and one from anyone else can make one.
+//!
+//! This file is the I/O around the rule. It is in the Rust dialect, which is checked for memory
+//! safety but has no contract, so only its tests say what it does. The rule is `anchor::anchored`.
+
+#![dialect(Rust)]
+
+mod transaction;
+
+use std::ffi::OsString;
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::{env, fs, process};
+
+use anchor::{Seen, Statement};
+
+/// The first word of an anchor line, with the format's version.
+const TAG: &str = "yakuza-anchor-v1";
+
+/// The longest segment read: about a million and a half records.
+const MAX_SEGMENT: u64 = 64 << 20;
+
+/// The longest file of anchor lines read.
+const MAX_ANCHORS: u64 = 16 << 20;
+
+/// The longest transaction read, far above what Solana carries.
+const MAX_TRANSACTION: u64 = 64 << 10;
+
+/// What makes an ed25519 key of 32 bytes a DER public key (RFC 8410).
+const ED25519_DER: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set.
+const O_NONBLOCK: i32 = 0o4000;
+
+const USAGE: &str = "usage:
+  anchor_verify line  <ledger-id> <count> <head>
+  anchor_verify check <ledger-id> <segment> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]
+  anchor_verify transaction <address> <id> <file> <message> <signature> <public-key>";
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message.into())
+}
+
+/// 32 bytes written as 64 lowercase hexadecimal digits.
+fn bytes32(text: &str) -> Option<[u8; 32]> {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let text = text.as_bytes();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = digit(text[2 * index])? * 16 + digit(text[2 * index + 1])?;
+    }
+    Some(bytes)
+}
+
+/// A count in decimal with no sign and no leading zeros.
+fn count(text: &str) -> Option<u64> {
+    let canonical = !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'));
+    if canonical { text.parse().ok() } else { None }
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn line(statement: &Statement) -> String {
+    format!(
+        "{TAG} {} {} {}",
+        hex(&statement.ledger),
+        statement.count,
+        hex(&statement.head)
+    )
+}
+
+/// The statement of three words.
+fn statement(ledger: &str, number: &str, head: &str) -> Option<Statement> {
+    Some(Statement {
+        ledger: bytes32(ledger)?,
+        count: count(number)?,
+        head: bytes32(head)?,
+    })
+}
+
+/// The statements of a file of anchor lines, or the number, from 1, of the first line that is not
+/// one.
+fn anchors(text: &[u8]) -> Result<Vec<Statement>, usize> {
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    text.split(|&byte| byte == b'\n')
+        .enumerate()
+        .map(|(index, raw)| {
+            let words: Vec<&str> = std::str::from_utf8(raw)
+                .map_err(|_| index + 1)?
+                .split(' ')
+                .collect();
+            match words.as_slice() {
+                &[tag, ledger, number, head] if tag == TAG => {
+                    statement(ledger, number, head).ok_or(index + 1)
+                }
+                _ => Err(index + 1),
+            }
+        })
+        .collect()
+}
+
+/// The ledger's head after each number of records, from none, or the number, from 0, of the first
+/// record that does not follow.
+fn heads(segment: &[u8]) -> Result<Vec<[u8; 32]>, usize> {
+    let mut at = ledger::start();
+    let mut heads = vec![at.head];
+    for (index, chunk) in segment.chunks(ledger::RECORD).enumerate() {
+        let record = <[u8; ledger::RECORD]>::try_from(chunk).map_err(|_| index)?;
+        at = ledger::advance(&at, &record).ok_or(index)?;
+        heads.push(at.head);
+    }
+    Ok(heads)
+}
+
+/// A regular file, opened without blocking. What is checked about it and what is read from it are
+/// the same open file, so changing what its path names in between changes nothing.
+struct Input<'a> {
+    file: fs::File,
+    identity: (u64, u64),
+    path: &'a Path,
+}
+
+impl<'a> Input<'a> {
+    fn open(path: &'a Path) -> io::Result<Input<'a>> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(invalid(format!("{} is not a regular file", path.display())));
+        }
+        Ok(Input {
+            identity: (metadata.dev(), metadata.ino()),
+            file,
+            path,
+        })
+    }
+
+    /// The whole file, of at most `limit` bytes.
+    fn read(self, limit: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(invalid(format!("{} is too long", self.path.display())));
+        }
+        Ok(bytes)
+    }
+}
+
+/// The files of anchors, by chain. The first two are required.
+#[derive(Default, Debug, PartialEq)]
+struct Chains<'a> {
+    solana: Option<&'a Path>,
+    icp: Option<&'a Path>,
+    expchain: Option<&'a Path>,
+    bridge: Option<&'a Path>,
+}
+
+const NAMES: [&str; 4] = ["solana", "icp", "expchain", "bridge"];
+
+/// Reads `--<chain> <file>` pairs: each chain at most once, Solana and ICP always.
+fn chains(arguments: &[OsString]) -> Option<Chains<'_>> {
+    let mut chains = Chains::default();
+    for pair in arguments.chunks(2) {
+        let [flag, file] = pair else {
+            return None;
+        };
+        let slot = match flag.to_str()? {
+            "--solana" => &mut chains.solana,
+            "--icp" => &mut chains.icp,
+            "--expchain" => &mut chains.expchain,
+            "--bridge" => &mut chains.bridge,
+            _ => return None,
+        };
+        if slot.replace(Path::new(file)).is_some() {
+            return None;
+        }
+    }
+    (chains.solana.is_some() && chains.icp.is_some()).then_some(chains)
+}
+
+fn word(seen: Seen) -> &'static str {
+    match seen {
+        Seen::Match => "match",
+        Seen::Missing => "no anchor for this end of the ledger",
+        Seen::Conflict => "CONFLICT: an anchor does not fit this ledger",
+        Seen::Off => "not asked",
+    }
+}
+
+/// What a check found: what each chain's file says, and whether the ledger passes.
+struct Report {
+    chains: [Seen; 4],
+    records: usize,
+}
+
+impl Report {
+    fn anchored(&self) -> bool {
+        let [solana, icp, expchain, bridge] = self.chains;
+        anchor::anchored(solana, icp, expchain, bridge)
+    }
+}
+
+/// What the chains say about the ledger with these heads.
+fn judge(ledger: &[u8; 32], heads: &[[u8; 32]], lists: [Option<&[Statement]>; 4]) -> Report {
+    Report {
+        chains: lists
+            .map(|list| list.map_or(Seen::Off, |anchors| anchor::seen(ledger, heads, anchors))),
+        records: heads.len().saturating_sub(1),
+    }
+}
+
+/// Opens each chain's file, refusing one file given for two chains by any path to it: it would be
+/// one witness counted twice.
+fn open<'a>(files: &Chains<'a>) -> io::Result<[Option<Input<'a>>; 4]> {
+    let given = [files.solana, files.icp, files.expchain, files.bridge];
+    let mut opened = [None, None, None, None];
+    let mut found = Vec::new();
+    for (slot, path) in opened.iter_mut().zip(given) {
+        let Some(path) = path else {
+            continue;
+        };
+        let input = Input::open(path)?;
+        if found.contains(&input.identity) {
+            return Err(invalid(format!(
+                "{} is given for two chains",
+                path.display()
+            )));
+        }
+        found.push(input.identity);
+        *slot = Some(input);
+    }
+    Ok(opened)
+}
+
+/// The report, or the number of the first record that does not chain.
+fn check(ledger: &[u8; 32], segment: &Path, files: &Chains) -> io::Result<Result<Report, usize>> {
+    let [solana, icp, expchain, bridge] = open(files)?;
+    let heads = match heads(&Input::open(segment)?.read(MAX_SEGMENT)?) {
+        Ok(heads) => heads,
+        Err(record) => return Ok(Err(record)),
+    };
+    let load = |input: Option<Input>| -> io::Result<Option<Vec<Statement>>> {
+        let Some(input) = input else {
+            return Ok(None);
+        };
+        let path = input.path;
+        anchors(&input.read(MAX_ANCHORS)?)
+            .map(Some)
+            .map_err(|number| {
+                invalid(format!(
+                    "{}: line {number} is not an anchor line",
+                    path.display()
+                ))
+            })
+    };
+    let solana = load(solana)?;
+    let icp = load(icp)?;
+    let expchain = load(expchain)?;
+    let bridge = load(bridge)?;
+    Ok(Ok(judge(
+        ledger,
+        &heads,
+        [
+            solana.as_deref(),
+            icp.as_deref(),
+            expchain.as_deref(),
+            bridge.as_deref(),
+        ],
+    )))
+}
+
+/// What `transaction` was asked: the key, the transaction's id, its file and three to write.
+fn signed(words: &[Option<&str>], files: &[OsString]) -> io::Result<u8> {
+    let [Some(address), Some(id)] = words else {
+        return Err(invalid(USAGE));
+    };
+    let [file, message, signature, public] = files else {
+        return Err(invalid(USAGE));
+    };
+    let key = transaction::base58::<32>(address).ok_or_else(|| invalid("not an address"))?;
+    let id = transaction::base58::<64>(id).ok_or_else(|| invalid("not a transaction id"))?;
+    let bytes = Input::open(Path::new(file))?.read(MAX_TRANSACTION)?;
+    let signed = match transaction::read(&bytes, &id, &key, TAG) {
+        Ok(signed) => signed,
+        Err(transaction::Refusal::NotSigned) => return Ok(1),
+        Err(refusal) => return Err(invalid(format!("the transaction is refused: {refusal:?}"))),
+    };
+    fs::write(message, signed.message)?;
+    fs::write(signature, signed.signature)?;
+    fs::write(public, [ED25519_DER.as_slice(), &key].concat())?;
+    for memo in signed.memos.iter().rev() {
+        println!("{memo}");
+    }
+    Ok(0)
+}
+
+/// Runs a command and returns the status to exit with.
+fn run(arguments: &[OsString]) -> io::Result<u8> {
+    let words: Vec<Option<&str>> = arguments.iter().map(|word| word.to_str()).collect();
+    match words.as_slice() {
+        [Some("line"), Some(ledger), Some(number), Some(head)] => {
+            let statement = statement(ledger, number, head).ok_or_else(|| {
+                invalid(
+                    "an id and a head are 64 lowercase hexadecimal digits, and a count is a number",
+                )
+            })?;
+            println!("{}", line(&statement));
+            Ok(0)
+        }
+        [Some("check"), Some(ledger), _, ..] => {
+            let ledger = bytes32(ledger)
+                .ok_or_else(|| invalid("a ledger id is 64 lowercase hexadecimal digits"))?;
+            let files = chains(&arguments[3..]).ok_or_else(|| invalid(USAGE))?;
+            let report = match check(&ledger, Path::new(&arguments[2]), &files)? {
+                Ok(report) => report,
+                Err(record) => {
+                    println!("refused: record {record} does not follow the one before it");
+                    return Ok(1);
+                }
+            };
+            for (name, seen) in NAMES.iter().zip(report.chains) {
+                println!("{name}: {}", word(seen));
+            }
+            if report.anchored() {
+                println!(
+                    "fits: the files' anchors fit {} records (no chain was read)",
+                    report.records
+                );
+                Ok(0)
+            } else {
+                println!(
+                    "refused: the files' anchors do not fit {} records",
+                    report.records
+                );
+                Ok(1)
+            }
+        }
+        [Some("transaction"), address, id, ..] if arguments.len() == 7 => {
+            signed(&[*address, *id], &arguments[3..])
+        }
+        _ => Err(invalid(USAGE)),
+    }
+}
+
+fn main() {
+    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    match run(&arguments) {
+        Ok(status) => process::exit(i32::from(status)),
+        Err(error) => {
+            eprintln!("anchor_verify: {error}");
+            process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEDGER: [u8; 32] = [7; 32];
+
+    /// A ledger of `records` records whose methods start at `first`: its segment and heads.
+    fn ledger_of(records: u16, first: u16) -> (Vec<u8>, Vec<[u8; 32]>) {
+        let (mut segment, mut at) = (Vec::new(), ledger::start());
+        let mut all = vec![at.head];
+        for number in 0..records {
+            let record = ledger::write(&at, first + number, 1).unwrap();
+            segment.extend_from_slice(&record);
+            at = ledger::advance(&at, &record).unwrap();
+            all.push(at.head);
+        }
+        (segment, all)
+    }
+
+    fn anchor(heads: &[[u8; 32]], count: usize) -> Statement {
+        Statement {
+            ledger: LEDGER,
+            count: count as u64,
+            head: heads[count],
+        }
+    }
+
+    fn seen(heads: &[[u8; 32]], anchors: &[Statement]) -> Seen {
+        anchor::seen(&LEDGER, heads, anchors)
+    }
+
+    #[test]
+    fn a_segment_gives_its_heads() {
+        let (segment, all) = ledger_of(3, 0);
+        assert_eq!(heads(&segment), Ok(all));
+        assert_eq!(heads(&[]), Ok(vec![[0; 32]]));
+        assert_eq!(heads(&segment[..ledger::RECORD + 1]), Err(1));
+        let mut changed = segment.clone();
+        changed[ledger::RECORD + 9] ^= 1;
+        assert_eq!(heads(&changed), Err(1));
+    }
+
+    #[test]
+    fn a_chain_matches_only_the_end_of_the_ledger() {
+        let (_, heads) = ledger_of(3, 0);
+        assert!(matches!(seen(&heads, &[anchor(&heads, 3)]), Seen::Match));
+        assert!(matches!(
+            seen(&heads, &[anchor(&heads, 1), anchor(&heads, 3)]),
+            Seen::Match
+        ));
+        assert!(matches!(seen(&heads, &[anchor(&heads, 2)]), Seen::Missing));
+        assert!(matches!(seen(&heads, &[]), Seen::Missing));
+    }
+
+    #[test]
+    fn a_ledger_written_again_conflicts_with_what_was_anchored() {
+        let (_, old) = ledger_of(3, 0);
+        let (_, new) = ledger_of(5, 9);
+        // The new ledger's own end is anchored, and the earlier anchor still gives it away.
+        let anchors = [anchor(&old, 3), anchor(&new, 5)];
+        assert!(matches!(seen(&new, &anchors), Seen::Conflict));
+        assert!(matches!(
+            seen(&new, &[anchor(&new, 5), anchor(&old, 2)]),
+            Seen::Conflict
+        ));
+    }
+
+    #[test]
+    fn a_ledger_cut_short_conflicts() {
+        let (_, heads) = ledger_of(3, 0);
+        let (long, short) = (anchor(&heads, 3), anchor(&heads, 1));
+        assert!(matches!(seen(&heads[..2], &[short, long]), Seen::Conflict));
+        let huge = Statement {
+            count: u64::MAX,
+            ..short
+        };
+        assert!(matches!(seen(&heads, &[huge]), Seen::Conflict));
+    }
+
+    #[test]
+    fn another_ledger_is_passed_over() {
+        let (_, heads) = ledger_of(2, 0);
+        let other = Statement {
+            ledger: [8; 32],
+            count: 9,
+            head: [1; 32],
+        };
+        assert!(matches!(
+            seen(&heads, &[other, anchor(&heads, 2)]),
+            Seen::Match
+        ));
+        assert!(matches!(seen(&heads, &[other]), Seen::Missing));
+    }
+
+    #[test]
+    fn both_chains_have_to_match_and_witnesses_only_refuse() {
+        let (_, heads) = ledger_of(2, 0);
+        let good = [anchor(&heads, 2)];
+        let bad = [Statement {
+            head: [9; 32],
+            ..good[0]
+        }];
+        let none: [Statement; 0] = [];
+        let anchored = |lists| judge(&LEDGER, &heads, lists).anchored();
+        let (g, b, n) = (Some(&good[..]), Some(&bad[..]), Some(&none[..]));
+        assert!(anchored([g, g, None, None]));
+        assert!(anchored([g, g, g, g]));
+        assert!(anchored([g, g, n, n]));
+        for lists in [
+            [g, n, None, None],
+            [n, g, None, None],
+            [g, b, g, g],
+            [b, g, g, g],
+            [g, None, g, g],
+            [None, g, g, g],
+            [g, g, b, None],
+            [g, g, None, b],
+        ] {
+            assert!(!anchored(lists), "{:?}", lists.map(|l| l.map(<[_]>::len)));
+        }
+    }
+
+    #[test]
+    fn an_anchor_line_is_written_one_way() {
+        let (_, heads) = ledger_of(2, 0);
+        let written = line(&anchor(&heads, 2));
+        let read = anchors(format!("{written}\n{written}").as_bytes()).unwrap();
+        assert_eq!(read.len(), 2);
+        assert_eq!(line(&read[1]), written);
+        assert!(anchors(b"").unwrap().is_empty() && anchors(b"\n").unwrap().is_empty());
+        for bad in [
+            written.to_uppercase(),
+            written.replace(" 2 ", " 02 "),
+            written.replace(" 2 ", " +2 "),
+            written.replace(" 2 ", "  2 "),
+            written.replace("v1", "v2"),
+            format!("{written} "),
+            format!("{written}\r"),
+            written[..written.len() - 1].to_string(),
+        ] {
+            assert!(matches!(anchors(bad.as_bytes()), Err(1)), "{bad:?}");
+        }
+        assert!(matches!(
+            anchors(format!("{written}\n\n{written}").as_bytes()),
+            Err(2)
+        ));
+    }
+
+    /// A directory for one test, removed when dropped.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let path = env::temp_dir().join(format!("anchor-verify-{name}-{}", process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+
+        fn file(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn one_file_cannot_stand_for_two_chains() {
+        let (segment, heads) = ledger_of(2, 0);
+        let scratch = Scratch::new("twice");
+        let segment = scratch.file("segment", &segment);
+        let text = line(&anchor(&heads, 2));
+        let solana = scratch.file("solana", text.as_bytes());
+        let icp = scratch.file("icp", text.as_bytes());
+        let link = scratch.0.join("link");
+        std::os::unix::fs::symlink(&solana, &link).unwrap();
+        let files = |icp| Chains {
+            solana: Some(solana.as_path()),
+            icp: Some(icp),
+            expchain: None,
+            bridge: None,
+        };
+        // The same lines in two files are what two chains that agree look like.
+        let report = check(&LEDGER, &segment, &files(&icp))
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(report.anchored());
+        assert!(check(&LEDGER, &segment, &files(&solana)).is_err());
+        assert!(check(&LEDGER, &segment, &files(&link)).is_err());
+    }
+
+    #[test]
+    fn what_was_opened_is_what_is_read() {
+        let scratch = Scratch::new("swapped");
+        let solana = scratch.file("solana", b"one\n");
+        let icp = scratch.file("icp", b"two\n");
+        let files = Chains {
+            solana: Some(solana.as_path()),
+            icp: Some(icp.as_path()),
+            expchain: None,
+            bridge: None,
+        };
+        let [_, second, _, _] = open(&files).unwrap();
+        // The second path now names the first file, after both were told apart.
+        fs::rename(&solana, &icp).unwrap();
+        assert_eq!(second.unwrap().read(MAX_ANCHORS).unwrap(), b"two\n");
+    }
+
+    #[test]
+    fn solana_and_icp_are_always_asked() {
+        let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        let read = |list: &[&str]| chains(&words(list)).is_some();
+        assert!(read(&["--icp", "b", "--solana", "a"]));
+        assert!(read(&[
+            "--solana",
+            "a",
+            "--icp",
+            "b",
+            "--expchain",
+            "c",
+            "--bridge",
+            "d"
+        ]));
+        for bad in [
+            &["--solana", "a"][..],
+            &["--icp", "b"],
+            &["--solana", "a", "--icp"],
+            &["--solana", "a", "--icp", "b", "--solana", "c"],
+            &["--solana", "a", "--icp", "b", "--other", "c"],
+        ] {
+            assert!(!read(bad), "{bad:?}");
+        }
+    }
+}

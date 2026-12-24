@@ -35,7 +35,10 @@ again when a phase starts.
 ## Open questions, answered when the phase starts
 
 1. Does Expander's proving time and memory fit the build hosts (AVX2, no AVX-512)? Its FAQ says
-   AVX2 is the default, while the repository README lists AVX-512 machines.
+   AVX2 is the default, while the repository README lists AVX-512 machines. Phase 7 found that a
+   proof of 128 ledger records takes seconds and about 4 GB; the pinned commit is in
+   `src/yakuza/toolchain/EXPANDER_COMMIT`, and later ones did not link without a GPU when tried
+   (24 December 2026). CI builds and runs it on GitHub-hosted runners.
 2. Is there an on-chain verifier for Expander proofs on EXPchain that Yakuza can call?
 3. What do Proof Cloud and zkPyTorch need for access, and under what terms?
 

@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+rattle_binary(
+    name = "ledger_verify",
+    const_eval = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ledger",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "ledger_verify_test",
+    crate = ":ledger_verify",
+    proved = False,
+)

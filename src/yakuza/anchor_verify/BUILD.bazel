@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+rattle_binary(
+    name = "anchor_verify",
+    const_eval = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//anchor",
+        "//ledger",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "anchor_verify_test",
+    crate = ":anchor_verify",
+    proved = False,
+)

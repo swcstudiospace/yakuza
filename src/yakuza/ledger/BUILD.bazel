@@ -1,0 +1,9 @@
+# The tests are in //ledger_verify: a test of a proved crate has to be proved too, and what a
+# digest comes to is not something a proof here says.
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "ledger",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)

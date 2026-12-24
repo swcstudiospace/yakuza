@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The constraints for one record: it has the next number and the digest of the one before, and
+//! its SHA-256 digest is the new head (FIPS 180-4; a record of 43 bytes is a single block).
+//!
+//! The inputs are laid out as the state before the record, then the record's own bits and the
+//! values in between, then the state after it. The state after one record is the state before the
+//! next, so records share those inputs.
+
+#![dialect(Rust)]
+
+use crate::circuit::{Builder, Gates, Lin};
+
+/// The bits of a state: the head, then the number of records.
+pub const STATE: usize = 320;
+
+/// The first bit of the number of records within a state.
+pub const COUNT: usize = 256;
+
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+const IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// A 32-bit word, least significant bit first.
+type Word = [Lin; 32];
+
+fn constant(value: u32) -> Word {
+    std::array::from_fn(|i| Lin::constant(value >> i & 1 == 1))
+}
+
+fn xor(a: &Word, b: &Word) -> Word {
+    std::array::from_fn(|i| a[i].xor(&b[i]))
+}
+
+fn rotate(x: &Word, by: usize) -> Word {
+    std::array::from_fn(|i| x[(i + by) % 32].clone())
+}
+
+fn shift(x: &Word, by: usize) -> Word {
+    std::array::from_fn(|i| x.get(i + by).cloned().unwrap_or_default())
+}
+
+fn sigma(x: &Word, a: usize, b: usize, c: usize) -> Word {
+    xor(&xor(&rotate(x, a), &rotate(x, b)), &rotate(x, c))
+}
+
+fn small_sigma(x: &Word, a: usize, b: usize, c: usize) -> Word {
+    xor(&xor(&rotate(x, a), &rotate(x, b)), &shift(x, c))
+}
+
+/// The sum of two words modulo 2^32, with the carries as new inputs.
+fn add(builder: &mut Builder, x: &Word, y: &Word) -> Word {
+    let mut carry = Lin::constant(false);
+    std::array::from_fn(|i| {
+        let sum = x[i].xor(&y[i]).xor(&carry);
+        if i < 31 {
+            // The next carry is (x + c)(y + c) + c.
+            let (a, b) = (x[i].xor(&carry), y[i].xor(&carry));
+            let next = builder.input(builder.value(&a) & builder.value(&b) ^ builder.value(&carry));
+            builder.product(&a, &b, &carry.xor(&next));
+            carry = next;
+        }
+        sum
+    })
+}
+
+fn commit(builder: &mut Builder, word: &Word) -> Word {
+    std::array::from_fn(|i| builder.commit(&word[i]))
+}
+
+/// `e ? f : g`, bit by bit.
+fn choose(builder: &mut Builder, e: &Word, f: &Word, g: &Word) -> Word {
+    std::array::from_fn(|i| {
+        let either = f[i].xor(&g[i]);
+        let out =
+            builder.input(builder.value(&e[i]) & builder.value(&either) ^ builder.value(&g[i]));
+        builder.product(&e[i], &either, &g[i].xor(&out));
+        out
+    })
+}
+
+/// The bit that at least two of the three have.
+fn majority(builder: &mut Builder, a: &Word, b: &Word, c: &Word) -> Word {
+    std::array::from_fn(|i| {
+        let (ab, ac) = (a[i].xor(&b[i]), a[i].xor(&c[i]));
+        let out = builder.input(builder.value(&ab) & builder.value(&ac) ^ builder.value(&a[i]));
+        builder.product(&ab, &ac, &a[i].xor(&out));
+        out
+    })
+}
+
+/// The digest of the block that holds `message`.
+fn compress(builder: &mut Builder, message: [Word; 16]) -> [Word; 8] {
+    let mut schedule = message.to_vec();
+    let mut state: [Word; 8] = std::array::from_fn(|i| constant(IV[i]));
+    for (round, &k) in K.iter().enumerate() {
+        if round >= 16 {
+            let w = &schedule;
+            let s1 = small_sigma(&w[round - 2], 17, 19, 10);
+            let s0 = small_sigma(&w[round - 15], 7, 18, 3);
+            let (seven, sixteen) = (w[round - 7].clone(), w[round - 16].clone());
+            let sum = add(builder, &s1, &seven);
+            let sum = add(builder, &sum, &s0);
+            let sum = add(builder, &sum, &sixteen);
+            let word = commit(builder, &sum);
+            schedule.push(word);
+        }
+        let [a, b, c, d, e, f, g, h] = state;
+        let ch = choose(builder, &e, &f, &g);
+        let maj = majority(builder, &a, &b, &c);
+        let t1 = add(builder, &h, &sigma(&e, 6, 11, 25));
+        let t1 = add(builder, &t1, &ch);
+        let t1 = add(builder, &t1, &constant(k));
+        let t1 = add(builder, &t1, &schedule[round]);
+        let t1 = commit(builder, &t1);
+        let next_e = add(builder, &d, &t1);
+        let next_e = commit(builder, &next_e);
+        let next_a = add(builder, &t1, &sigma(&a, 2, 13, 22));
+        let next_a = add(builder, &next_a, &maj);
+        let next_a = commit(builder, &next_a);
+        state = [next_a, a, b, c, next_e, e, f, g];
+    }
+    let mut index = 0;
+    state.map(|word| {
+        let sum = add(builder, &word, &constant(IV[index]));
+        index += 1;
+        sum
+    })
+}
+
+/// The constraints and inputs of one record that follows the state `before`.
+///
+/// The record need not follow it: then the assignment fails a constraint.
+pub fn build(before: &[bool; STATE], record: &[u8; ledger::RECORD]) -> Builder {
+    let mut builder = Builder::default();
+    let before: [Lin; STATE] = std::array::from_fn(|i| builder.input(before[i]));
+    // Byte by byte, least significant bit first.
+    let bits: Vec<Lin> = (0..ledger::RECORD * 8)
+        .map(|i| builder.input(record[i / 8] >> (i % 8) & 1 == 1))
+        .collect();
+    // The big-endian word that starts at byte `at`.
+    let word =
+        |at: usize| -> Word { std::array::from_fn(|i| bits[(at + 3 - i / 8) * 8 + i % 8].clone()) };
+
+    // The record holds the number of records before it, and the head.
+    let (high, low) = (word(0), word(4));
+    for i in 0..32 {
+        builder.zero(&high[i].xor(&before[COUNT + 32 + i]));
+        builder.zero(&low[i].xor(&before[COUNT + i]));
+    }
+    for j in 0..8 {
+        let previous = word(8 + 4 * j);
+        for i in 0..32 {
+            builder.zero(&previous[i].xor(&before[32 * j + i]));
+        }
+    }
+
+    // The record, the bit that ends it, zeros, and its length in bits.
+    let message: [Word; 16] = std::array::from_fn(|j| match j {
+        0..=9 => word(4 * j),
+        10 => std::array::from_fn(|i| match i {
+            0..=6 => Lin::constant(false),
+            7 => Lin::constant(true),
+            8..=15 => bits[42 * 8 + i - 8].clone(),
+            16..=23 => bits[41 * 8 + i - 16].clone(),
+            _ => bits[40 * 8 + i - 24].clone(),
+        }),
+        15 => constant(ledger::RECORD as u32 * 8),
+        _ => constant(0),
+    });
+    let digest = compress(&mut builder, message);
+
+    // One more record, and no more than can be counted.
+    let mut carry = Lin::constant(true);
+    let mut count = Vec::with_capacity(64);
+    for i in 0..64 {
+        let bit = &before[COUNT + i];
+        count.push(bit.xor(&carry));
+        if i < 63 {
+            let next = builder.input(builder.value(bit) & builder.value(&carry));
+            builder.product(bit, &carry, &next);
+            carry = next;
+        } else {
+            builder.product(bit, &carry, &Lin::constant(false));
+        }
+    }
+
+    // The state after, last, where the next record finds it.
+    for word in &digest {
+        for bit in word {
+            builder.commit(bit);
+        }
+    }
+    for bit in &count {
+        builder.commit(bit);
+    }
+    builder
+}
+
+/// The constraints of one record, which are the same for every record, and how many inputs
+/// separate one record's from the next's.
+pub fn template() -> (Gates, usize) {
+    let builder = build(&[false; STATE], &[0; ledger::RECORD]);
+    let stride = builder.values.len() - STATE;
+    (builder.gates, stride)
+}
+
+/// The bits of a checkpoint as a state.
+pub fn state(at: &ledger::Checkpoint) -> [bool; STATE] {
+    std::array::from_fn(|i| {
+        if i < COUNT {
+            // Word `i / 32` of the digest, big-endian, bit `i % 32` from the least significant.
+            at.head[i / 32 * 4 + 3 - i % 32 / 8] >> (i % 8) & 1 == 1
+        } else {
+            at.count >> (i - COUNT) & 1 == 1
+        }
+    })
+}
