@@ -80,6 +80,15 @@ jobs:
       # Building checks every proof; testing runs the crates' tests and the toolchain's own.
       - run: bazel --bazelrc="$PWD/user.bazelrc" build //...
       - run: bazel --bazelrc="$PWD/user.bazelrc" test //...
+      # The server that a gated guest image installs (tools/osbuilder, YAKUZA_VERDICTD): the very
+      # binary that was just built, proved and tested.
+      - run: install -D -m0755 bazel-bin/verdictd/verdictd "$RUNNER_TEMP/dist/yakuza-verdictd"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: yakuza-verdictd-x86_64
+          path: ${{ runner.temp }}/dist/yakuza-verdictd
+          if-no-files-found: error
+          retention-days: 30
 
   gate:
     name: Yakuza CI

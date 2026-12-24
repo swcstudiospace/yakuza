@@ -7,6 +7,7 @@ Rattle is a research preview that its authors say is not for production use; see
 |---|---|
 | `verdict/` | Decides whether the guest agent may run a request, and reads the policy. Deny by default. |
 | `verdictd/` | Serves that decision to the process that starts it. |
+| `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
 default build is unchanged upstream Kata. CI runs the agent's tests with the gate compiled in
@@ -26,10 +27,8 @@ of them may get around the two checks: a gated agent has no debug console (that 
 host), ignores `agent.policy_file`, does not start on init data that carries a policy, and refuses
 `SetPolicy` whatever either policy says.
 
-The second check is as strict as its policy. `src/kata-opa/allow-all.rego`, which the rootfs builder
-installs unless told otherwise, lets any contents through (and has no rule for the iptables,
-`AddSwapPath` and `ResizeVolume` requests, so those are refused). Give a gated image a policy written
-for its workload.
+The second check is as strict as its policy. A gated image gets `policy/agent-policy.rego` (below);
+an image built by hand with `src/kata-opa/allow-all.rego` lets any contents through.
 
 ## The server and its channel
 
@@ -39,8 +38,8 @@ verdictd <policy-file>
 
 The agent starts it from `/usr/bin/yakuza-verdictd` with the policy `/etc/yakuza/policy`, and gives
 it one end of a socket pair as its standard input and output. There is no socket in the file system,
-so no other process can connect to it, take its place or answer for it. The guest image does not
-ship the server or its policy yet; without them a gated agent denies everything.
+so no other process can connect to it, take its place or answer for it. Without the server
+and its policy a gated agent denies everything.
 
 The policy file lists the allowed methods, one decimal number to a line: a method's number is its
 position, from 0, among the `rpc` lines of `service AgentService` in
@@ -59,6 +58,40 @@ between the host and that position, so a policy that allows privileged container
 
 Nothing here holds against a host that boots a different guest or reads this one's memory. That
 needs confidential hardware and attestation, which are still to come.
+
+## A gated guest image
+
+```sh
+cd tools/osbuilder
+sudo -E make USE_DOCKER=true DISTRO=ubuntu YAKUZA_VERDICT=yes \
+    YAKUZA_VERDICTD=/path/to/yakuza-verdictd rootfs
+```
+
+The image builder installs the server, `policy/methods` as `/etc/yakuza/policy` and
+`policy/agent-policy.rego` as the agent's default Rego policy, and builds the agent with the gate. It
+refuses an agent that was built without it. `Yakuza CI` publishes the server as the artifact
+`yakuza-verdictd-x86_64`; it is static, and needs an x86-64-v3 processor (AVX2) in the guest. The
+release packaging under `tools/packaging` does not pass these settings on yet.
+
+The shipped rules are not per-pod rules: any image and command run. A container gets no more of the
+guest than an ordinary unprivileged one, so these are refused:
+
+- privileged containers, added capabilities, devices, OCI hooks and CDI devices;
+- mounts and storage that reach guest directories or the guest's own disk;
+- another container's root or files (what the runtime shares for every container of a pod stays
+  shared);
+- the guest's own IPC or UTS namespace, so `hostIPC` pods fail, and a root that shares its mounts
+  back to the guest;
+- exec into a container and writing to its input, so exec probes, `kubectl exec` and `attach` fail;
+- loading kernel modules, adding swap, changing firewall rules and reading diagnostics.
+
+Block devices are refused as volumes and as root file systems, so a snapshotter that hands the
+guest a disk needs rules of its own. A container's id may not contain `-` (Kubernetes ids don't).
+For a stricter or looser image, give the builder your own `AGENT_POLICY_FILE`, and keep
+`policy/methods` in step with it.
+
+With a file system shared over virtio-fs, the host still controls what is in the shared directory,
+links included, and the path rules can't see through them.
 
 ## What is proved
 

@@ -43,8 +43,17 @@ lib_file="${script_dir}/../scripts/lib.sh"
 # shellcheck disable=SC1091
 source "${lib_file}"
 
+# A gated guest judges what a request asks for by its policy, so it gets one, and a strict one.
+YAKUZA_VERDICT=${YAKUZA_VERDICT:-no}
+YAKUZA_VERDICTD=${YAKUZA_VERDICTD:-""}
+default_policy_file="${script_dir}/../../../src/kata-opa/allow-all.rego"
+if [[ "${YAKUZA_VERDICT}" == "yes" ]]; then
+	AGENT_POLICY="yes"
+	default_policy_file="${script_dir}/../../../src/yakuza/policy/agent-policy.rego"
+fi
+
 if [[ "${AGENT_POLICY}" == "yes" ]]; then
-	agent_policy_file="$(readlink -f -v "${AGENT_POLICY_FILE:-"${script_dir}/../../../src/kata-opa/allow-all.rego"}")"
+	agent_policy_file="$(readlink -f -v "${AGENT_POLICY_FILE:-"${default_policy_file}"}")"
 fi
 
 INSIDE_CONTAINER=${INSIDE_CONTAINER:-""}
@@ -180,7 +189,8 @@ AGENT_INIT          When set to "yes", use ${AGENT_BIN} as init process in place
 AGENT_POLICY_FILE   Path to the agent policy rego file to be set in the rootfs.
                     If defined, this overwrites the default setting of the
                     permissive policy file.
-                    Default value: allow-all.rego
+                    Default value: allow-all.rego, or src/yakuza/policy/agent-policy.rego
+                    when YAKUZA_VERDICT is "yes"
 
 AGENT_SOURCE_BIN    Path to the directory of agent binary.
                     If set, use the binary as agent but not build agent package.
@@ -196,6 +206,14 @@ AGENT_TARBALL       Path to the kata-agent.tar.zst tarball to be unpacked inside
 
 AGENT_VERSION       Version of the agent to include in the rootfs.
                     Default value: ${AGENT_VERSION:-<not set>}
+
+YAKUZA_VERDICT      When set to "yes", make a gated guest: the agent asks the Yakuza verdict
+                    server about every request. Implies AGENT_POLICY. x86_64 only.
+                    Default value: no
+
+YAKUZA_VERDICTD     Path to the verdict server to install, built statically from
+                    src/yakuza/verdictd. Required when YAKUZA_VERDICT is "yes".
+                    Default value: <not set>
 
 ARCH                Target architecture (according to \`uname -m\`).
                     Default value: $(uname -m)
@@ -414,6 +432,13 @@ check_env_variables()
 		[[ ! -f "${agent_policy_file}" ]] && die "agent policy file not found in '${agent_policy_file}'"
 	fi
 
+	[[ "${YAKUZA_VERDICT}" == "yes" ]] || [[ "${YAKUZA_VERDICT}" == "no" ]] || die "YAKUZA_VERDICT(${YAKUZA_VERDICT}) is invalid (must be yes or no)"
+
+	if [[ "${YAKUZA_VERDICT}" == "yes" ]]; then
+		[[ "${ARCH}" == "x86_64" ]] || die "YAKUZA_VERDICT needs ARCH=x86_64, not ${ARCH}"
+		[[ -f "${YAKUZA_VERDICTD}" ]] || die "YAKUZA_VERDICT needs YAKUZA_VERDICTD, the path to a built verdict server"
+	fi
+
 	[[ -n "${OSBUILDER_VERSION}" ]] || die "need osbuilder version"
 }
 
@@ -622,6 +647,13 @@ build_rootfs_distro()
 			engine_run_args+=" -v $(dirname "${GUEST_HOOKS_TARBALL}"):$(dirname "${GUEST_HOOKS_TARBALL}")"
 		fi
 
+		if [[ "${YAKUZA_VERDICT}" == "yes" ]]; then
+			local verdictd
+			verdictd="$(readlink -f -v "${YAKUZA_VERDICTD}")"
+			engine_run_args+=" --env YAKUZA_VERDICTD=${verdictd}"
+			engine_run_args+=" -v ${verdictd}:${verdictd}:ro"
+		fi
+
 		# Install yq to /usr/local/bin inside the container instead of relying on
 		# a host GOPATH bind-mount (ci/install_yq.sh).
 		engine_run_args+=" --env INSTALL_IN_GOPATH=false"
@@ -671,6 +703,7 @@ build_rootfs_distro()
 			--env DEBUG="${DEBUG}" \
 			--env HOME="/root" \
 			--env AGENT_POLICY="${AGENT_POLICY}" \
+			--env YAKUZA_VERDICT="${YAKUZA_VERDICT}" \
 			--env CONFIDENTIAL_GUEST="${CONFIDENTIAL_GUEST}" \
 			--env NVIDIA_GPU_STACK="${NVIDIA_GPU_STACK}" \
 			--env KBUILD_SIGN_PIN="${KBUILD_SIGN_PIN}" \
@@ -839,8 +872,8 @@ EOF
 			fi
 		fi
 		make clean
-		make LIBC="${LIBC}" INIT="${AGENT_INIT}" SECCOMP="${SECCOMP}" AGENT_POLICY="${AGENT_POLICY}"
-		make install DESTDIR="${ROOTFS_DIR}" LIBC="${LIBC}" INIT="${AGENT_INIT}"
+		make LIBC="${LIBC}" INIT="${AGENT_INIT}" SECCOMP="${SECCOMP}" AGENT_POLICY="${AGENT_POLICY}" YAKUZA_VERDICT="${YAKUZA_VERDICT}"
+		make install DESTDIR="${ROOTFS_DIR}" LIBC="${LIBC}" INIT="${AGENT_INIT}" YAKUZA_VERDICT="${YAKUZA_VERDICT}"
 		if [[ "${SECCOMP}" == "yes" ]]; then
 			rm -rf "${libseccomp_install_dir}" "${gperf_install_dir}"
 		fi
@@ -857,6 +890,16 @@ EOF
 
 	[[ -x "${AGENT_DEST}" ]] || die "${AGENT_DEST} is not installed in ${ROOTFS_DIR}"
 	OK "Agent installed"
+
+	if [[ "${YAKUZA_VERDICT}" == "yes" ]]; then
+		info "Install the Yakuza verdict server and its method list"
+		# A tarball or a binary built without the gate would ask the server nothing.
+		grep -q "/usr/bin/yakuza-verdictd" "${AGENT_DEST}" || \
+			die "${AGENT_DEST} was not built with YAKUZA_VERDICT=yes"
+		install -D -o root -g root -m 0755 "${YAKUZA_VERDICTD}" -T "${ROOTFS_DIR}/usr/bin/yakuza-verdictd"
+		install -D -o root -g root -m 0644 "${script_dir}/../../../src/yakuza/policy/methods" \
+			-T "${ROOTFS_DIR}/etc/yakuza/policy"
+	fi
 
 	if [[ "${AGENT_INIT}" == "yes" ]]; then
 		setup_agent_init "${AGENT_DEST}" "${init}"

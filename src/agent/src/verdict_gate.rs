@@ -595,3 +595,6 @@ mod tests {
         assert!(questions.try_recv().is_err());
     }
 }
+
+#[cfg(test)]
+mod rules_tests;
