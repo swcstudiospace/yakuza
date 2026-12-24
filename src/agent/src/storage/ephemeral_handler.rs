@@ -20,14 +20,14 @@ use slog::Logger;
 use tokio::sync::Mutex;
 use tracing::instrument;
 
-use crate::mount::{baremount, hold_confined, refuses_links};
+use crate::mount::{baremount, refuses_links};
 use crate::sandbox::Sandbox;
 use crate::storage::{
     mount_storage, new_device, parse_options, set_ownership, StorageContext, StorageHandler,
     MODE_SETGID,
 };
 use kata_types::device::DRIVER_EPHEMERAL_TYPE;
-use rustjail::confine::{self, Pinned};
+use rustjail::confine;
 
 const FS_TYPE_HUGETLB: &str = "hugetlbfs";
 const FS_GID_EQ: &str = "fsgid=";
@@ -78,12 +78,10 @@ impl StorageHandler for EphemeralHandler {
             let gid = fsgid.parse::<u32>()?;
 
             let mount_point = Path::new(&storage.mount_point);
-            let held = hold_confined(mount_point)?;
-            let target = held
-                .as_ref()
-                .map_or_else(|| mount_point.to_path_buf(), Pinned::path);
+            let held = confine::hold_confined(mount_point)?;
+            let target = confine::name_of(held.as_ref(), mount_point);
 
-            nix::unistd::chown(&target, None, Some(Gid::from_raw(gid)))?;
+            nix::unistd::chown(&*target, None, Some(Gid::from_raw(gid)))?;
 
             let meta = fs::metadata(&target)?;
             let mut permission = meta.permissions();

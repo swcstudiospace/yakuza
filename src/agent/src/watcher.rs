@@ -15,7 +15,7 @@ use anyhow::{ensure, Context, Result};
 use async_recursion::async_recursion;
 use nix::mount::{umount, MntFlags, MsFlags};
 use nix::unistd::{Gid, Uid};
-use rustjail::confine::{self, Pinned};
+use rustjail::confine;
 use slog::{debug, error, info, warn, Logger};
 use thiserror::Error;
 use tokio::fs;
@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio::task;
 use tokio::time::{self, Duration};
 
-use crate::mount::{baremount, held_parent, hold_confined, refuses_links, unmount};
+use crate::mount::{baremount, held_parent, refuses_links, unmount};
 use crate::protocols::agent as protos;
 
 /// The maximum number of file system entries agent will watch for each mount.
@@ -95,10 +95,8 @@ impl Drop for Storage {
 /// Copies a file's content without following a link to either end, where links are refused.
 async fn copy_content(from: &Path, to: &Path, named_to: &Path) -> Result<()> {
     // A source on the shared directory could otherwise name any file of the guest's.
-    let held_from = hold_confined(from)?;
-    let from = held_from
-        .as_ref()
-        .map_or_else(|| from.to_path_buf(), Pinned::path);
+    let held_from = confine::hold_confined(from)?;
+    let from = confine::name_of(held_from.as_ref(), from);
 
     if !refuses_links(to) {
         fs::copy(&from, to).await?;
@@ -171,7 +169,7 @@ impl Storage {
                 })?;
                 None
             };
-            let dest_file_path = held.as_ref().map_or(dest_file_path, Pinned::path);
+            let dest_file_path = confine::name_of(held.as_ref(), &dest_file_path);
             // set the directory permissions to match the source directory permissions
             fs::set_permissions(&dest_file_path, metadata.permissions())
                 .await
@@ -180,7 +178,7 @@ impl Storage {
                 })?;
             // preserve the source directory uid and gid to the destination.
             nix::unistd::chown(
-                &dest_file_path,
+                &*dest_file_path,
                 Some(Uid::from_raw(metadata.uid())),
                 Some(Gid::from_raw(metadata.gid())),
             )
