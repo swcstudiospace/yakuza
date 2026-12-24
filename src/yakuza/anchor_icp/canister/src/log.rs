@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The list of anchors, apart from the canister that holds it.
+
+use std::collections::BTreeMap;
+
+/// The first word of an anchor line, with the format's version.
+const TAG: &str = "yakuza-anchor-v1";
+
+/// The most anchors kept, which holds a full list under 20 MB.
+const MOST: usize = 100_000;
+
+/// The most lines in one answer, well inside the limit on a reply.
+pub const PAGE: usize = 1000;
+
+/// Why a line was not kept.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    NotAnchor,
+    Full,
+}
+
+impl Refusal {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Refusal::NotAnchor => "that is not an anchor line",
+            Refusal::Full => "the list of anchors is full",
+        }
+    }
+}
+
+/// 32 bytes written as 64 lowercase hexadecimal digits.
+fn is_digest(word: &str) -> bool {
+    word.len() == 64
+        && word
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A count in decimal with no sign and no leading zeros.
+fn is_count(word: &str) -> bool {
+    word.parse::<u64>()
+        .is_ok_and(|count| count.to_string() == word)
+}
+
+/// Whether a line is `yakuza-anchor-v1 <ledger-id> <count> <head>`, written the one way that
+/// `anchor_verify` reads.
+fn is_anchor(line: &str) -> bool {
+    let words: Vec<&str> = line.split(' ').collect();
+    matches!(words.as_slice(), [tag, ledger, count, head]
+        if *tag == TAG && is_digest(ledger) && is_count(count) && is_digest(head))
+}
+
+/// Anchor lines in the order they were first written. Nothing is changed or taken out.
+#[derive(Default)]
+pub struct Log {
+    lines: Vec<String>,
+    places: BTreeMap<String, u64>,
+}
+
+impl Log {
+    /// Keeps a line and says where it stands. A line that is already there stays where it was, so
+    /// that writing again after a lost reply adds nothing.
+    pub fn add(&mut self, line: String) -> Result<u64, Refusal> {
+        if !is_anchor(&line) {
+            return Err(Refusal::NotAnchor);
+        }
+        if let Some(&place) = self.places.get(&line) {
+            return Ok(place);
+        }
+        if self.lines.len() >= MOST {
+            return Err(Refusal::Full);
+        }
+        let place = self.lines.len() as u64;
+        self.places.insert(line.clone(), place);
+        self.lines.push(line);
+        Ok(place)
+    }
+
+    /// Up to [`PAGE`] lines from `start` on: none once `start` is past the end.
+    pub fn page(&self, start: u64) -> Vec<String> {
+        let start = usize::try_from(start).unwrap_or(usize::MAX);
+        self.lines.iter().skip(start).take(PAGE).cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(count: u64) -> String {
+        format!("{TAG} {} {count} {}", "ab".repeat(32), "cd".repeat(32))
+    }
+
+    #[test]
+    fn lines_are_kept_in_the_order_written() {
+        let mut log = Log::default();
+        assert_eq!(log.add(line(2)), Ok(0));
+        assert_eq!(log.add(line(1)), Ok(1));
+        assert_eq!(log.page(0), [line(2), line(1)]);
+        assert_eq!(log.page(1), [line(1)]);
+        assert!(log.page(2).is_empty());
+        assert!(log.page(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_line_written_again_adds_nothing() {
+        let mut log = Log::default();
+        log.add(line(1)).unwrap();
+        log.add(line(2)).unwrap();
+        assert_eq!(log.add(line(1)), Ok(0));
+        assert_eq!(log.page(0).len(), 2);
+    }
+
+    #[test]
+    fn only_an_anchor_line_is_kept() {
+        let digest = "ab".repeat(32);
+        let mut log = Log::default();
+        for bad in [
+            String::new(),
+            "yakuza-anchor-v1".to_string(),
+            format!("yakuza-anchor-v2 {digest} 1 {digest}"),
+            format!("{TAG} {digest} 01 {digest}"),
+            format!("{TAG} {digest} +1 {digest}"),
+            format!("{TAG} {digest} 18446744073709551616 {digest}"),
+            format!("{TAG} {digest} 1 {}", "AB".repeat(32)),
+            format!("{TAG} {digest} 1 {}", &digest[1..]),
+            format!("{TAG}  {digest} 1 {digest}"),
+            format!("{} extra", line(1)),
+            format!("{}\n{}", line(1), line(2)),
+        ] {
+            assert_eq!(log.add(bad.clone()), Err(Refusal::NotAnchor), "{bad:?}");
+        }
+        assert!(log.page(0).is_empty());
+    }
+
+    #[test]
+    fn answers_are_paged_and_the_list_has_an_end() {
+        let mut log = Log::default();
+        for count in 0..MOST as u64 {
+            log.add(line(count)).unwrap();
+        }
+        assert_eq!(log.add(line(MOST as u64)), Err(Refusal::Full));
+        assert_eq!(log.add(line(0)), Ok(0));
+        assert_eq!(log.page(0).len(), PAGE);
+        assert_eq!(log.page(MOST as u64 - 1), [line(MOST as u64 - 1)]);
+    }
+}
