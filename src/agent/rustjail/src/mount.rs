@@ -907,7 +907,8 @@ fn mount_from(
         if mount_typ == "cgroup2" {
             "cgroup2".to_string()
         } else {
-            mount_source.to_string()
+            // Held when the flags ask for a bind under another type.
+            mount_name(&held_source, &mount_source)
         }
     };
 
@@ -2123,18 +2124,25 @@ mod tests {
             mount.set_destination(PathBuf::from("/data"));
             mount
         };
-        let run = |source: &str| mount_from(-1, &tmpfs(source), &rootfs, MsFlags::MS_BIND, "", "");
+        // The source is held wherever it is mounted, outside the guest root too.
+        let elsewhere = tempdir().unwrap();
+        let elsewhere = elsewhere.path().canonicalize().unwrap();
 
-        take_mount_calls();
-        assert!(run("link").is_err());
-        assert!(take_mount_calls().is_empty());
+        for rootfs in [rootfs.as_str(), elsewhere.to_str().unwrap()] {
+            let run =
+                |source: &str| mount_from(-1, &tmpfs(source), rootfs, MsFlags::MS_BIND, "", "");
 
-        run("source").unwrap();
-        let calls = take_mount_calls();
-        assert!(calls[0]
-            .source
-            .as_deref()
-            .unwrap()
-            .starts_with("/proc/self/fd/"));
+            take_mount_calls();
+            assert!(run("link").is_err());
+            assert!(take_mount_calls().is_empty());
+
+            run("source").unwrap();
+            let calls = take_mount_calls();
+            assert!(calls[0]
+                .source
+                .as_deref()
+                .unwrap()
+                .starts_with("/proc/self/fd/"));
+        }
     }
 }

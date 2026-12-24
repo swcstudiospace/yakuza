@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use anyhow::{ensure, Context, Result};
 use async_recursion::async_recursion;
-use nix::mount::{umount, MsFlags};
+use nix::mount::{umount, MntFlags, MsFlags};
 use nix::unistd::{Gid, Uid};
 use rustjail::confine::{self, Pinned};
 use slog::{debug, error, info, warn, Logger};
@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio::task;
 use tokio::time::{self, Duration};
 
-use crate::mount::{baremount, held_parent, hold_confined, refuses_links};
+use crate::mount::{baremount, held_parent, hold_confined, refuses_links, unmount};
 use crate::protocols::agent as protos;
 
 /// The maximum number of file system entries agent will watch for each mount.
@@ -83,9 +83,12 @@ impl Drop for Storage {
         if !&self.watch {
             // If we weren't watching this storage entry, it means that a bind mount
             // was created.
-            let _ = umount(&self.target_mount_point);
+            let _ = unmount(&self.target_mount_point, MntFlags::empty());
         }
-        let _ = std::fs::remove_dir_all(&self.target_mount_point);
+        // Where links are refused, one on the way to the target leaves nothing of ours to remove.
+        if let Ok((_held, target)) = held_parent(&self.target_mount_point, false) {
+            let _ = std::fs::remove_dir_all(target);
+        }
     }
 }
 
@@ -1713,5 +1716,36 @@ mod tests {
         assert_eq!((alias.uid(), alias.gid()), (1234, 1234));
         let secret = std::fs::metadata(base.join("guest/secret")).unwrap();
         assert_eq!((secret.uid(), secret.gid()), (0, 0));
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[tokio::test]
+    async fn dropped_storage_follows_no_link_under_the_guest_root() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("watcher-drop-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["other/target", "own/target"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+            std::fs::write(base.join(dir).join("file"), "content").unwrap();
+        }
+        // A link the host put where the target's parent was.
+        std::os::unix::fs::symlink(base.join("other"), base.join("link")).unwrap();
+        let storage = |target: &str| Storage {
+            target_mount_point: base.join(target),
+            source_mount_point: base.join("source"),
+            watch: true,
+            watched_files: HashMap::new(),
+        };
+
+        drop(storage("link/target"));
+        drop(storage("own/target"));
+
+        assert!(base.join("other/target/file").exists());
+        assert!(!base.join("own/target").exists());
     }
 }

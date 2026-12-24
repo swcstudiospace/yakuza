@@ -679,8 +679,14 @@ fn mount_storage(logger: &Logger, storage: &Storage) -> Result<MountGuard> {
     let mount_path = Path::new(&storage.mount_point);
     let src_path = Path::new(&storage.source);
     if refuses_links(mount_path) {
-        // Made here, as the general helper would follow a link to get there.
-        if storage.fstype == "bind" && !src_path.is_dir() {
+        // Made here, as the general helper would follow a link to get there. A source that is a link
+        // counts as no directory, and the mount below then refuses it.
+        let from_directory = if refuses_links(src_path) {
+            confine::existing(src_path).is_ok_and(|source| source.is_dir())
+        } else {
+            src_path.is_dir()
+        };
+        if storage.fstype == "bind" && !from_directory {
             confine::file(mount_path)
         } else {
             confine::directory(mount_path)
