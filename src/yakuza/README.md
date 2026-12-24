@@ -7,6 +7,8 @@ Rattle is a research preview that its authors say is not for production use; see
 |---|---|
 | `verdict/` | Decides whether the guest agent may run a request, and reads the policy. Deny by default. |
 | `verdictd/` | Serves that decision to the process that starts it. |
+| `ledger/` | Chains a record of each action and its verdict, so that a change shows. |
+| `ledger-verify/` | Checks a ledger segment against a checkpoint, offline. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
@@ -96,6 +98,24 @@ included, and the path rules can't see through them. A gated agent therefore wal
 its owner or mode, or unmounts and removes it: a link anywhere on the way fails the request. What
 the host can still do there is change the contents of what it shares.
 
+## The ledger
+
+A record is 43 bytes: its number (8), the SHA-256 digest of the record before it (32, zeros in the
+first), the method (2) and the verdict (1), numbers most significant byte first. A checkpoint is a
+record count and the digest of the last record.
+
+```sh
+ledger-verify <segment-file> <count> <head, 64 hexadecimal digits>
+```
+
+It exits 0 if every record follows the one before and the segment ends at the checkpoint, 1 if not
+and 2 if it could not check. A changed, dropped, added or reordered record fails.
+
+The checkpoint has to come from somewhere that the holder of the segment can't write: whoever can
+write both can write a new chain that verifies. Nothing writes the ledger yet. `verdictd` does not
+record its decisions, checkpoints are not signed or anchored, and there is no Expander proof of a
+segment. Those are the rest of roadmap Phases 7 and 9.
+
 ## What is proved
 
 `verdict/specs/Lib.antt` and the contracts in `verdict/src/lib.rt` are the claim: `decide` returns
@@ -106,6 +126,10 @@ file exactly as the specification says, and `answer` replies 1 only to `Allow`.
 `verdictd/` is not proved: it is the I/O around those functions, written in Rattle's Rust dialect,
 and only its tests say what it does.
 
+`ledger/` is proved only never to panic and to terminate. That `replay` accepts exactly the chains
+described above, and that its digest is SHA-256, is what its tests say, not what a proof says.
+`ledger-verify/` is I/O in the Rust dialect, with tests only.
+
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.
 
@@ -113,8 +137,8 @@ a verdict, and it does not cover how a caller reads the frame or acts on the ans
 
 ```sh
 toolchain/fetch-rattle.sh          # the pinned Rattle source, into .rattle
-bazel build //verdict:verdict //verdictd:verdictd  # builds and checks every proof
-bazel test //verdict:verdict_test //verdictd:verdictd_test
+bazel build //...   # builds and checks every proof
+bazel test //...
 toolchain/check-methods.sh         # the method count still matches agent.proto
 ```
 
