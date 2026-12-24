@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The inputs of an Expander proof that a ledger segment leads from one checkpoint to another,
+//! so that the second can be checked against the first without the records between them.
+//!
+//! ```text
+//! ledger_proof inputs <segment> <from-count> <from-head> <count> <head> <circuit> <witness>
+//! ledger_proof public <from-count> <from-head> <count> <head> <circuit> <witness>
+//! ledger_proof claim  <proof>
+//! ```
+//!
+//! `ledger-proof.sh` beside this crate runs these around Expander's `expander-exec`, which is a
+//! separate program: this one only writes the files it reads and checks the one it wrote.
+//!
+//! `inputs` writes what the prover needs, for a segment holding exactly the records between the
+//! two checkpoints, and exits 1 if the segment does not hold (having written them all the same,
+//! so a test can show that a proof of them is refused). `public` writes what a verifier needs and
+//! prints the base-2 logarithm of the number of private inputs. `claim` exits 0 only if a proof
+//! claims that no constraint fails, and 1 if not. All exit 2 if they could not tell. Heads are 64
+//! hexadecimal digits.
+//!
+//! It is in the Rust dialect, checked for memory safety but with no contract, so only its tests
+//! say what the circuit requires.
+
+#![dialect(Rust)]
+
+mod circuit;
+mod claim;
+mod record;
+mod segment;
+
+use std::ffi::OsString;
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::{env, fs, process};
+
+use segment::Shape;
+
+/// The most records in one proof. The prover needs about 35 MB of memory a record. Longer
+/// stretches are proved in pieces, which link up because each proof names the checkpoints it runs
+/// between.
+pub const MAX_RECORDS: u64 = 128;
+
+/// The longest proof file read.
+const MAX_PROOF: u64 = 64 << 20;
+
+/// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set.
+const O_NONBLOCK: i32 = 0o4000;
+
+/// The two checkpoints of a segment.
+struct Span {
+    from: ledger::Checkpoint,
+    to: ledger::Checkpoint,
+}
+
+/// The checkpoint written as a decimal count and 64 hexadecimal digits.
+fn checkpoint(count: &str, head: &str) -> Option<ledger::Checkpoint> {
+    if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let count = count.parse().ok()?;
+    let digits = head.as_bytes();
+    if digits.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let high = char::from(digits[2 * index]).to_digit(16)?;
+        let low = char::from(digits[2 * index + 1]).to_digit(16)?;
+        *byte = (high * 16 + low) as u8;
+    }
+    Some(ledger::Checkpoint { count, head: bytes })
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, message.into())
+}
+
+/// The span that four arguments name, with at least one record and at most [`MAX_RECORDS`].
+fn span(arguments: &[OsString]) -> io::Result<Span> {
+    let words: Option<Vec<&str>> = arguments.iter().map(|word| word.to_str()).collect();
+    let pair = |count: &str, head: &str| {
+        checkpoint(count, head)
+            .ok_or_else(|| invalid("a checkpoint is a count and 64 hexadecimal digits"))
+    };
+    let Some(&[from_count, from_head, count, head]) = words.as_deref() else {
+        return Err(invalid("a checkpoint is a count and 64 hexadecimal digits"));
+    };
+    let span = Span {
+        from: pair(from_count, from_head)?,
+        to: pair(count, head)?,
+    };
+    match span.to.count.checked_sub(span.from.count) {
+        Some(1..=MAX_RECORDS) => Ok(span),
+        _ => Err(invalid(format!(
+            "a proof covers 1 to {MAX_RECORDS} records"
+        ))),
+    }
+}
+
+fn records(span: &Span) -> usize {
+    (span.to.count - span.from.count) as usize
+}
+
+/// The first `limit` bytes of a regular file, opened without blocking, and whether that is all.
+fn read(path: &Path, limit: u64) -> io::Result<(Vec<u8>, bool)> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid(format!("{} is not a regular file", path.display())));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    let whole = bytes.len() as u64 <= limit;
+    bytes.truncate(limit as usize);
+    Ok((bytes, whole))
+}
+
+/// The segment's records, if there are as many as the span says and nothing more.
+fn segment_of(path: &Path, span: &Span) -> io::Result<Option<Vec<u8>>> {
+    let length = records(span) * ledger::RECORD;
+    let (bytes, whole) = read(path, length as u64)?;
+    Ok((whole && bytes.len() == length).then_some(bytes))
+}
+
+/// What a run came to.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Done(String),
+    Refused(String),
+}
+
+fn write(
+    shape: &Shape,
+    private: &[bool],
+    span: &Span,
+    circuit: &Path,
+    witness: &Path,
+) -> io::Result<()> {
+    fs::write(circuit, shape.circuit())?;
+    fs::write(witness, shape.witness(private, &span.from, &span.to))
+}
+
+fn inputs(segment: &Path, span: &Span, circuit: &Path, witness: &Path) -> io::Result<Outcome> {
+    let Some(bytes) = segment_of(segment, span)? else {
+        return Ok(Outcome::Refused(format!(
+            "the segment does not have {} records and nothing more",
+            records(span)
+        )));
+    };
+    let shape = Shape::new(records(span));
+    let private = segment::assignment(&shape, &span.from, &bytes);
+    write(&shape, &private, span, circuit, witness)?;
+    Ok(if ledger::holds(span.from, &bytes, &span.to) {
+        Outcome::Done(String::new())
+    } else {
+        Outcome::Refused("the segment does not lead from the first checkpoint to the second".into())
+    })
+}
+
+fn public(span: &Span, circuit: &Path, witness: &Path) -> io::Result<Outcome> {
+    let shape = Shape::new(records(span));
+    write(&shape, &[], span, circuit, witness)?;
+    Ok(Outcome::Done(shape.log_inputs().to_string()))
+}
+
+fn claim(proof: &Path) -> io::Result<Outcome> {
+    let (bytes, whole) = read(proof, MAX_PROOF)?;
+    Ok(if whole && claim::nothing_fails(&bytes) {
+        Outcome::Done(String::new())
+    } else {
+        Outcome::Refused("the proof does not claim that every constraint holds".into())
+    })
+}
+
+const USAGE: &str = "usage:
+  ledger_proof inputs <segment> <from-count> <from-head> <count> <head> <circuit> <witness>
+  ledger_proof public <from-count> <from-head> <count> <head> <circuit> <witness>
+  ledger_proof claim  <proof>";
+
+fn command(arguments: &[OsString]) -> io::Result<Outcome> {
+    match arguments {
+        [name, segment, checkpoints @ .., circuit, witness] if name == "inputs" => inputs(
+            Path::new(segment),
+            &span(checkpoints)?,
+            Path::new(circuit),
+            Path::new(witness),
+        ),
+        [name, checkpoints @ .., circuit, witness] if name == "public" => {
+            public(&span(checkpoints)?, Path::new(circuit), Path::new(witness))
+        }
+        [name, proof] if name == "claim" => claim(Path::new(proof)),
+        _ => Err(invalid(USAGE)),
+    }
+}
+
+fn main() {
+    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    match command(&arguments) {
+        Ok(Outcome::Done(message)) => {
+            if !message.is_empty() {
+                println!("{message}");
+            }
+        }
+        Ok(Outcome::Refused(message)) => {
+            eprintln!("ledger_proof: {message}");
+            process::exit(1);
+        }
+        Err(error) => {
+            eprintln!("ledger_proof: {error}");
+            process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn a_span_has_one_record_or_more() {
+        let head = "ab".repeat(32);
+        let named = |from: &str, to: &str| span(&words(&[from, &head, to, &head]));
+        assert_eq!(records(&named("3", "5").unwrap()), 2);
+        assert_eq!(records(&named("0", "128").unwrap()), 128);
+        for (from, to) in [("3", "3"), ("5", "3"), ("0", "129"), ("", "1"), ("+0", "1")] {
+            assert!(named(from, to).is_err(), "{from} {to}");
+        }
+        assert!(span(&words(&["0", &head, "1", "zz"])).is_err());
+        assert!(span(&words(&["0", &head, "1"])).is_err());
+    }
+
+    #[test]
+    fn a_checkpoint_is_read_strictly() {
+        let head = "0f".repeat(32);
+        let read = checkpoint("7", &head).unwrap();
+        assert!(read.count == 7 && read.head == [0x0f; 32]);
+        assert!(checkpoint("18446744073709551616", &head).is_none());
+        assert!(checkpoint("7", &"g".repeat(64)).is_none());
+    }
+}
