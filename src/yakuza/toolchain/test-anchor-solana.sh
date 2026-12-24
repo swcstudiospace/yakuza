@@ -216,15 +216,18 @@ fi
 
 # A chain on this machine only.
 url=http://127.0.0.1:18899
+# ask <method> [<parameters>]: the node's whole answer.
+ask() {
+  curl -sf -m 5 -H 'content-type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" "${url}"
+}
 "${tools}/solana-test-validator" --ledger "${work}/chain" --bind-address 127.0.0.1 \
   --rpc-port 18899 --faucet-port 19900 --quiet >validator.log 2>&1 &
 validator=$!
 genesis=
 for _ in $(seq 120); do
-  if curl -sf -m 2 -H 'content-type: application/json' \
-    -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' "${url}" | grep -q '"ok"'; then
-    genesis="$(curl -sf -m 5 -H 'content-type: application/json' \
-      -d '{"jsonrpc":"2.0","id":1,"method":"getGenesisHash"}' "${url}" | jq -r .result)"
+  if [[ "$(ask getHealth || true)" == *'"ok"'* ]]; then
+    genesis="$(ask getGenesisHash | jq -r .result)"
     break
   fi
   kill -0 "${validator}" 2>/dev/null || break
@@ -251,7 +254,18 @@ segment 5 rewritten 1
   --with-memo "$(line 5 "$(head_at rewritten 5)")" >/dev/null
 
 expect 0 "the anchors are read back" "${anchor}" read "${url}" "${address}" anchors
+cat out.log
 printf '%s\n' "$(line 3 "$(head_at ledger 3)")" "$(line 5 "$(head_at ledger 5)")" >expected
+if ! cmp -s expected anchors; then
+  # What the chain holds, to show why.
+  echo "the address is ${address}" >&2
+  listed="$(ask getSignaturesForAddress "[\"${address}\",{\"commitment\":\"finalized\"}]")"
+  echo "${listed}" >&2
+  for signature in $(jq -r '.result[].signature' <<<"${listed}"); do
+    ask getTransaction "[\"${signature}\",{\"encoding\":\"jsonParsed\",\"commitment\":\"finalized\",\"maxSupportedTransactionVersion\":0}]" >&2
+    echo >&2
+  done
+fi
 same "exactly the two the key wrote" expected anchors
 
 # Until ICP is anchored, a second copy stands in for it.
