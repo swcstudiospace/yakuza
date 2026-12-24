@@ -380,8 +380,7 @@ mod tests {
             is_confined(&under_root),
             is_confined(&cwd.join("../").join("run/kata-containers/a"))
         );
-        assert!(!is_confined(Path::new("etc/passwd"))
-            || cwd.starts_with(GUEST_ROOT));
+        assert!(!is_confined(Path::new("etc/passwd")) || cwd.starts_with(GUEST_ROOT));
     }
 
     #[test]

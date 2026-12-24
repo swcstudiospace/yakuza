@@ -134,8 +134,7 @@ async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     // Pin the source's parent where links are refused, and name the source through that hold:
     // a link planted in a parent component must not import a link (or its metadata) from
     // outside the shared source tree. The leaf itself may still be a symlink to copy as one.
-    let (held_from, named_from) = held_parent(from.as_ref(), false)?;
-    let _held_from = &held_from;
+    let (_held_from, named_from) = held_parent(from.as_ref(), false)?;
     let metadata = fs::symlink_metadata(&named_from).await?;
     let (_held, named_to) = held_parent(to.as_ref(), true)?;
     if metadata.file_type().is_symlink() {

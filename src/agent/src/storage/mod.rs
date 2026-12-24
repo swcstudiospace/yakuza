@@ -566,9 +566,10 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
         pinned_options.push(option.clone());
     }
     let held_destination = hold_confined(Path::new(&storage.mount_point))?;
-    let destination = held_destination
-        .as_ref()
-        .map_or_else(|| storage.mount_point.clone(), |h| h.path().display().to_string());
+    let destination = held_destination.as_ref().map_or_else(
+        || storage.mount_point.clone(),
+        |h| h.path().display().to_string(),
+    );
 
     for option in &pinned_options {
         if let Some(lowerdirs) = option.strip_prefix("lowerdir=") {
@@ -612,13 +613,12 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
 
     fsconfig_create(fs_fd.as_fd())?;
     let mount_fd = fsmount(fs_fd.as_fd(), FsMountFlags::FSMOUNT_CLOEXEC, attrs)?;
-    move_mount(
-        mount_fd.as_fd(),
-        "",
-        CWD,
-        destination.as_str(),
-        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
-    )?;
+    // The hold's name is itself a link to what is held, which move_mount follows only when asked.
+    let mut move_flags = MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH;
+    if held_destination.is_some() {
+        move_flags |= MoveMountFlags::MOVE_MOUNT_T_SYMLINKS;
+    }
+    move_mount(mount_fd.as_fd(), "", CWD, destination.as_str(), move_flags)?;
     drop(pinned_dirs);
     Ok(())
 }
@@ -2216,5 +2216,41 @@ mod tests {
         assert_eq!(gid("volume/sub/file"), before + 1234);
         assert_eq!(gid("outside"), before);
         assert_eq!(gid("outside/file"), before);
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[test]
+    fn new_mount_api_overlay_lands_on_the_held_mount_point() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("overlay-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["first", "second", "target"] {
+            std::fs::create_dir(base.join(dir)).unwrap();
+        }
+        std::fs::write(base.join("first/file"), "content").unwrap();
+        std::os::unix::fs::symlink(base.join("target"), base.join("link")).unwrap();
+        let storage = |mount_point: &str| {
+            let mut storage = Storage::new();
+            storage.fstype = "overlay".to_string();
+            storage.mount_point = base.join(mount_point).display().to_string();
+            storage.options = vec![format!(
+                "lowerdir={}:{}",
+                base.join("first").display(),
+                base.join("second").display()
+            )];
+            storage
+        };
+
+        assert!(mount_overlay_new_api(&storage("link")).is_err());
+        mount_overlay_new_api(&storage("target")).unwrap();
+
+        let mounted = std::fs::read_to_string(base.join("target/file"));
+        nix::mount::umount(&base.join("target")).unwrap();
+        assert_eq!(mounted.unwrap(), "content");
     }
 }
