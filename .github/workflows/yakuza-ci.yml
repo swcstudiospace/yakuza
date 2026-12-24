@@ -34,7 +34,8 @@ jobs:
     # A GitHub-hosted runner, with the compiler taken from a published release. Fork pull requests do
     # not run it, so the gate refuses a fork that changes the security core.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-24.04
+    # RATTLE_RUNNER can name another x86-64 runner.
+    runs-on: ${{ vars.RATTLE_RUNNER || 'ubuntu-24.04' }}
     # A fresh runner also proves Rattle's own libraries.
     timeout-minutes: 60
     permissions:
