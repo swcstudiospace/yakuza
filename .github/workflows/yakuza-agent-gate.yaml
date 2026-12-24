@@ -1,37 +1,17 @@
 # Tests the guest agent with Yakuza's verdict gate compiled in (cargo feature yakuza-verdict).
 # The upstream build checks already lint it, because their clippy run enables every feature, but
 # they test the agent without it.
+# Called by yakuza-ci.yml, so it is part of the required "Yakuza CI" job. It has no path filter,
+# because the agent's tests also read the shipped policy under src/yakuza.
 name: Yakuza agent gate
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths:
-      - ".github/workflows/yakuza-agent-gate.yaml"
-      - "src/agent/**"
-      - "src/libs/**"
-      - "versions.yaml"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - "utils.mk"
-      - "VERSION"
-      # The scripts the job runs to set itself up, and what they source.
-      - "ci/install_yq.sh"
-      - "ci/install_libseccomp.sh"
-      - "tests/install_rust.sh"
-      - "tests/common.bash"
-      - "tools/packaging/scripts/download-with-oras-cache.sh"
-  push:
-    branches: [main]
-  workflow_dispatch:
+  workflow_call:
+
+# No `concurrency` here: in a called workflow github.workflow is the caller's name, so a group
+# would collide with the caller's own.
 
 permissions: {}
-
-concurrency:
-  # A newer push to a pull request cancels its superseded run; pushes to main each run.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -75,3 +55,10 @@ jobs:
           RUST_BACKTRACE: "1"
           RUST_LIB_BACKTRACE: "0"
         run: make test YAKUZA_VERDICT=yes
+      # The security tests return early (and report ok) without root, so run them again as root.
+      - name: Run the agent's tests with the gate as root
+        working-directory: src/agent
+        env:
+          RUST_BACKTRACE: "1"
+          RUST_LIB_BACKTRACE: "0"
+        run: sudo -E PATH="$PATH" make test YAKUZA_VERDICT=yes

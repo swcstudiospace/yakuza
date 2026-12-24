@@ -11,7 +11,7 @@ Rattle is a research preview that its authors say is not for production use; see
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
 default build is unchanged upstream Kata. CI runs the agent's tests with the gate compiled in
-(`.github/workflows/yakuza-agent-gate.yaml`).
+(`.github/workflows/yakuza-agent-gate.yaml`, without and with root), as part of the `Yakuza CI` job.
 
 ## The two checks of a gated agent
 

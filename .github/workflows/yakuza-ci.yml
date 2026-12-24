@@ -1,5 +1,6 @@
 # Yakuza's required CI. It reuses upstream Kata's build-checks matrix unchanged
 # (check, test and root test for each component) so upstream merges stay clean, and adds the
+# agent's tests with the verdict gate, the policy coverage and protocol binding checks, and the
 # Rattle build, proofs and tests for src/yakuza.
 # Branch protection requires the single "Yakuza CI" job at the end.
 name: CI
@@ -28,6 +29,35 @@ jobs:
 
   govulncheck:
     uses: ./.github/workflows/govulncheck.yaml
+
+  agent-gate:
+    uses: ./.github/workflows/yakuza-agent-gate.yaml
+    permissions:
+      contents: read # to check out the code
+
+  repo-checks:
+    name: Policy coverage and protocol bindings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check agent policy coverage
+        run: bash ci/check_agent_policy_coverage.sh
+      - name: Regenerate the protocol bindings
+        run: make -C src/agent generate-protocols
+      - name: Require the committed bindings to be up to date
+        run: |
+          # Intent-to-add, so that newly generated files show up in the diff too.
+          git add --intent-to-add .
+          if ! git diff --exit-code; then
+            echo "::error::Run 'make -C src/agent generate-protocols' and commit the result."
+            exit 1
+          fi
 
   rattle:
     name: Rattle build and proofs
@@ -92,7 +122,7 @@ jobs:
 
   gate:
     name: Yakuza CI
-    needs: [build-checks, govulncheck, rattle]
+    needs: [build-checks, govulncheck, agent-gate, repo-checks, rattle]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -103,6 +133,8 @@ jobs:
         env:
           BUILD: ${{ needs.build-checks.result }}
           VULNS: ${{ needs.govulncheck.result }}
+          AGENT_GATE: ${{ needs.agent-gate.result }}
+          REPO_CHECKS: ${{ needs.repo-checks.result }}
           RATTLE: ${{ needs.rattle.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
@@ -114,6 +146,8 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           [[ "$BUILD" == success ]] || fail "The build checks did not pass: $BUILD"
           [[ "$VULNS" == success ]] || fail "The vulnerability check did not pass: $VULNS"
+          [[ "$AGENT_GATE" == success ]] || fail "The agent tests with the verdict gate did not pass: $AGENT_GATE"
+          [[ "$REPO_CHECKS" == success ]] || fail "The policy coverage and protocol binding checks did not pass: $REPO_CHECKS"
           if [[ "$RATTLE" == success ]]; then
             exit 0
           fi
