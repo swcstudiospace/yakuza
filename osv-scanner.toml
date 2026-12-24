@@ -3,7 +3,7 @@
 # We tried the most promising alternative in https://github.com/kata-containers/kata-containers/pull/12509,
 # but its literal quoting is not conformant.
 id = "RUSTSEC-2024-0320"
-ignoreUntil = 2026-10-01 # TODO(burgerdev): revisit yml library ecosystem
+ignoreUntil = 2027-04-01 # TODO(burgerdev): revisit yml library ecosystem
 reason = "No alternative currently supports 'yes' strings correctly; genpolicy processes only trusted input."
 
 [[IgnoredVulns]]
@@ -21,3 +21,91 @@ reason = "False positive: only imports pkg/annotations for constants, not vulner
 # imported or used.
 id = "GO-2025-3897"
 reason = "False positive: only imports pkg/annotations for constants, not vulnerable user creation code"
+
+[[IgnoredVulns]]
+# zstd-safe: revisit when nydus publishes a release on zstd 0.13.
+id = "RUSTSEC-2026-0395" # StableInBuffer
+ignoreUntil = 2027-04-01
+reason = "zstd-safe 5.0.2 comes from nydus-utils 0.5.1 (dbs-virtio-devices), which requires zstd 0.11; no published release requires a fixed version. The affected API needs the experimental feature, which is not enabled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0399" # init_using_cdict/ddict
+ignoreUntil = 2027-04-01
+reason = "zstd-safe 5.0.2 comes from nydus-utils 0.5.1 (dbs-virtio-devices), which requires zstd 0.11; no published release requires a fixed version. The affected API needs the experimental feature, which is not enabled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0402" # CCtx::try_clone
+ignoreUntil = 2027-04-01
+reason = "zstd-safe 5.0.2 comes from nydus-utils 0.5.1 (dbs-virtio-devices), which requires zstd 0.11; no published release requires a fixed version. The affected API needs the experimental feature, which is not enabled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0404" # DCtx::try_clone
+ignoreUntil = 2027-04-01
+reason = "zstd-safe 5.0.2 comes from nydus-utils 0.5.1 (dbs-virtio-devices), which requires zstd 0.11; no published release requires a fixed version. The affected API needs the experimental feature, which is not enabled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0406" # multithreaded context
+ignoreUntil = 2027-04-01
+reason = "zstd-safe 5.0.2 comes from nydus-utils 0.5.1 (dbs-virtio-devices), which requires zstd 0.11; no published release requires a fixed version. The affected API needs the zstdmt feature, which is not enabled."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0397" # OutBuffer::around_pos
+ignoreUntil = 2027-04-01
+reason = "zstd-safe 5.0.2 comes from nydus-utils 0.5.1 (dbs-virtio-devices), which requires zstd 0.11; no published release requires a fixed version. The nydus crates use only the bulk API and stream::read::Decoder, which do not reach the affected calls."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0400" # streaming and one-shot calls on one context
+ignoreUntil = 2027-04-01
+reason = "zstd-safe 5.0.2 comes from nydus-utils 0.5.1 (dbs-virtio-devices), which requires zstd 0.11; no published release requires a fixed version. The nydus crates use only the bulk API and stream::read::Decoder, which do not reach the affected calls."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0401" # train_from_buffer
+ignoreUntil = 2027-04-01
+reason = "zstd-safe 5.0.2 comes from nydus-utils 0.5.1 (dbs-virtio-devices), which requires zstd 0.11; no published release requires a fixed version. The nydus crates use only the bulk API and stream::read::Decoder, which do not reach the affected calls."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0403" # legacy frames in the streaming decoder
+ignoreUntil = 2027-04-01
+reason = "zstd-safe 5.0.2 comes from nydus-utils 0.5.1 (dbs-virtio-devices), which requires zstd 0.11; no published release requires a fixed version. The nydus crates use only the bulk API and stream::read::Decoder, which do not reach the affected calls."
+
+[[IgnoredVulns]]
+# Unmaintained crates with nothing to upgrade to yet (informational, no known flaw).
+id = "RUSTSEC-2026-0543" # chrono is unmaintained
+ignoreUntil = 2027-04-01
+reason = "No maintenance release exists; used directly and through procfs, slog-term and oci-client."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0542" # humantime is unmaintained
+ignoreUntil = 2027-04-01
+reason = "Every version is flagged; used by agent-ctl, kata-deploy and env_logger 0.10 to handle durations and timestamps."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0441" # pin-utils is unmaintained
+ignoreUntil = 2027-04-01
+reason = "Every version is flagged; pulled in by nix 0.26 through ttrpc, whose latest release still requires it."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0449" # unsafe-libyaml is unmaintained
+ignoreUntil = 2027-04-01
+reason = "Pulled in by serde_yaml 0.9, which is deprecated with no newer release."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371" # zbus_names is unmaintained
+ignoreUntil = 2027-04-01
+reason = "Merged into zbus 6; rustjail and cgroups-rs still require zbus 5."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370" # zvariant is unmaintained
+ignoreUntil = 2027-04-01
+reason = "Merged into zbus 6; rustjail and cgroups-rs still require zbus 5."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372" # zvariant_derive is unmaintained
+ignoreUntil = 2027-04-01
+reason = "Merged into zbus 6; rustjail and cgroups-rs still require zbus 5."
+
+[[IgnoredVulns]]
+# Revisit when a pillow release newer than 13.0.0 is published.
+id = "GHSA-rr9w-vmjp-9cg9" # pillow ImageMath divide/modulo
+ignoreUntil = 2027-04-01
+reason = "No fixed release yet; pillow only builds the documentation from repository content and nothing here calls ImageMath."
