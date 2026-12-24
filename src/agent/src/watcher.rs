@@ -1702,5 +1702,16 @@ mod tests {
             std::fs::read_to_string(base.join("guest/secret")).unwrap(),
             "kept"
         );
+
+        // A link in the source is copied as a link, and takes the link's owner, not the target's.
+        link(base.join("guest/secret"), base.join("shared/alias")).unwrap();
+        std::os::unix::fs::lchown(base.join("shared/alias"), Some(1234), Some(1234)).unwrap();
+        copy(base.join("shared/alias"), base.join("copy/alias"))
+            .await
+            .unwrap();
+        let alias = std::fs::symlink_metadata(base.join("copy/alias")).unwrap();
+        assert_eq!((alias.uid(), alias.gid()), (1234, 1234));
+        let secret = std::fs::metadata(base.join("guest/secret")).unwrap();
+        assert_eq!((secret.uid(), secret.gid()), (0, 0));
     }
 }

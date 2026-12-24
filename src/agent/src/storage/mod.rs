@@ -486,14 +486,20 @@ fn common_storage_handler(logger: &Logger, storage: &Storage) -> Result<MountGua
 }
 
 fn detach_tree(path: &Path) -> Result<()> {
-    let (_held, named) = held_parent(path, false)?;
-    nix::mount::mount(
-        None::<&str>,
-        &named,
-        None::<&str>,
-        MsFlags::MS_PRIVATE | MsFlags::MS_REC,
-        None::<&str>,
-    )?;
+    // The hold on the mounted tree ends here, before the tree is detached.
+    {
+        let held = hold_confined(path)?;
+        let named = held
+            .as_ref()
+            .map_or_else(|| path.to_path_buf(), Pinned::path);
+        nix::mount::mount(
+            None::<&str>,
+            &named,
+            None::<&str>,
+            MsFlags::MS_PRIVATE | MsFlags::MS_REC,
+            None::<&str>,
+        )?;
+    }
     unmount(path, MntFlags::MNT_DETACH)
 }
 
@@ -2278,7 +2284,7 @@ mod tests {
         for dir in ["source", "other", "other/volume", "own", "own/volume"] {
             std::fs::create_dir(base.join(dir)).unwrap();
         }
-        // Another volume's mount, and a link the host put where this one's parent was.
+        // Another volume's mount, and links the host put where this one and its parent were.
         let logger = slog::Logger::root(slog::Discard, o!());
         let victim = base.join("other/volume");
         crate::mount::baremount(
@@ -2291,14 +2297,35 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink(base.join("other"), base.join("link")).unwrap();
+        std::os::unix::fs::symlink(&victim, base.join("leaf")).unwrap();
+        // Shared, so that a propagation change made through a link would show.
+        nix::mount::mount(
+            None::<&str>,
+            &victim,
+            None::<&str>,
+            MsFlags::MS_SHARED,
+            None::<&str>,
+        )
+        .unwrap();
+        let shared = || {
+            let victim = format!(" {} ", victim.display());
+            std::fs::read_to_string("/proc/self/mountinfo")
+                .unwrap()
+                .lines()
+                .any(|line| line.contains(&victim) && line.contains("shared:"))
+        };
         let path = |name: &str| base.join(name).display().to_string();
 
         let cleaned = StorageDeviceGeneric::new(path("link/volume")).cleanup();
         let detached = detach_tree(&base.join("link/volume"));
+        let through_leaf = detach_tree(&base.join("leaf"));
+        let still_shared = shared();
         let still_mounted = is_mounted(victim.to_str().unwrap()).unwrap();
 
         assert!(cleaned.is_err());
         assert!(detached.is_err());
+        assert!(through_leaf.is_err());
+        assert!(still_shared);
         assert!(still_mounted);
         remove_mounts(&[path("other/volume")]).unwrap();
         StorageDeviceGeneric::new(path("own/volume"))
