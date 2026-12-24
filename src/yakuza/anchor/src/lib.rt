@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whether a ledger's anchors hold: the checkpoints that were written to other chains, against
+//! the ledger as it is now.
+//!
+//! An anchor says that a ledger had a number of records and what the last one's digest was. A
+//! chain agrees with a ledger only if every anchor on it for that ledger still fits, and one of
+//! them is where the ledger now ends. An anchor that does not fit, or that names more records
+//! than there are, means the ledger or an earlier one was written again or cut short.
+//!
+//! Two chains are required and have to agree. A witness can only take away: it refuses when it
+//! conflicts, and saying nothing or being switched off changes nothing. `specs/Lib.antt` states
+//! that rule and the contracts below prove that [`anchored`] computes it.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// What an anchor says.
+#[derive(Clone, Copy)]
+pub struct Statement {
+    /// Which ledger: chosen by whoever runs it, one per ledger.
+    pub ledger: [u8; 32],
+    /// How many records it had.
+    pub count: u64,
+    /// The digest of the last one, or zeros if there were none.
+    pub head: [u8; 32],
+}
+
+/// What a chain says about a ledger.
+#[derive(Clone, Copy)]
+pub enum Seen {
+    /// Every anchor fits, and one is where the ledger ends.
+    Match,
+    /// Every anchor fits, and none is where the ledger ends.
+    Missing,
+    /// An anchor does not fit the ledger.
+    Conflict,
+    /// The chain was not asked.
+    Off,
+}
+
+/// What a chain's anchors say about the ledger whose head after `n` records is `heads[n]`.
+///
+/// Anchors of other ledgers are passed over. Which anchors are the chain's is the caller's to
+/// say: only those written with the ledger's anchoring key may be given.
+pub fn seen(ledger: &[u8; 32], heads: &[[u8; 32]], anchors: &[Statement]) -> Seen {
+    let end = heads.len().saturating_sub(1);
+    let mut matched = false;
+    let mut conflict = false;
+    for anchor in anchors {
+        if anchor.ledger[..] == ledger[..] {
+            let index = anchor.count as usize;
+            match heads.get(index) {
+                Some(head) => {
+                    if head[..] != anchor.head[..] {
+                        conflict = true;
+                    } else if index == end {
+                        matched = true;
+                    }
+                }
+                None => conflict = true,
+            }
+        }
+    }
+    if conflict {
+        Seen::Conflict
+    } else if matched {
+        Seen::Match
+    } else {
+        Seen::Missing
+    }
+}
+
+/// Whether a required chain is satisfied.
+pub fn required(chain: Seen) -> bool
+    ensures { result ≡ specs.required chain }
+{
+    match chain {
+        Seen::Match => true,
+        Seen::Missing => false,
+        Seen::Conflict => false,
+        Seen::Off => false,
+    }
+}
+
+/// Whether a witness lets the ledger pass.
+pub fn allows(witness: Seen) -> bool
+    ensures { result ≡ specs.allows witness }
+{
+    match witness {
+        Seen::Match => true,
+        Seen::Missing => true,
+        Seen::Conflict => false,
+        Seen::Off => true,
+    }
+}
+
+/// Whether a ledger counts as anchored: both required chains match it, and no witness conflicts.
+pub fn anchored(solana: Seen, icp: Seen, expchain: Seen, bridge: Seen) -> bool
+    ensures { result ≡ specs.anchored solana icp expchain bridge }
+{
+    required(solana) && required(icp) && allows(expchain) && allows(bridge)
+}

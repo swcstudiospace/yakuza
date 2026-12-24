@@ -10,6 +10,8 @@ Rattle is a research preview that its authors say is not for production use; see
 | `ledger/` | Chains a record of each action and its verdict, so that a change shows. |
 | `ledger_verify/` | Checks a ledger segment against a checkpoint, offline. |
 | `ledger_proof/` | Proves with Expander that a segment leads from one checkpoint to another. |
+| `anchor/` | Decides whether the anchors read from other chains hold for a ledger. |
+| `anchor_verify/` | Checks a ledger segment against files of anchors, offline. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
@@ -134,7 +136,7 @@ segment can't write: whoever can write both can write a new chain that verifies.
 collected outside the guest before the guest was tampered with is such a place against someone who
 is root inside the guest, though not against the host that collected it; the ledger file and
 anything read back from the guest afterwards are not. Nothing collects those lines yet, and checkpoints
-are not signed or anchored. That is roadmap Phase 9.
+are not signed or written to a chain (see "Anchoring").
 
 ## The Expander proof
 
@@ -180,6 +182,31 @@ What to know before relying on it:
   memory, and verifying 3 seconds and 2.7 GB, on four cores with AVX-512. Longer stretches are
   proved in pieces: each proof names its two checkpoints, so pieces that meet link up.
 
+## Anchoring
+
+An anchor is a checkpoint written where the ledger's holder can't rewrite it, as one line:
+`yakuza-anchor-v1 <ledger-id> <count> <head>`. The id is 32 bytes chosen for each ledger, so that
+ledgers don't answer for each other.
+
+```sh
+anchor_verify line  <ledger-id> <count> <head>
+anchor_verify check <ledger-id> <segment> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]
+```
+
+`check` replays the segment from the start of the ledger and reads each file of anchor lines. It
+exits 0 if anchored, 1 if not and 2 if it could not check.
+
+- Solana and ICP are both required. Each needs an anchor where the ledger now ends.
+- On every chain, every anchor for the ledger has to fit it, earlier ones too. A ledger that was
+  written again or cut short after being anchored is refused, even if its new end was anchored.
+- EXPchain and the zkBridge copy are witnesses: leaving one out changes nothing, and a conflict
+  on one refuses.
+
+What it does not do yet: **nothing writes to or reads from any chain.** The files have to be
+filled with every line that the ledger's anchoring key wrote on that chain and no others. A line
+left out can hide a conflict, and checking who wrote a line belongs to the step that reads the
+chain. Those steps are the rest of roadmap Phase 9.
+
 ## What is proved
 
 `verdict/specs/Lib.antt` and the contracts in `verdict/src/lib.rt` are the claim: `decide` returns
@@ -193,6 +220,11 @@ and only its tests say what it does.
 `ledger/` is proved only never to panic and to terminate. That `replay` accepts exactly the chains
 described above, and that its digest is SHA-256, is what its tests say, not what a proof says.
 `ledger_verify/` is I/O in the Rust dialect, with tests only.
+
+`anchor/` is proved never to panic and to terminate, and `anchored` to compute the rule in
+`anchor/specs/Lib.antt`: both required chains match and no witness conflicts. How `seen` reads a
+chain's anchors against the ledger is what the tests say. `anchor_verify/` is I/O in the Rust
+dialect, with tests only.
 
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.
