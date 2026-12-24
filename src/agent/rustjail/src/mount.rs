@@ -323,7 +323,9 @@ pub fn init_rootfs(
                     .to_str()
                     .ok_or_else(|| anyhow::anyhow!("Failed to convert path to string"))?
                     .to_string();
-                let held = hold_confined(&dest)?;
+                // A re-hold failure after the mount succeeded must not fail the request:
+                // fall back to the dest name for the remount.
+                let held = hold_confined(&dest).ok().flatten();
                 mount(
                     None::<&str>,
                     mount_name(&held, &dest).as_str(),
@@ -838,15 +840,29 @@ fn mount_from(
         // was resolved.
         let target = Path::new(&dest);
         if mount_typ == "bind" {
-            let source = mount_name(&held_source, &mount_source);
-            if Path::new(&source).is_dir() {
+            // Type from the pinned source when held; otherwise canonicalize first so a
+            // missing (or dangling-link) source fails cleanly here, as before, instead of
+            // being misjudged "not a dir" and creating a file mountpoint.
+            let (source, is_dir) = match &held_source {
+                Some(held) => (held.path().display().to_string(), held.is_dir()),
+                None => {
+                    let canon = fs::canonicalize(&mount_source)?;
+                    (canon.display().to_string(), canon.is_dir())
+                }
+            };
+            if is_dir {
                 confine::directory(target)?;
             } else {
                 confine::file(target)?;
             }
             source
         } else {
-            confine::directory(target)?;
+            // Keep an existing file mountpoint (proc/sysfs/devpts/mqueue dests are dirs,
+            // but a pre-existing file must not be replaced by a directory mount(2) rejects);
+            // make a directory only when nothing is there. A link there fails both calls.
+            if confine::existing(target).is_err() {
+                confine::directory(target)?;
+            }
             if mount_typ == "cgroup2" {
                 "cgroup2".to_string()
             } else {
@@ -945,17 +961,32 @@ fn mount_from(
     } else {
         (d.clone(), Vec::<confine::Pinned>::new())
     };
+    // Mount onto the held dest only for bind mounts: mounting a filesystem onto an
+    // O_PATH `/proc/self/fd` target is not equivalent across fstypes/kernels.
+    let mount_target = if flags.contains(MsFlags::MS_BIND) {
+        mount_name(&held_dest, &dest)
+    } else {
+        dest.clone()
+    };
     mount(
         Some(src.as_str()),
-        mount_name(&held_dest, &dest).as_str(),
+        mount_target.as_str(),
         Some(mount_typ.as_str()),
         flags,
         Some(pinned_data.as_str()).filter(|s| !s.is_empty()),
     )
     .inspect_err(|e| log_child!(cfd_log, "mount error: {:?}", e))?;
 
-    // The earlier hold is on what now lies under the mount, so hold `dest` anew.
-    let held_mount = hold_confined(&dest)?;
+    // The earlier hold is on what now lies under the mount, so hold `dest` anew. If that
+    // re-hold fails (e.g. a link swapped in), the mount already succeeded: report via the
+    // log and fall back to the dest name for xattr/remount instead of failing the request.
+    let held_mount = match hold_confined(&dest) {
+        Ok(held) => held,
+        Err(e) => {
+            log_child!(cfd_log, "re-hold dest after mount: {:?}", e);
+            None
+        }
+    };
     let mounted = mount_name(&held_mount, &dest);
 
     if !label.is_empty() && selinux::is_enabled()? && use_xattr {

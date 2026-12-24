@@ -145,7 +145,13 @@ pub(crate) fn baremount_with_result(
         None
     };
     let source_name = held_source.as_ref().map(Pinned::path);
-    let destination_name = held_destination.as_ref().map(Pinned::path);
+    // Only bind-mount onto a `/proc/self/fd` dest: for other fstypes the kernel resolves
+    // the magic-link target as a path and O_PATH mounting is not equivalent everywhere.
+    let destination_name = if flags.contains(MsFlags::MS_BIND) {
+        held_destination.as_ref().map(Pinned::path)
+    } else {
+        None
+    };
     // Overlay dirs (lowerdir=/upperdir=/workdir=) travel in the options string and the kernel
     // would resolve them by name; pin confined ones and hand mount(2) the holds instead.
     let (pinned_options, _pinned_option_dirs) = if cfg!(feature = "yakuza-verdict") {
