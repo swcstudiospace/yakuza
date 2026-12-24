@@ -442,7 +442,9 @@ async fn refuses_a_container_that_reaches_further_into_the_guest() {
         }),
         ("another container's directory", |r| {
             let source = "/run/kata-containers/shared/containers/c2";
-            spec(r).Mounts.push(mount("/c2", "bind", source, &["rbind"]));
+            spec(r)
+                .Mounts
+                .push(mount("/c2", "bind", source, &["rbind"]));
         }),
         ("an agent device", |r| r.devices.push(Default::default())),
         ("a mount shared between containers", |r| {
