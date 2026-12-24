@@ -8,8 +8,8 @@ name: Yakuza agent gate
 on:
   workflow_call:
 
-# No `concurrency` here: in a called workflow github.workflow is the caller's name, so a group
-# would collide with the caller's own.
+# The job's concurrency group carries its own suffix: in a called workflow github.workflow is the
+# caller's name, so an unsuffixed group would collide with the caller's own.
 
 permissions: {}
 
@@ -17,6 +17,9 @@ jobs:
   test:
     name: Agent tests with the verdict gate
     runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-agent-gate-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
     timeout-minutes: 60
     permissions:
       contents: read # to check out the code

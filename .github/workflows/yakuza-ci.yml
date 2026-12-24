@@ -52,9 +52,10 @@ jobs:
         run: make -C src/agent generate-protocols
       - name: Require the committed bindings to be up to date
         run: |
-          # Intent-to-add, so that newly generated files show up in the diff too.
+          # Intent-to-add, so that newly generated files show up in the diff too, and compare with HEAD
+          # because `git add` also stages deletions.
           git add --intent-to-add .
-          if ! git diff --exit-code; then
+          if ! git diff --exit-code HEAD; then
             echo "::error::Run 'make -C src/agent generate-protocols' and commit the result."
             exit 1
           fi

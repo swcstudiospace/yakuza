@@ -53,7 +53,7 @@ jobs:
 
       - name: Install govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
           echo "${HOME}/go/bin" >> "${GITHUB_PATH}"
 
       - name: Build runtime binaries
