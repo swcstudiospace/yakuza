@@ -14,6 +14,7 @@ use crate::utils::Config;
 use anyhow::{anyhow, bail, Result};
 use containerd_client::{services::v1::GetImageRequest, with_namespace};
 use docker_credential::{CredentialRetrievalError, DockerCredential};
+use hyper_util::rt::TokioIo;
 use k8s_cri::v1::{image_service_client::ImageServiceClient, AuthConfig};
 use log::{debug, info, warn};
 use oci_client::Reference;
@@ -40,7 +41,8 @@ impl Container {
         let containerd_channel = Endpoint::try_from("http://[::]")
             .unwrap()
             .connect_with_connector(service_fn(move |_: Uri| {
-                UnixStream::connect(ctrd_path.clone())
+                let path = ctrd_path.clone();
+                async move { UnixStream::connect(path).await.map(TokioIo::new) }
             }))
             .await?;
 
@@ -176,6 +178,7 @@ pub async fn get_config_layer(
         image: Some(k8s_cri::v1::ImageSpec {
             image: image_ref.to_string(),
             annotations: HashMap::new(),
+            ..Default::default()
         }),
         verbose: true,
     };
@@ -204,6 +207,7 @@ pub async fn pull_image(
         image: Some(k8s_cri::v1::ImageSpec {
             image: image_ref.to_string(),
             annotations: HashMap::new(),
+            ..Default::default()
         }),
         auth,
         sandbox_config: None,
