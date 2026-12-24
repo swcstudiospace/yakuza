@@ -1,0 +1,26 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the anchor rule promises. This file and the contracts in src/ are the claim; proofs/ only
+-- shows that the code meets it.
+
+from std.Bool use Bool, false, true, ◌&&◌
+from Rattle.anchor.types use Conflict, Match, Missing, Off, Seen
+
+-- A required chain counts only when it matches.
+abbrev pub required : Seen → Bool
+required Match = true
+required Missing = false
+required Conflict = false
+required Off = false
+
+-- A witness never adds: it only refuses when it conflicts.
+abbrev pub allows : Seen → Bool
+allows Match = true
+allows Missing = true
+allows Conflict = false
+allows Off = true
+
+-- Anchored means Solana and ICP both match, and neither EXPchain nor the bridge conflicts.
+abbrev pub anchored : Seen → Seen → Seen → Seen → Bool
+anchored solana icp expchain bridge =
+  required solana && required icp && allows expchain && allows bridge
