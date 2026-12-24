@@ -5,6 +5,7 @@ rattle_binary(
     const_eval = True,
     visibility = ["//visibility:public"],
     deps = [
+        "//ledger",
         "//verdict",
         "@rattle//library/std",
     ],

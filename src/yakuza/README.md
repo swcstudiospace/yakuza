@@ -35,11 +35,11 @@ an image built by hand with `src/kata-opa/allow-all.rego` lets any contents thro
 ## The server and its channel
 
 ```sh
-verdictd <policy-file>
+verdictd <policy-file> <ledger-file>
 ```
 
-The agent starts it from `/usr/bin/yakuza-verdictd` with the policy `/etc/yakuza/policy`, and gives
-it one end of a socket pair as its standard input and output. There is no socket in the file system,
+The agent starts it from `/usr/bin/yakuza-verdictd` with the policy `/etc/yakuza/policy` and the
+ledger `/run/yakuza/ledger`, and gives it one end of a socket pair as its standard input and output. There is no socket in the file system,
 so no other process can connect to it, take its place or answer for it. Without the server
 and its policy a gated agent denies everything.
 
@@ -53,6 +53,11 @@ number, most significant byte first) and reads two: the sequence byte again and 
 run the request only if the answer is 1. The agent drops the channel on any other reply, on extra
 bytes, or when no reply comes in five seconds, and then denies every request until the guest
 restarts.
+
+The server writes each answer to the ledger before it sends it, and ends without answering if it
+can't, so a request runs only once it is on record (see "The ledger" for the one kind of repeat it
+does not write again). It creates the ledger file and never continues
+or replaces one.
 
 A process that is already root inside the guest can still tamper with the agent or the server in
 memory, or replace the server's binary before the agent starts it. The content check is what stands
@@ -114,10 +119,22 @@ and 2 if it could not check. A changed, dropped, added or reordered record fails
 It reads no further than one record past the checkpoint's count, so making the segment longer
 can't keep it from answering.
 
-The checkpoint has to come from somewhere that the holder of the segment can't write: whoever can
-write both can write a new chain that verifies. Nothing writes the ledger yet. `verdictd` does not
-record its decisions, checkpoints are not signed or anchored, and there is no Expander proof of a
-segment. Those are the rest of roadmap Phases 7 and 9.
+`verdictd` records the questions it is asked and what it answered. The exception keeps the ledger,
+which is in the guest's memory, from growing without end: allowing `ReadStdout`, `ReadStderr`,
+`StatsContainer`, `GetMetrics`, `GetOOMEvent` or `GetVolumeStats`, which a client calls over and
+over and which only read, is recorded the first time only. Every refusal is recorded. A record says what the check of
+the request's kind answered, not what then ran: the content check can still refuse an allowed
+request. `SetPolicy`, and any request after the agent has lost the server, is refused without
+asking, so it has no record.
+
+After each record the server writes `verdictd: ledger checkpoint <count> <head>` to its standard
+error, which is the agent's. The checkpoint has to come from somewhere that the holder of the
+segment can't write: whoever can write both can write a new chain that verifies. A line that was
+collected outside the guest before the guest was tampered with is such a place against someone who
+is root inside the guest, though not against the host that collected it; the ledger file and
+anything read back from the guest afterwards are not. Nothing collects those lines yet, checkpoints
+are not signed or anchored, and there is no Expander proof of a segment. Those are the rest of
+roadmap Phases 7 and 9.
 
 ## What is proved
 
