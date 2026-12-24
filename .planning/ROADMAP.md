@@ -137,7 +137,8 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   the host (W3-06). Sending needs the owner's yes. Written and tested on a local chain; nothing
   has been sent to devnet
 - [ ] 09-03: ICP: an anchor canister, tested on a local replica. Deploying it publicly spends
-  cycles and is the owner's decision
+  cycles and is the owner's decision. Written and tested on a local network; nothing has been
+  deployed publicly
 - [ ] 09-04: EXPchain testnet and a zkBridge copy as witnesses. Testnet gas is the owner's to claim
 
 #### Phase 10: Deploy admission and revocation

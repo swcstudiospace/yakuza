@@ -13,6 +13,7 @@ Rattle is a research preview that its authors say is not for production use; see
 | `anchor/` | Decides whether the anchors read from other chains hold for a ledger. |
 | `anchor_verify/` | Checks a ledger segment against files of anchors, offline; parses Solana transactions. |
 | `anchor_solana/` | Writes anchors to Solana devnet and reads back the ones the anchoring key wrote. |
+| `anchor_icp/` | A canister that keeps anchors on the Internet Computer, and the script that writes and reads them. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
@@ -200,7 +201,7 @@ exits 0 if the files' anchors fit the ledger, 1 if not and 2 if it could not che
 **Fitting is not being anchored.** `anchor_verify` reads no chain, so whoever writes the files
 decides the answer: a holder of the ledger can write lines that fit a ledger they rewrote and leave
 out the ones that do not. Rely on it against the holder only for files that you read from the
-chains yourself, which so far is Solana's.
+chains yourself, which `anchor_solana/` and `anchor_icp/` do.
 
 - Solana and ICP are both required. Each needs an anchor where the ledger now ends, and one file
   cannot be given for two chains.
@@ -241,7 +242,43 @@ nothing has been sent to devnet yet.
   node still has an anchor, and misses it if none does. An anchor on devnet is evidence for
   testing, not a lasting record.
 
-ICP, EXPchain and zkBridge are not written or read yet: that is the rest of roadmap Phase 9. Until
+### Internet Computer
+
+```sh
+anchor_icp/anchor-icp.sh write <url> <root-key> <canister> <identity> <ledger-id> <count> <head>
+anchor_icp/anchor-icp.sh read  <url> <root-key> <canister> <module-sha256> <anchors-file>
+```
+
+An anchor on ICP is a line in an anchor canister (`anchor_icp/canister/`): a list that the one
+identity named at install adds to and anyone reads, with no way to change or remove a line. It is
+ordinary Rust, since the Rattle compiler does not target WebAssembly. Both of its methods are
+update calls, so the subnet signs every answer, and `read` checks the signature against the
+network's root key. `read` also refuses a canister that has a controller or runs other code than
+the hash given, because a controller could reinstall it and start the list again. It needs the
+`icp` command line and jq. CI runs both against a local network (`toolchain/test-anchor-icp.sh`);
+no canister has been deployed publicly.
+
+To deploy one, which spends cycles:
+
+```sh
+cd anchor_icp/canister
+cargo build --locked --release --target wasm32-unknown-unknown
+icp canister create --detached --network ic
+icp canister install <canister> --network ic \
+  --wasm target/wasm32-unknown-unknown/release/yakuza_anchor_canister.wasm \
+  --args '(principal "<anchoring-identity-principal>")'
+icp canister settings update <canister> --remove-controller <your-principal> --network ic
+```
+
+- The last command cannot be undone: after it nobody can change or delete the canister through its
+  settings. Keep the wasm you deployed, since readers need its SHA-256.
+- The canister pays for every call, and anyone can read it, so keep it topped up with cycles
+  (anyone can top it up). One that runs out is in time removed with its list, and reads then fail.
+- A reader must get the canister id, the module hash and the root key from somewhere the ledger's
+  holder cannot change. `read` trusts the subnet that runs the canister and the network's
+  governance, which can change any canister. No single node or gateway can forge an answer.
+
+EXPchain and zkBridge are not written or read yet: that is the rest of roadmap Phase 9. Until
 ICP is, no ledger can pass `check` on anchors that were all read from a chain.
 
 ## What is proved
@@ -262,7 +299,7 @@ described above, and that its digest is SHA-256, is what its tests say, not what
 `anchor/specs/Lib.antt`: both required chains match and no witness conflicts. How `seen` reads a
 chain's anchors against the ledger is what the tests say. `anchor_verify/` is I/O in the Rust
 dialect, with tests only, as is its parser of Solana transactions. `anchor_solana/` is a shell
-script with tests only.
+script with tests only, as is `anchor_icp/`, whose canister is ordinary Rust with unit tests.
 
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.
