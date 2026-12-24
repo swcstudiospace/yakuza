@@ -134,7 +134,8 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Plans**: 4
 - [x] 09-01: The anchor line, and a proved rule that both chains match, checked offline
 - [ ] 09-02: Solana devnet: write anchors and read them back by the anchoring key, which stays on
-  the host (W3-06). Sending needs the owner's yes
+  the host (W3-06). Sending needs the owner's yes. Written and tested on a local chain; nothing
+  has been sent to devnet
 - [ ] 09-03: ICP: an anchor canister, tested on a local replica. Deploying it publicly spends
   cycles and is the owner's decision
 - [ ] 09-04: EXPchain testnet and a zkBridge copy as witnesses. Testnet gas is the owner's to claim

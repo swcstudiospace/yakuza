@@ -96,6 +96,13 @@ jobs:
           path: ${{ runner.temp }}/proof/ledger_proof
           if-no-files-found: error
           retention-days: 7
+      - run: install -D -m0755 bazel-bin/anchor_verify/anchor_verify "$RUNNER_TEMP/anchor/anchor_verify"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor/anchor_verify
+          if-no-files-found: error
+          retention-days: 7
 
   # Proves ledger segments with Expander and checks that changed ones are refused. Expander is
   # AGPL-3.0 and only ever run as a separate program: it is built here, on a GitHub-hosted runner,
@@ -129,9 +136,43 @@ jobs:
           src/yakuza/toolchain/test-ledger-proof.sh "$RUNNER_TEMP/proof/ledger_proof" \
             "$RUNNER_TEMP/expander/target/release/expander-exec"
 
+  # Writes anchors to a Solana chain that lives only on the runner, reads them back and checks a
+  # ledger against them. Nothing is sent to any public chain.
+  solana-anchor:
+    name: Solana anchor on a local chain
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      - name: Install the pinned Solana tools
+        env:
+          AGAVE_VERSION: "4.2.2"
+          AGAVE_SHA256: "5fc8684f7430038105fde953d4308ed56addf627f658daa61709f345448247ee"
+        run: |
+          set -euo pipefail
+          asset="https://github.com/anza-xyz/agave/releases/download/v${AGAVE_VERSION}/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 200000000 -o "$RUNNER_TEMP/agave.tar.bz2" "$asset"
+          echo "${AGAVE_SHA256}  $RUNNER_TEMP/agave.tar.bz2" | sha256sum -c -
+          tar -xjf "$RUNNER_TEMP/agave.tar.bz2" -C "$RUNNER_TEMP"
+      - name: Write, read and check anchors
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify"
+          src/yakuza/toolchain/test-anchor-solana.sh "$RUNNER_TEMP/anchor/anchor_verify" \
+            "$RUNNER_TEMP/solana-release/bin"
+
   gate:
     name: Yakuza CI
-    needs: [build-checks, govulncheck, rattle, ledger-proof]
+    needs: [build-checks, govulncheck, rattle, ledger-proof, solana-anchor]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -144,6 +185,7 @@ jobs:
           VULNS: ${{ needs.govulncheck.result }}
           RATTLE: ${{ needs.rattle.result }}
           PROOF: ${{ needs.ledger-proof.result }}
+          ANCHOR: ${{ needs.solana-anchor.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -156,6 +198,7 @@ jobs:
           [[ "$VULNS" == success ]] || fail "The vulnerability check did not pass: $VULNS"
           if [[ "$RATTLE" == success ]]; then
             [[ "$PROOF" == success ]] || fail "The Expander proof of the ledger did not pass: $PROOF"
+            [[ "$ANCHOR" == success ]] || fail "The Solana anchor test did not pass: $ANCHOR"
             exit 0
           fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.

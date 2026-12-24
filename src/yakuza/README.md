@@ -11,7 +11,8 @@ Rattle is a research preview that its authors say is not for production use; see
 | `ledger_verify/` | Checks a ledger segment against a checkpoint, offline. |
 | `ledger_proof/` | Proves with Expander that a segment leads from one checkpoint to another. |
 | `anchor/` | Decides whether the anchors read from other chains hold for a ledger. |
-| `anchor_verify/` | Checks a ledger segment against files of anchors, offline. |
+| `anchor_verify/` | Checks a ledger segment against files of anchors, offline; parses Solana transactions. |
+| `anchor_solana/` | Writes anchors to Solana devnet and reads back the ones the anchoring key wrote. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
@@ -196,10 +197,10 @@ anchor_verify check <ledger-id> <segment> --solana <file> --icp <file> [--expcha
 `check` replays the segment from the start of the ledger and reads each file of anchor lines. It
 exits 0 if the files' anchors fit the ledger, 1 if not and 2 if it could not check.
 
-**Fitting is not being anchored.** No chain is read, so whoever writes the files decides the
-answer: a holder of the ledger can write lines that fit a ledger they rewrote and leave out the
-ones that do not. Do not rely on it against the holder until the files come from a step that reads
-the chains and checks who wrote each line.
+**Fitting is not being anchored.** `anchor_verify` reads no chain, so whoever writes the files
+decides the answer: a holder of the ledger can write lines that fit a ledger they rewrote and leave
+out the ones that do not. Rely on it against the holder only for files that you read from the
+chains yourself, which so far is Solana's.
 
 - Solana and ICP are both required. Each needs an anchor where the ledger now ends, and one file
   cannot be given for two chains.
@@ -208,10 +209,40 @@ the chains and checks who wrote each line.
 - EXPchain and the zkBridge copy are witnesses: leaving one out changes nothing, and a conflict
   on one refuses.
 
-What it does not do yet: **nothing writes to or reads from any chain.** The files have to be
-filled with every line that the ledger's anchoring key wrote on that chain and no others. A line
-left out can hide a conflict, and checking who wrote a line belongs to the step that reads the
-chain. Those steps are the rest of roadmap Phase 9.
+A chain's file has to hold every line that the ledger's anchoring key wrote on it and no others.
+A line left out can hide a conflict.
+
+### Solana
+
+```sh
+anchor_solana/anchor-solana.sh write <rpc-url> <key-file> <ledger-id> <count> <head>
+anchor_solana/anchor-solana.sh read  <anchoring-address> <anchors-file> <rpc-url> <rpc-url>...
+```
+
+An anchor on Solana is the memo of a transaction signed by the anchoring key. `write` sends one,
+with the Solana command line and the key file that it is given, and waits for it to be final.
+`read` goes through every transaction that names the anchoring address. From each it takes the raw
+bytes, checks the anchoring key's signature of them itself (`openssl`), and keeps the anchor memos
+of those that took effect. It asks two nodes or more and refuses unless all report the same
+anchors. It needs curl, jq, openssl 3 and `anchor_verify`, which parses the transactions. Both
+directions refuse any chain but devnet, unless `SOLANA_ANCHOR_CHAIN` names a local one, and always
+refuse mainnet. CI runs both against a chain on the runner (`toolchain/test-anchor-solana.sh`);
+nothing has been sent to devnet yet.
+
+- The key stays on the host, outside every workload, in a file that only its owner can read, and
+  signs nothing else. Whoever holds it can anchor a rewritten ledger, but cannot take back the
+  earlier anchors, which then conflict.
+- A verifier has to know the anchoring address from somewhere the ledger's holder cannot change.
+- **No node can make up an anchor,** because the signature is checked here.
+- **A node can hide one, or report a failed transaction as good.** That takes every node asked, so
+  choose nodes run by different parties, none by the ledger's holder. The script cannot tell that
+  two addresses are one party's.
+- Public nodes drop old transactions in time, and devnet can be reset. A read then fails if one
+  node still has an anchor, and misses it if none does. An anchor on devnet is evidence for
+  testing, not a lasting record.
+
+ICP, EXPchain and zkBridge are not written or read yet: that is the rest of roadmap Phase 9. Until
+ICP is, no ledger can pass `check` on anchors that were all read from a chain.
 
 ## What is proved
 
@@ -230,7 +261,8 @@ described above, and that its digest is SHA-256, is what its tests say, not what
 `anchor/` is proved never to panic and to terminate, and `anchored` to compute the rule in
 `anchor/specs/Lib.antt`: both required chains match and no witness conflicts. How `seen` reads a
 chain's anchors against the ledger is what the tests say. `anchor_verify/` is I/O in the Rust
-dialect, with tests only.
+dialect, with tests only, as is its parser of Solana transactions. `anchor_solana/` is a shell
+script with tests only.
 
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.
