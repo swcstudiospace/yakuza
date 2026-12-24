@@ -20,13 +20,14 @@ use slog::Logger;
 use tokio::sync::Mutex;
 use tracing::instrument;
 
-use crate::mount::baremount;
+use crate::mount::{baremount, hold_confined, refuses_links};
 use crate::sandbox::Sandbox;
 use crate::storage::{
     mount_storage, new_device, parse_options, set_ownership, StorageContext, StorageHandler,
     MODE_SETGID,
 };
 use kata_types::device::DRIVER_EPHEMERAL_TYPE;
+use rustjail::confine::{self, Pinned};
 
 const FS_TYPE_HUGETLB: &str = "hugetlbfs";
 const FS_GID_EQ: &str = "fsgid=";
@@ -76,14 +77,20 @@ impl StorageHandler for EphemeralHandler {
         if let Some(fsgid) = opts.get(KATA_MOUNT_OPTION_FS_GID) {
             let gid = fsgid.parse::<u32>()?;
 
-            nix::unistd::chown(storage.mount_point.as_str(), None, Some(Gid::from_raw(gid)))?;
+            let mount_point = Path::new(&storage.mount_point);
+            let held = hold_confined(mount_point)?;
+            let target = held
+                .as_ref()
+                .map_or_else(|| mount_point.to_path_buf(), Pinned::path);
 
-            let meta = fs::metadata(&storage.mount_point)?;
+            nix::unistd::chown(&target, None, Some(Gid::from_raw(gid)))?;
+
+            let meta = fs::metadata(&target)?;
             let mut permission = meta.permissions();
 
             let o_mode = meta.mode() | MODE_SETGID;
             permission.set_mode(o_mode);
-            fs::set_permissions(&storage.mount_point, permission)?;
+            fs::set_permissions(&target, permission)?;
         }
 
         let device = new_device("".to_string())?;
@@ -199,7 +206,12 @@ pub async fn update_ephemeral_mounts(
 
         match handler_name.as_str() {
             DRIVER_EPHEMERAL_TYPE => {
-                fs::create_dir_all(&storage.mount_point)?;
+                let mount_point = Path::new(&storage.mount_point);
+                if refuses_links(mount_point) {
+                    confine::directory(mount_point)?;
+                } else {
+                    fs::create_dir_all(mount_point)?;
+                }
 
                 if storage.options.is_empty() {
                     continue;

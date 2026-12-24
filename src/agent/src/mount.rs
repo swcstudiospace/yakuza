@@ -8,12 +8,13 @@ use std::fmt::Debug;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use kata_sys_util::mount::{get_linux_mount_info, parse_mount_options};
-use nix::mount::MsFlags;
+use nix::mount::{MntFlags, MsFlags};
 use regex::Regex;
+use rustjail::confine::{self, Pinned};
 use slog::Logger;
 use tracing::instrument;
 
@@ -61,6 +62,46 @@ lazy_static! {
         InitMount{fstype: "devpts", src: "devpts", dest: "/dev/pts", options: vec!["nosuid", "noexec"]},
         InitMount{fstype: "tmpfs", src: "tmpfs", dest: "/run", options: vec!["nosuid", "nodev"]},
     ];
+}
+
+/// Whether a gated build refuses to follow a link on the way to `path`. See
+/// [`rustjail::confine`].
+pub(crate) fn refuses_links(path: &Path) -> bool {
+    cfg!(feature = "yakuza-verdict") && confine::is_confined(path)
+}
+
+/// Holds what is at `path` without following a link to it, when links are refused there.
+pub(crate) fn hold_confined(path: &Path) -> Result<Option<Pinned>> {
+    refuses_links(path)
+        .then(|| confine::existing(path))
+        .transpose()
+}
+
+/// Names `path` through a hold on its directory where links are refused, so that nothing on the way
+/// to it is followed. `make` creates the directory first. The name lasts as long as the hold.
+pub(crate) fn held_parent(path: &Path, make: bool) -> Result<(Option<Pinned>, PathBuf)> {
+    if !refuses_links(path) {
+        return Ok((None, path.to_path_buf()));
+    }
+    let parent = path.parent().context("path has no parent")?;
+    let name = path.file_name().context("path has no name")?;
+    let held = if make {
+        confine::directory(parent)?
+    } else {
+        confine::existing(parent)?
+    };
+    let named = held.path().join(name);
+    Ok((Some(held), named))
+}
+
+/// Unmounts what is at `path`. Where links are refused, none is followed to it.
+pub(crate) fn unmount(path: &Path, mut flags: MntFlags) -> Result<()> {
+    let (_held, named) = held_parent(path, false)?;
+    if refuses_links(path) {
+        flags |= MntFlags::UMOUNT_NOFOLLOW;
+    }
+    nix::mount::umount2(&named, flags)?;
+    Ok(())
 }
 
 #[instrument]
@@ -122,12 +163,33 @@ pub(crate) fn baremount_with_result(
         flags
     );
 
+    // Hold what is there and mount by the hold, so that no link the host left or swaps in is
+    // followed on the way.
+    let held_destination = hold_confined(destination)?;
+    // A source that is a path is read by name, whether it is bound or holds a file system.
+    let reads_source = !flags.contains(MsFlags::MS_REMOUNT)
+        && (flags.contains(MsFlags::MS_BIND) || source.is_absolute());
+    let held_source = if reads_source {
+        hold_confined(source)?
+    } else {
+        None
+    };
+    let source_name = held_source.as_ref().map(Pinned::path);
+    let destination_name = held_destination.as_ref().map(Pinned::path);
+    // Overlay dirs (lowerdir=/upperdir=/workdir=) travel in the options string and the kernel
+    // would resolve them by name; pin confined ones and hand mount(2) the holds instead.
+    let (pinned_options, _pinned_option_dirs) = if cfg!(feature = "yakuza-verdict") {
+        confine::pin_option_paths(options)?
+    } else {
+        (options.to_string(), Vec::new())
+    };
+
     nix::mount::mount(
-        Some(source),
-        destination,
+        Some(source_name.as_deref().unwrap_or(source)),
+        destination_name.as_deref().unwrap_or(destination),
         Some(fs_type),
         flags,
-        Some(options),
+        Some(pinned_options.as_str()),
     )
     .map_err(|e| {
         anyhow!(
@@ -330,7 +392,8 @@ pub fn cgroups_mount(logger: &Logger, unified_cgroup_hierarchy: bool) -> Result<
 #[instrument]
 pub fn remove_mounts<P: AsRef<str> + std::fmt::Debug>(mounts: &[P]) -> Result<()> {
     for m in mounts.iter() {
-        nix::mount::umount(m.as_ref()).context(format!("failed to umount {:?}", m.as_ref()))?;
+        unmount(Path::new(m.as_ref()), MntFlags::empty())
+            .context(format!("failed to umount {:?}", m.as_ref()))?;
     }
     Ok(())
 }
@@ -1094,5 +1157,60 @@ mod tests {
             let expected_result = (d.result.0, d.result.1.to_owned());
             assert_eq!(expected_result, result, "{msg}");
         }
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[test]
+    fn baremount_follows_no_link_under_the_guest_root() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("baremount-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["source", "target", "outside"] {
+            std::fs::create_dir(base.join(dir)).unwrap();
+        }
+        std::fs::write(base.join("source/file"), "content").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("link")).unwrap();
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let bind = |from: &str, to: &str| {
+            baremount(
+                &base.join(from),
+                &base.join(to),
+                "bind",
+                MsFlags::MS_BIND,
+                "",
+                &logger,
+            )
+        };
+
+        assert!(bind("link", "target").is_err());
+        assert!(bind("source", "link").is_err());
+        // Neither is a link taken for the source of a file system.
+        assert!(baremount(
+            &base.join("link"),
+            &base.join("target"),
+            "tmpfs",
+            MsFlags::empty(),
+            "",
+            &logger,
+        )
+        .is_err());
+        assert_eq!(std::fs::read_dir(base.join("outside")).unwrap().count(), 0);
+
+        bind("source", "target").unwrap();
+        let mounted = std::fs::read_to_string(base.join("target/file"));
+        unmount(&base.join("target"), MntFlags::empty()).unwrap();
+        assert_eq!(mounted.unwrap(), "content");
+
+        // A single file binds the same way.
+        std::fs::write(base.join("one"), "").unwrap();
+        bind("source/file", "one").unwrap();
+        let mounted = std::fs::read_to_string(base.join("one"));
+        unmount(&base.join("one"), MntFlags::empty()).unwrap();
+        assert_eq!(mounted.unwrap(), "content");
     }
 }

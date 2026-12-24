@@ -13,8 +13,9 @@ use std::time::SystemTime;
 
 use anyhow::{ensure, Context, Result};
 use async_recursion::async_recursion;
-use nix::mount::{umount, MsFlags};
+use nix::mount::{umount, MntFlags, MsFlags};
 use nix::unistd::{Gid, Uid};
+use rustjail::confine::{self, Pinned};
 use slog::{debug, error, info, warn, Logger};
 use thiserror::Error;
 use tokio::fs;
@@ -22,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio::task;
 use tokio::time::{self, Duration};
 
-use crate::mount::baremount;
+use crate::mount::{baremount, held_parent, hold_confined, refuses_links, unmount};
 use crate::protocols::agent as protos;
 
 /// The maximum number of file system entries agent will watch for each mount.
@@ -82,28 +83,59 @@ impl Drop for Storage {
         if !&self.watch {
             // If we weren't watching this storage entry, it means that a bind mount
             // was created.
-            let _ = umount(&self.target_mount_point);
+            let _ = unmount(&self.target_mount_point, MntFlags::empty());
         }
-        let _ = std::fs::remove_dir_all(&self.target_mount_point);
+        // Where links are refused, one on the way to the target leaves nothing of ours to remove.
+        if let Ok((_held, target)) = held_parent(&self.target_mount_point, false) {
+            let _ = std::fs::remove_dir_all(target);
+        }
     }
 }
 
+/// Copies a file's content without following a link to either end, where links are refused.
+async fn copy_content(from: &Path, to: &Path, named_to: &Path) -> Result<()> {
+    // A source on the shared directory could otherwise name any file of the guest's.
+    let held_from = hold_confined(from)?;
+    let from = held_from
+        .as_ref()
+        .map_or_else(|| from.to_path_buf(), Pinned::path);
+
+    if !refuses_links(to) {
+        fs::copy(&from, to).await?;
+        return Ok(());
+    }
+    if fs::symlink_metadata(named_to)
+        .await
+        .is_ok_and(|found| found.file_type().is_symlink())
+    {
+        fs::remove_file(named_to).await?;
+    }
+    let held_to = confine::file(to)?;
+    fs::copy(&from, held_to.path()).await?;
+    Ok(())
+}
+
 async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
-    let metadata = fs::symlink_metadata(&from).await?;
+    // Where links are refused, both ends are named through a hold on their directory: the host
+    // fills the source and containers can write the watched copy. The source itself may be a link,
+    // which is copied as one.
+    let (_held_from, named_from) = held_parent(from.as_ref(), false)?;
+    let metadata = fs::symlink_metadata(&named_from).await?;
+    let (_held, named_to) = held_parent(to.as_ref(), true)?;
     if metadata.file_type().is_symlink() {
         // if source is a symlink, create new symlink with same link source. If
         // the symlink exists, remove and create new one:
-        if fs::symlink_metadata(&to).await.is_ok() {
-            fs::remove_file(&to).await?;
+        if fs::symlink_metadata(&named_to).await.is_ok() {
+            fs::remove_file(&named_to).await?;
         }
-        fs::symlink(fs::read_link(&from).await?, &to).await?;
+        fs::symlink(fs::read_link(&named_from).await?, &named_to).await?;
     } else {
-        fs::copy(&from, &to).await?;
+        copy_content(from.as_ref(), to.as_ref(), &named_to).await?;
     }
     // preserve the source uid and gid to the destination.
     nix::unistd::fchownat(
         nix::fcntl::AT_FDCWD,
-        to.as_ref(),
+        &named_to,
         Some(Uid::from_raw(metadata.uid())),
         Some(Gid::from_raw(metadata.gid())),
         nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
@@ -131,9 +163,15 @@ impl Storage {
         if metadata.file_type().is_dir() {
             let dest_file_path = self.make_target_path(source_file_path)?;
 
-            fs::create_dir_all(&dest_file_path)
-                .await
-                .with_context(|| format!("Unable to mkdir all for {}", dest_file_path.display()))?;
+            let held = if refuses_links(&dest_file_path) {
+                Some(confine::directory(&dest_file_path)?)
+            } else {
+                fs::create_dir_all(&dest_file_path).await.with_context(|| {
+                    format!("Unable to mkdir all for {}", dest_file_path.display())
+                })?;
+                None
+            };
+            let dest_file_path = held.as_ref().map_or(dest_file_path, Pinned::path);
             // set the directory permissions to match the source directory permissions
             fs::set_permissions(&dest_file_path, metadata.permissions())
                 .await
@@ -159,7 +197,11 @@ impl Storage {
         } else {
             let dest_file_path = self.make_target_path(source_file_path)?;
 
-            if let Some(path) = dest_file_path.parent() {
+            // `copy` makes the parents itself where links are refused.
+            if let Some(path) = dest_file_path
+                .parent()
+                .filter(|_| !refuses_links(&dest_file_path))
+            {
                 debug!(logger, "Creating destination directory: {}", path.display());
                 fs::create_dir_all(path)
                     .await
@@ -206,6 +248,10 @@ impl Storage {
             // chance the target (a subdirectory or file under a prior removed target) was already
             // removed. Make sure we check if the target exists before checking the metadata, and
             // don't return an error if the remove fails
+            // A parent that has gone, or has become a link, leaves nothing of ours to remove.
+            let Ok((_held, target)) = held_parent(&target, false) else {
+                continue;
+            };
             if target.exists() && target.symlink_metadata()?.file_type().is_dir() {
                 debug!(logger, "Removing a directory: {}", target.display());
                 let _ = fs::remove_dir_all(target).await;
@@ -345,14 +391,18 @@ impl SandboxStorages {
 
             // If the storage source is a directory, let's create the target mount point:
             if entry.source_mount_point.as_path().is_dir() {
-                fs::create_dir_all(&entry.target_mount_point)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Unable to mkdir all for {}",
-                            entry.target_mount_point.display()
-                        )
-                    })?;
+                if refuses_links(&entry.target_mount_point) {
+                    confine::directory(&entry.target_mount_point)?;
+                } else {
+                    fs::create_dir_all(&entry.target_mount_point)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Unable to mkdir all for {}",
+                                entry.target_mount_point.display()
+                            )
+                        })?;
+                }
             }
 
             self.0.push(entry);
@@ -378,7 +428,13 @@ impl SandboxStorages {
                         // as non-watchable. if there's an error in creating bind mount, we'll continue watching.
                         //
                         // Ensure the target mount point exists:
-                        if !entry.target_mount_point.as_path().exists() {
+                        if refuses_links(&entry.target_mount_point) {
+                            if entry.source_mount_point.as_path().is_dir() {
+                                confine::directory(&entry.target_mount_point)?;
+                            } else {
+                                confine::file(&entry.target_mount_point)?;
+                            }
+                        } else if !entry.target_mount_point.as_path().exists() {
                             if entry.source_mount_point.as_path().is_dir() {
                                 fs::create_dir_all(entry.target_mount_point.as_path())
                                     .await
@@ -1608,5 +1664,88 @@ mod tests {
 
         assert!(!dest_dir.exists());
         assert!(!is_mounted(dest_dir.to_str().unwrap()).unwrap());
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[tokio::test]
+    async fn copies_without_following_a_link_under_the_guest_root() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("watcher-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["shared", "copy", "guest"] {
+            std::fs::create_dir(base.join(dir)).unwrap();
+        }
+        std::fs::write(base.join("shared/config"), "new").unwrap();
+        std::fs::write(base.join("guest/secret"), "kept").unwrap();
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        // The host's link on the way to a source, and a container's on the way to a target.
+        link(base.join("guest"), base.join("shared/linked")).unwrap();
+        link(base.join("guest/secret"), base.join("copy/leaf")).unwrap();
+        link(base.join("guest"), base.join("copy/parent")).unwrap();
+
+        let source = base.join("shared/linked/secret");
+        assert!(copy(source, base.join("copy/stolen")).await.is_err());
+        assert!(!base.join("copy/stolen").exists());
+
+        let config = base.join("shared/config");
+        assert!(copy(&config, base.join("copy/parent/secret"))
+            .await
+            .is_err());
+        copy(&config, base.join("copy/leaf")).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(base.join("copy/leaf")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("guest/secret")).unwrap(),
+            "kept"
+        );
+
+        // A link in the source is copied as a link, and takes the link's owner, not the target's.
+        link(base.join("guest/secret"), base.join("shared/alias")).unwrap();
+        std::os::unix::fs::lchown(base.join("shared/alias"), Some(1234), Some(1234)).unwrap();
+        copy(base.join("shared/alias"), base.join("copy/alias"))
+            .await
+            .unwrap();
+        let alias = std::fs::symlink_metadata(base.join("copy/alias")).unwrap();
+        assert_eq!((alias.uid(), alias.gid()), (1234, 1234));
+        let secret = std::fs::metadata(base.join("guest/secret")).unwrap();
+        assert_eq!((secret.uid(), secret.gid()), (0, 0));
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[tokio::test]
+    async fn dropped_storage_follows_no_link_under_the_guest_root() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("watcher-drop-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["other/target", "own/target"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+            std::fs::write(base.join(dir).join("file"), "content").unwrap();
+        }
+        // A link the host put where the target's parent was.
+        std::os::unix::fs::symlink(base.join("other"), base.join("link")).unwrap();
+        let storage = |target: &str| Storage {
+            target_mount_point: base.join(target),
+            source_mount_point: base.join("source"),
+            watch: true,
+            watched_files: HashMap::new(),
+        };
+
+        drop(storage("link/target"));
+        drop(storage("own/target"));
+
+        assert!(base.join("other/target/file").exists());
+        assert!(!base.join("own/target").exists());
     }
 }

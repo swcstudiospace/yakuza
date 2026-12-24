@@ -16,7 +16,7 @@ use kata_sys_util::mount::{
     create_mount_destination, parse_mount_flags, parse_mount_options, Error as MountError,
 };
 use kata_types::mount::{StorageDevice, StorageHandlerManager, KATA_SHAREDFS_GUEST_PREMOUNT_TAG};
-use nix::mount::MsFlags;
+use nix::mount::{MntFlags, MsFlags};
 use nix::unistd::{Gid, Uid};
 use protocols::agent::Storage;
 use protocols::types::FSGroupChangePolicy;
@@ -25,6 +25,7 @@ use rustix::mount::{
     fsconfig_create, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, move_mount,
     FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags,
 };
+use rustjail::confine::{self, Pinned};
 use slog::Logger;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::instrument;
@@ -37,7 +38,10 @@ use self::fs_handler::{OverlayfsHandler, VirtioFsHandler};
 use self::image_pull_handler::ImagePullHandler;
 use self::local_handler::LocalHandler;
 use self::multi_layer_erofs::{handle_multi_layer_erofs_group, is_multi_layer_storage};
-use crate::mount::{baremount_with_result, is_mounted, remove_mounts, MountResult};
+use crate::mount::{
+    baremount_with_result, held_parent, hold_confined, is_mounted, refuses_links, remove_mounts,
+    unmount, MountResult,
+};
 use crate::sandbox::{Sandbox, StorageState};
 
 mod bind_watcher_handler;
@@ -146,7 +150,12 @@ impl StorageDevice for StorageDeviceGeneric {
             return Err(anyhow!("failed to umount mountpoint {}", path));
         }
 
-        let p = Path::new(path);
+        // Looked at and removed through a hold on its directory, where links are refused.
+        let (_held, named) = held_parent(Path::new(path), false)?;
+        let p = named.as_path();
+        if refuses_links(Path::new(path)) && p.is_symlink() {
+            return Err(anyhow!("storage path {} is a link", path));
+        }
         if p.is_dir() {
             let is_empty = p.read_dir()?.next().is_none();
             if !is_empty {
@@ -476,6 +485,24 @@ fn common_storage_handler(logger: &Logger, storage: &Storage) -> Result<MountGua
     Ok(mount)
 }
 
+fn detach_tree(path: &Path) -> Result<()> {
+    // The hold on the mounted tree ends here, before the tree is detached.
+    {
+        let held = hold_confined(path)?;
+        let named = held
+            .as_ref()
+            .map_or_else(|| path.to_path_buf(), Pinned::path);
+        nix::mount::mount(
+            None::<&str>,
+            &named,
+            None::<&str>,
+            MsFlags::MS_PRIVATE | MsFlags::MS_REC,
+            None::<&str>,
+        )?;
+    }
+    unmount(path, MntFlags::MNT_DETACH)
+}
+
 #[derive(Debug)]
 struct MountRollback {
     logger: Logger,
@@ -489,15 +516,7 @@ impl MountRollback {
             let result = if self.flags.contains(MsFlags::MS_BIND | MsFlags::MS_REC) {
                 // Isolate replicated submounts from their source peers before
                 // detaching the whole tree, including busy child mounts.
-                nix::mount::mount(
-                    None::<&str>,
-                    path.as_str(),
-                    None::<&str>,
-                    MsFlags::MS_PRIVATE | MsFlags::MS_REC,
-                    None::<&str>,
-                )
-                .and_then(|_| nix::mount::umount2(path.as_str(), nix::mount::MntFlags::MNT_DETACH))
-                .context("failed to detach recursive bind mount")
+                detach_tree(Path::new(&path)).context("failed to detach recursive bind mount")
             } else {
                 remove_mounts(std::slice::from_ref(&path))
             };
@@ -547,7 +566,28 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
     let fs_fd = fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)?;
     let mut flags = MsFlags::empty();
 
+    // Pin confined overlay dirs (and the destination) so fsconfig/move_mount act on the holds,
+    // not on names a link in the shared tree may have been swapped onto.
+    let mut pinned_dirs = Vec::new();
+    let mut pinned_options = Vec::new();
     for option in &storage.options {
+        if cfg!(feature = "yakuza-verdict") {
+            if let Some((key, value)) = option.split_once('=') {
+                let (value, mut held) = confine::pin_option_value(key, value)?;
+                pinned_dirs.append(&mut held);
+                pinned_options.push(format!("{key}={value}"));
+                continue;
+            }
+        }
+        pinned_options.push(option.clone());
+    }
+    let held_destination = hold_confined(Path::new(&storage.mount_point))?;
+    let destination = held_destination.as_ref().map_or_else(
+        || storage.mount_point.clone(),
+        |h| h.path().display().to_string(),
+    );
+
+    for option in &pinned_options {
         if let Some(lowerdirs) = option.strip_prefix("lowerdir=") {
             for lowerdir in split_lowerdirs(lowerdirs) {
                 fsconfig_set_string(fs_fd.as_fd(), "lowerdir+", lowerdir)?;
@@ -589,13 +629,13 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
 
     fsconfig_create(fs_fd.as_fd())?;
     let mount_fd = fsmount(fs_fd.as_fd(), FsMountFlags::FSMOUNT_CLOEXEC, attrs)?;
-    move_mount(
-        mount_fd.as_fd(),
-        "",
-        CWD,
-        storage.mount_point.as_str(),
-        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
-    )?;
+    // The hold's name is itself a link to what is held, which move_mount follows only when asked.
+    let mut move_flags = MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH;
+    if held_destination.is_some() {
+        move_flags |= MoveMountFlags::MOVE_MOUNT_T_SYMLINKS;
+    }
+    move_mount(mount_fd.as_fd(), "", CWD, destination.as_str(), move_flags)?;
+    drop(pinned_dirs);
     Ok(())
 }
 
@@ -638,8 +678,24 @@ fn mount_storage(logger: &Logger, storage: &Storage) -> Result<MountGuard> {
 
     let mount_path = Path::new(&storage.mount_point);
     let src_path = Path::new(&storage.source);
-    create_mount_destination(src_path, mount_path, "", &storage.fstype)
+    if refuses_links(mount_path) {
+        // Made here, as the general helper would follow a link to get there. A source that is a link
+        // counts as no directory, and the mount below then refuses it.
+        let from_directory = if refuses_links(src_path) {
+            confine::existing(src_path).is_ok_and(|source| source.is_dir())
+        } else {
+            src_path.is_dir()
+        };
+        if storage.fstype == "bind" && !from_directory {
+            confine::file(mount_path)
+        } else {
+            confine::directory(mount_path)
+        }
         .context("Could not create mountpoint")?;
+    } else {
+        create_mount_destination(src_path, mount_path, "", &storage.fstype)
+            .context("Could not create mountpoint")?;
+    }
 
     let mount_options = parse_mount_options(&storage.options);
     if storage.fstype == "overlay"
@@ -712,7 +768,12 @@ pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
     let fs_group = storage.fs_group();
     let read_only = storage.options.contains(&String::from("ro"));
     let mount_path = Path::new(&storage.mount_point);
-    let metadata = mount_path.metadata().inspect_err(|err| {
+    // Held, so that a link swapped in for the mount point is not walked.
+    let held = hold_confined(mount_path)?;
+    let target = held
+        .as_ref()
+        .map_or_else(|| mount_path.to_path_buf(), Pinned::path);
+    let metadata = target.metadata().inspect_err(|err| {
         error!(logger, "failed to obtain metadata for mount path";
             "mount-path" => mount_path.to_str(),
             "error" => err.to_string(),
@@ -743,12 +804,25 @@ pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
         "mount-path" => mount_path.to_str(),
         "fs-group" => fs_group.group_id.to_string(),
     );
-    recursive_ownership_change(
-        mount_path,
-        None,
-        Some(Gid::from_raw(fs_group.group_id)),
-        read_only,
-    )
+    let gid = Some(Gid::from_raw(fs_group.group_id));
+    match held {
+        Some(held) => held_ownership_change(&held, gid, read_only),
+        None => recursive_ownership_change(mount_path, None, gid, read_only),
+    }
+}
+
+/// [`recursive_ownership_change`] on a tree the host may be changing: each name is opened from the
+/// directory already held, and a link is left alone.
+fn held_ownership_change(held: &Pinned, gid: Option<Gid>, read_only: bool) -> Result<()> {
+    if held.is_dir() {
+        for entry in fs::read_dir(held.path())? {
+            if let Some(child) = held.child(&entry?.file_name())? {
+                held_ownership_change(&child, gid, read_only)?;
+            }
+        }
+    }
+
+    change_ownership(&held.path(), None, gid, read_only)
 }
 
 #[instrument]
@@ -758,20 +832,41 @@ pub fn recursive_ownership_change(
     gid: Option<Gid>,
     read_only: bool,
 ) -> Result<()> {
-    let mut mask = if read_only { RO_MASK } else { RW_MASK };
+    // We do not want to change the permission of the underlying file
+    // using symlink. Hence we skip symlinks from recursive ownership
+    // and permission changes, and do not walk into one that names a directory.
+    if path.is_symlink() {
+        return Ok(());
+    }
+
     if path.is_dir() {
         for entry in fs::read_dir(path)? {
             recursive_ownership_change(entry?.path().as_path(), uid, gid, read_only)?;
         }
-        mask |= EXEC_MASK;
-        mask |= MODE_SETGID;
     }
 
-    // We do not want to change the permission of the underlying file
-    // using symlink. Hence we skip symlinks from recursive ownership
-    // and permission changes.
+    // A link swapped in for a directory during the walk must not be followed by the chown below.
     if path.is_symlink() {
         return Ok(());
+    }
+    change_ownership(path, uid, gid, read_only)
+}
+
+fn change_ownership(
+    path: &Path,
+    uid: Option<Uid>,
+    gid: Option<Gid>,
+    read_only: bool,
+) -> Result<()> {
+    // Recheck immediately before chown/chmod: never apply ownership/mode through a link.
+    // A held path (/proc/self/fd/…) is a magic link to the pinned inode, not a swapped-in link.
+    if path.is_symlink() && !path.starts_with("/proc/self/fd") {
+        return Ok(());
+    }
+    let mut mask = if read_only { RO_MASK } else { RW_MASK };
+    if path.is_dir() {
+        mask |= EXEC_MASK;
+        mask |= MODE_SETGID;
     }
 
     nix::unistd::chown(path, uid, gid)?;
@@ -2086,5 +2181,162 @@ mod tests {
         let dst_path = Path::new(dst);
 
         baremount(src_path, dst_path, "bind", MsFlags::MS_BIND, "", logger)
+    }
+
+    #[test]
+    fn ownership_change_does_not_walk_into_a_linked_directory() {
+        skip_if_not_root!();
+
+        let temp = tempfile::tempdir().unwrap();
+        let (volume, outside) = (temp.path().join("volume"), temp.path().join("outside"));
+        std::fs::create_dir(&volume).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("file"), "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, volume.join("link")).unwrap();
+        let before = std::fs::metadata(outside.join("file")).unwrap().gid();
+
+        recursive_ownership_change(&volume, None, Some(Gid::from_raw(before + 1234)), false)
+            .unwrap();
+
+        let after = std::fs::metadata(outside.join("file")).unwrap().gid();
+        assert_eq!(after, before);
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[test]
+    fn set_ownership_follows_no_link_under_the_guest_root() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("ownership-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("volume/sub")).unwrap();
+        std::fs::create_dir(base.join("outside")).unwrap();
+        std::fs::write(base.join("volume/sub/file"), "owned").unwrap();
+        std::fs::write(base.join("outside/file"), "kept").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("volume/link")).unwrap();
+        std::os::unix::fs::symlink(base.join("volume"), base.join("linked")).unwrap();
+        let gid = |path: &str| std::fs::metadata(base.join(path)).unwrap().gid();
+        let before = gid("outside/file");
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let owned_by = |mount_point: &str| {
+            let mut storage = Storage::new();
+            storage.mount_point = base.join(mount_point).display().to_string();
+            let mut group = protocols::agent::FSGroup::new();
+            group.group_id = before + 1234;
+            storage.fs_group = protobuf::MessageField::some(group);
+            set_ownership(&logger, &storage)
+        };
+
+        assert!(owned_by("linked").is_err());
+        owned_by("volume").unwrap();
+
+        assert_eq!(gid("volume"), before + 1234);
+        assert_eq!(gid("volume/sub/file"), before + 1234);
+        assert_eq!(gid("outside"), before);
+        assert_eq!(gid("outside/file"), before);
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[test]
+    fn new_mount_api_overlay_lands_on_the_held_mount_point() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("overlay-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["first", "second", "target"] {
+            std::fs::create_dir(base.join(dir)).unwrap();
+        }
+        std::fs::write(base.join("first/file"), "content").unwrap();
+        std::os::unix::fs::symlink(base.join("target"), base.join("link")).unwrap();
+        let storage = |mount_point: &str| {
+            let mut storage = Storage::new();
+            storage.fstype = "overlay".to_string();
+            storage.mount_point = base.join(mount_point).display().to_string();
+            storage.options = vec![format!(
+                "lowerdir={}:{}",
+                base.join("first").display(),
+                base.join("second").display()
+            )];
+            storage
+        };
+
+        assert!(mount_overlay_new_api(&storage("link")).is_err());
+        mount_overlay_new_api(&storage("target")).unwrap();
+
+        let mounted = std::fs::read_to_string(base.join("target/file"));
+        nix::mount::umount(&base.join("target")).unwrap();
+        assert_eq!(mounted.unwrap(), "content");
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[test]
+    fn storage_cleanup_follows_no_link_under_the_guest_root() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("cleanup-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["source", "other", "other/volume", "own", "own/volume"] {
+            std::fs::create_dir(base.join(dir)).unwrap();
+        }
+        // Another volume's mount, and links the host put where this one and its parent were.
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let victim = base.join("other/volume");
+        crate::mount::baremount(
+            &base.join("source"),
+            &victim,
+            "bind",
+            MsFlags::MS_BIND,
+            "",
+            &logger,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(base.join("other"), base.join("link")).unwrap();
+        std::os::unix::fs::symlink(&victim, base.join("leaf")).unwrap();
+        // Shared, so that a propagation change made through a link would show.
+        nix::mount::mount(
+            None::<&str>,
+            &victim,
+            None::<&str>,
+            MsFlags::MS_SHARED,
+            None::<&str>,
+        )
+        .unwrap();
+        let shared = || {
+            let victim = format!(" {} ", victim.display());
+            std::fs::read_to_string("/proc/self/mountinfo")
+                .unwrap()
+                .lines()
+                .any(|line| line.contains(&victim) && line.contains("shared:"))
+        };
+        let path = |name: &str| base.join(name).display().to_string();
+
+        let cleaned = StorageDeviceGeneric::new(path("link/volume")).cleanup();
+        let detached = detach_tree(&base.join("link/volume"));
+        let through_leaf = detach_tree(&base.join("leaf"));
+        let still_shared = shared();
+        let still_mounted = is_mounted(victim.to_str().unwrap()).unwrap();
+
+        assert!(cleaned.is_err());
+        assert!(detached.is_err());
+        assert!(through_leaf.is_err());
+        assert!(still_shared);
+        assert!(still_mounted);
+        remove_mounts(&[path("other/volume")]).unwrap();
+        StorageDeviceGeneric::new(path("own/volume"))
+            .cleanup()
+            .unwrap();
+        assert!(!base.join("own/volume").exists());
     }
 }
