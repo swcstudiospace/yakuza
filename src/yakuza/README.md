@@ -278,9 +278,55 @@ icp canister settings update <canister> --remove-controller <your-principal> --n
   holder cannot change. `read` trusts the subnet that runs the canister and the network's
   governance, which can change any canister. No single node or gateway can forge an answer.
 
-EXPchain and zkBridge are not written or read yet: that is the rest of roadmap Phase 9. On local
-networks both required chains are now written and read; on public ones nothing is anchored until
-the owner sends to Solana and deploys a canister.
+### EXPchain and zkBridge
+
+```sh
+anchor_evm/anchor-evm.sh write <rpc-url> <keystore> <password-file> <contract> <code-sha256> <ledger-id> <count> <head>
+anchor_evm/anchor-evm.sh relay <rpc-url> <keystore> <password-file> <contract> <code-sha256> <copy-chain> <witness> <ledger-id> <count> <head>
+anchor_evm/anchor-evm.sh read      <contract> <code-sha256> <writer> <anchors-file> <rpc-url> <rpc-url>...
+anchor_evm/anchor-evm.sh read-copy <copy-chain> <witness> <code-sha256> <contract> <anchors-file> <rpc-url> <rpc-url>...
+anchor_evm/anchor-evm.sh hash <artifact>
+```
+
+These are witnesses beside the two required chains. `YakuzaAnchor` (`anchor_evm/src/`) on EXPchain
+testnet keeps the lines that one writer adds; `relay` has it send one of them through zkBridge to a
+`YakuzaWitness` on Sepolia or BSC testnet (`<copy-chain>` is `sepolia` or `bsc-testnet`), which
+takes a line only from zkBridge and only as sent by that contract. Neither contract has an owner,
+an upgrade or a way to remove a line. `read`'s file goes to `anchor_verify check --expchain` and
+`read-copy`'s to `--bridge`; leaving either out changes nothing, and a conflict on either refuses.
+The script needs Foundry's `cast`, jq and, to write, `anchor_verify`. CI runs it against two chains
+on the runner with a stand-in for zkBridge (`toolchain/test-anchor-evm.sh`). **Nothing has been
+deployed or sent to any testnet, so neither EXPchain nor the real zkBridge has been tried.**
+
+To deploy, which spends testnet gas that the owner claims from the faucet:
+
+```sh
+cd anchor_evm
+cast wallet new . anchoring          # an encrypted key; chmod 600 it and the password file
+bridge=0xa8a4547Be2eCe6Dde2Dd91b4A5adFe4A043b21C7     # zkBridge, on all three testnets
+forge create src/YakuzaAnchor.sol:YakuzaAnchor --broadcast --rpc-url <expchain> \
+  --keystore anchoring --password-file password --constructor-args <writer> $bridge
+forge create src/YakuzaWitness.sol:YakuzaWitness --broadcast --rpc-url <sepolia> \
+  --keystore anchoring --password-file password --constructor-args $bridge 131 <anchor-contract>
+./anchor-evm.sh hash out/YakuzaAnchor.sol/YakuzaAnchor.json     # <code-sha256> for write and read
+./anchor-evm.sh hash out/YakuzaWitness.sol/YakuzaWitness.json   # and for read-copy
+```
+
+The chain ids in the constructor and in zkBridge's calls are zkBridge's own (EXPchain testnet 131,
+Sepolia 119, BSC testnet 103). Polyhedra's [RPC](https://docs.polyhedra.network/expchain/rpc),
+[faucet](https://docs.polyhedra.network/expchain/faucet) and
+[zkBridge](https://docs.polyhedra.network/expchain/zkbridge) pages give the endpoints.
+
+- A reader gets the addresses, the writer and the code hashes from somewhere the ledger's holder
+  cannot change. The code hash is that of the source here, so build it yourself.
+- An answer from an EVM node carries no proof, so two nodes or more must agree. One honest node is
+  enough to stop another from hiding or adding a line.
+- zkBridge is a hosted service behind a contract that its operator can upgrade. It could deliver
+  late, not at all, or something that was never sent. That is why its copy is only a witness.
+- A testnet can be reset, so these anchors are evidence for testing, not a lasting record.
+
+On local networks every chain of roadmap Phase 9 is now written and read. On public ones nothing is
+anchored until the owner deploys and sends.
 
 ## What is proved
 
@@ -301,6 +347,7 @@ described above, and that its digest is SHA-256, is what its tests say, not what
 chain's anchors against the ledger is what the tests say. `anchor_verify/` is I/O in the Rust
 dialect, with tests only, as is its parser of Solana transactions. `anchor_solana/` is a shell
 script with tests only, as is `anchor_icp/`, whose canister is ordinary Rust with unit tests.
+`anchor_evm/` is Solidity and a shell script with tests only.
 
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.
