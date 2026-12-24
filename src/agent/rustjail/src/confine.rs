@@ -12,35 +12,74 @@ use anyhow::{anyhow, bail, Context, Result};
 use nix::errno::Errno;
 use nix::fcntl::{open, openat, OFlag};
 use nix::sys::stat::{fstat, mkdirat, Mode, SFlag};
-use std::ffi::OsStr;
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
 /// Where the guest keeps what belongs to its containers, the directory shared with the host included.
 pub const GUEST_ROOT: &str = "/run/kata-containers";
 
+/// Where the names that [`Pinned::path`] hands out live.
+const HELD: &str = "/proc/self/fd";
+
+/// How many links [`is_confined`] follows before it takes the path for a confined one.
+const MAX_LINKS: usize = 40;
+
 /// Whether the kernel, reading `path` from left to right, would step into [`GUEST_ROOT`].
 ///
-/// A link there can send the rest of the path anywhere, so nothing that follows clears the path, a
-/// `..` included. Such a path is walked by these functions, which refuse `..` outright. A relative
-/// path is read from the working directory.
+/// Links on the way there are followed as the kernel follows them, so another spelling of the root
+/// counts, `/var/run` for `/run` included. Past that point a link can send the rest of the path
+/// anywhere, so nothing that follows clears the path, a `..` included. Such a path is walked by these
+/// functions, which refuse links and `..` outright. A relative path is read from the working
+/// directory. A held name stands for what was already walked and does not count.
 pub fn is_confined(path: &Path) -> bool {
+    if path.strip_prefix(HELD).is_ok_and(|rest| {
+        rest.components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    }) {
+        return false;
+    }
     let mut walked = if path.is_absolute() {
         PathBuf::from("/")
     } else {
         std::env::current_dir().unwrap_or_default()
     };
-    walked.starts_with(GUEST_ROOT)
-        || path.components().any(|component| {
-            match component {
-                Component::ParentDir => {
-                    walked.pop();
-                }
-                Component::Normal(name) => walked.push(name),
-                _ => {}
+    let mut ahead: VecDeque<OsString> = path
+        .components()
+        .map(|component| component.as_os_str().to_owned())
+        .collect();
+    let mut links = 0;
+    while !walked.starts_with(GUEST_ROOT) {
+        let Some(name) = ahead.pop_front() else {
+            return false;
+        };
+        match Path::new(&name).components().next() {
+            Some(Component::RootDir) => walked = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                walked.pop();
             }
-            walked.starts_with(GUEST_ROOT)
-        })
+            Some(Component::Normal(_)) => {
+                walked.push(&name);
+                if walked.starts_with(GUEST_ROOT) {
+                    break;
+                }
+                // Only a link can be read as one.
+                if let Ok(target) = std::fs::read_link(&walked) {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        break;
+                    }
+                    walked.pop();
+                    for part in target.components().rev() {
+                        ahead.push_front(part.as_os_str().to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Splits an overlay `lowerdir` value on unescaped `:`. Each entry is the directory it names, with
@@ -248,6 +287,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;
+    use test_utils::skip_if_not_root;
 
     // A temporary directory may itself sit behind a link, which these functions rightly refuse.
     fn base() -> (tempfile::TempDir, PathBuf) {
@@ -367,6 +407,34 @@ mod tests {
         assert!(!is_confined(Path::new(
             "/run/kata/../kata-containers-other"
         )));
+    }
+
+    #[test]
+    fn knows_the_guest_root_behind_a_link() {
+        let (_temp, base) = base();
+        symlink("/run", base.join("absolute")).unwrap();
+        symlink("absolute", base.join("relative")).unwrap();
+        symlink("loop", base.join("loop")).unwrap();
+        for path in [
+            base.join("absolute/kata-containers/a"),
+            base.join("relative/kata-containers"),
+            base.join("loop/a"),
+            PathBuf::from("/proc/self/root/run/kata-containers/a"),
+        ] {
+            assert!(is_confined(&path), "{}", path.display());
+        }
+        assert!(!is_confined(&base.join("absolute/lock")));
+    }
+
+    #[test]
+    fn does_not_count_a_held_name() {
+        skip_if_not_root!();
+        fs::create_dir_all(GUEST_ROOT).unwrap();
+        let guest = tempfile::tempdir_in(GUEST_ROOT).unwrap();
+        let held = existing(&guest.path().canonicalize().unwrap()).unwrap();
+
+        assert!(!is_confined(&held.path()));
+        assert!(!is_confined(&held.path().join("leaf")));
     }
 
     #[test]

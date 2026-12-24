@@ -166,7 +166,10 @@ pub(crate) fn baremount_with_result(
     // Hold what is there and mount by the hold, so that no link the host left or swaps in is
     // followed on the way.
     let held_destination = hold_confined(destination)?;
-    let held_source = if flags.contains(MsFlags::MS_BIND) && !flags.contains(MsFlags::MS_REMOUNT) {
+    // A source that is a path is read by name, whether it is bound or holds a file system.
+    let reads_source = !flags.contains(MsFlags::MS_REMOUNT)
+        && (flags.contains(MsFlags::MS_BIND) || source.is_absolute());
+    let held_source = if reads_source {
         hold_confined(source)?
     } else {
         None
@@ -1186,6 +1189,16 @@ mod tests {
 
         assert!(bind("link", "target").is_err());
         assert!(bind("source", "link").is_err());
+        // Neither is a link taken for the source of a file system.
+        assert!(baremount(
+            &base.join("link"),
+            &base.join("target"),
+            "tmpfs",
+            MsFlags::empty(),
+            "",
+            &logger,
+        )
+        .is_err());
         assert_eq!(std::fs::read_dir(base.join("outside")).unwrap().count(), 0);
 
         bind("source", "target").unwrap();
