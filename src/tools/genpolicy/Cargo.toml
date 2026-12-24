@@ -48,7 +48,7 @@ openssl = { features = ["vendored"], version = "0.10.80" }
 serde_ignored = "0.1.7"
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { features = ["rt-multi-thread"], workspace = true }
+tokio = { features = ["macros", "rt-multi-thread", "time"], workspace = true }
 
 # OCI container specs.
 oci-spec.workspace = true

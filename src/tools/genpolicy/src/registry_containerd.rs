@@ -11,14 +11,14 @@ use crate::registry::{
 };
 use crate::utils::Config;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use containerd_client::{services::v1::GetImageRequest, with_namespace};
 use docker_credential::{CredentialRetrievalError, DockerCredential};
 use hyper_util::rt::TokioIo;
 use k8s_cri::v1::{image_service_client::ImageServiceClient, AuthConfig};
 use log::{debug, info, warn};
 use oci_client::Reference;
-use std::{collections::HashMap, convert::TryFrom, io::Write, path::Path};
+use std::{collections::HashMap, convert::TryFrom, io::Write, path::Path, time::Duration};
 use tokio::{
     io,
     io::{AsyncSeekExt, AsyncWriteExt},
@@ -27,6 +27,31 @@ use tokio::{
 use tonic::transport::{Endpoint, Uri};
 use tonic::Request;
 use tower::service_fn;
+
+/// Bound on establishing the containerd channel only; long RPCs such as
+/// image pulls are not subject to this timeout.
+const CONTAINERD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// UDS connector for tonic 0.14: the service future must yield a
+/// `TokioIo`-wrapped stream and a concrete `std::io::Error`, whose kind is
+/// preserved and whose message names the socket (mirrors
+/// `pod-resources-rs::create_grpc_channel`).
+fn containerd_uds_connector(
+    socket_path: String,
+) -> impl tower::Service<Uri, Response = TokioIo<UnixStream>, Error = std::io::Error> + Clone {
+    service_fn(move |_: Uri| {
+        let socket_path = socket_path.clone();
+        async move {
+            let stream = UnixStream::connect(&socket_path).await.map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("failed to connect to containerd socket {socket_path}: {e}"),
+                )
+            })?;
+            Ok::<_, std::io::Error>(TokioIo::new(stream))
+        }
+    })
+}
 
 impl Container {
     pub async fn new_containerd_pull(
@@ -38,13 +63,25 @@ impl Container {
         info!("Using containerd socket: {:?}", containerd_socket_path);
 
         let ctrd_path = containerd_socket_path.to_string();
-        let containerd_channel = Endpoint::try_from("http://[::]")
-            .unwrap()
-            .connect_with_connector(service_fn(move |_: Uri| {
-                let path = ctrd_path.clone();
-                async move { UnixStream::connect(path).await.map(TokioIo::new) }
-            }))
-            .await?;
+        // Plain-text HTTP/2 over the local UDS (no TLS), as before the
+        // tonic upgrade; the endpoint URI is a placeholder the connector
+        // ignores in favour of the socket path.
+        let endpoint = Endpoint::try_from("http://[::]").with_context(|| {
+            format!("invalid containerd endpoint for socket {containerd_socket_path}")
+        })?;
+        let containerd_channel = tokio::time::timeout(
+            CONTAINERD_CONNECT_TIMEOUT,
+            endpoint.connect_with_connector(containerd_uds_connector(ctrd_path)),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "timed out after {CONTAINERD_CONNECT_TIMEOUT:?} connecting to containerd socket {containerd_socket_path}"
+            )
+        })?
+        .with_context(|| {
+            format!("failed to connect to containerd socket {containerd_socket_path}")
+        })?;
 
         let ctrd_client = containerd_client::Client::from(containerd_channel.clone());
         let k8_cri_image_client = ImageServiceClient::new(containerd_channel);
@@ -412,4 +449,38 @@ async fn create_decompressed_layer_file(
 
     decompressed_file.flush().map_err(|e| anyhow!(e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::Service;
+
+    #[tokio::test]
+    async fn containerd_uds_connector_reports_missing_socket_path() {
+        let missing = "/nonexistent/containerd.sock";
+        let mut connector = containerd_uds_connector(missing.to_string());
+        let err = connector
+            .call(Uri::from_static("http://[::]"))
+            .await
+            .expect_err("connecting to a missing socket must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains(missing),
+            "error should name the socket: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn containerd_uds_connector_connects_to_unix_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("containerd.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let mut connector =
+            containerd_uds_connector(socket_path.to_string_lossy().into_owned());
+        connector
+            .call(Uri::from_static("http://[::]"))
+            .await
+            .expect("connecting to an existing socket must succeed");
+    }
 }
