@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Checks a ledger against the anchors read from other chains, offline.
+//! Checks a ledger against files of anchors, offline.
 //!
 //! ```text
 //! anchor_verify line  <ledger-id> <count> <head>
@@ -10,11 +10,17 @@
 //!
 //! `line` prints the line to write on a chain for a checkpoint. `check` replays the segment, which
 //! holds the ledger's records from the start, and compares it with each file of anchor lines. It
-//! exits 0 if the ledger is anchored, 1 if not and 2 if it could not check. Ids and heads are 64
-//! lowercase hexadecimal digits.
+//! exits 0 if the files' anchors fit the ledger, 1 if not and 2 if it could not check. Ids and
+//! heads are 64 lowercase hexadecimal digits.
+//!
+//! **It reads no chain, so fitting is not being anchored.** Whoever writes the files decides the
+//! answer: anyone who holds the ledger can write lines that fit it and leave out the ones that do
+//! not. The answer means something only as far as the files can be trusted to hold what the chains
+//! hold.
 //!
 //! An anchor line is `yakuza-anchor-v1 <ledger-id> <count> <head>`, written exactly one way. A
-//! file holds one a line, and any other line is an error, not something to pass over. Whoever
+//! file holds one a line, and any other line is an error, not something to pass over. One file
+//! cannot stand for two chains. Whoever
 //! fills a file has to put in every line that the ledger's anchoring key wrote on that chain, and
 //! only those: a line left out can hide a conflict, and one from anyone else can make one.
 //!
@@ -25,7 +31,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::{env, fs, process};
 
@@ -194,7 +200,7 @@ fn word(seen: Seen) -> &'static str {
     }
 }
 
-/// What a check found: a line for each chain, and whether the ledger is anchored.
+/// What a check found: what each chain's file says, and whether the ledger passes.
 struct Report {
     chains: [Seen; 4],
     records: usize,
@@ -216,8 +222,27 @@ fn judge(ledger: &[u8; 32], heads: &[[u8; 32]], lists: [Option<&[Statement]>; 4]
     }
 }
 
-/// `None` if the segment's records do not chain.
+/// Refuses one file given for two chains, by any path to it: it would be one witness counted twice.
+fn distinct(files: &Chains) -> io::Result<()> {
+    let given = [files.solana, files.icp, files.expchain, files.bridge];
+    let mut found = Vec::new();
+    for path in given.into_iter().flatten() {
+        let metadata = fs::metadata(path)?;
+        let file = (metadata.dev(), metadata.ino());
+        if found.contains(&file) {
+            return Err(invalid(format!(
+                "{} is given for two chains",
+                path.display()
+            )));
+        }
+        found.push(file);
+    }
+    Ok(())
+}
+
+/// The report, or the number of the first record that does not chain.
 fn check(ledger: &[u8; 32], segment: &Path, files: &Chains) -> io::Result<Result<Report, usize>> {
+    distinct(files)?;
     let heads = match heads(&read(segment, MAX_SEGMENT)?) {
         Ok(heads) => heads,
         Err(record) => return Ok(Err(record)),
@@ -279,10 +304,16 @@ fn run(arguments: &[OsString]) -> io::Result<u8> {
                 println!("{name}: {}", word(seen));
             }
             if report.anchored() {
-                println!("anchored: {} records", report.records);
+                println!(
+                    "fits: the files' anchors fit {} records (no chain was read)",
+                    report.records
+                );
                 Ok(0)
             } else {
-                println!("refused: {} records are not anchored", report.records);
+                println!(
+                    "refused: the files' anchors do not fit {} records",
+                    report.records
+                );
                 Ok(1)
             }
         }
@@ -447,6 +478,55 @@ mod tests {
             anchors(format!("{written}\n\n{written}").as_bytes()),
             Err(2)
         ));
+    }
+
+    /// A directory for one test, removed when dropped.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let path = env::temp_dir().join(format!("anchor-verify-{name}-{}", process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+
+        fn file(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn one_file_cannot_stand_for_two_chains() {
+        let (segment, heads) = ledger_of(2, 0);
+        let scratch = Scratch::new("twice");
+        let segment = scratch.file("segment", &segment);
+        let text = line(&anchor(&heads, 2));
+        let solana = scratch.file("solana", text.as_bytes());
+        let icp = scratch.file("icp", text.as_bytes());
+        let link = scratch.0.join("link");
+        std::os::unix::fs::symlink(&solana, &link).unwrap();
+        let files = |icp| Chains {
+            solana: Some(solana.as_path()),
+            icp: Some(icp),
+            expchain: None,
+            bridge: None,
+        };
+        // The same lines in two files are what two chains that agree look like.
+        let report = check(&LEDGER, &segment, &files(&icp))
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(report.anchored());
+        assert!(check(&LEDGER, &segment, &files(&solana)).is_err());
+        assert!(check(&LEDGER, &segment, &files(&link)).is_err());
     }
 
     #[test]

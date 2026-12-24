@@ -194,9 +194,15 @@ anchor_verify check <ledger-id> <segment> --solana <file> --icp <file> [--expcha
 ```
 
 `check` replays the segment from the start of the ledger and reads each file of anchor lines. It
-exits 0 if anchored, 1 if not and 2 if it could not check.
+exits 0 if the files' anchors fit the ledger, 1 if not and 2 if it could not check.
 
-- Solana and ICP are both required. Each needs an anchor where the ledger now ends.
+**Fitting is not being anchored.** No chain is read, so whoever writes the files decides the
+answer: a holder of the ledger can write lines that fit a ledger they rewrote and leave out the
+ones that do not. Do not rely on it against the holder until the files come from a step that reads
+the chains and checks who wrote each line.
+
+- Solana and ICP are both required. Each needs an anchor where the ledger now ends, and one file
+  cannot be given for two chains.
 - On every chain, every anchor for the ledger has to fit it, earlier ones too. A ledger that was
   written again or cut short after being anchored is refused, even if its new end was anchored.
 - EXPchain and the zkBridge copy are witnesses: leaving one out changes nothing, and a conflict
