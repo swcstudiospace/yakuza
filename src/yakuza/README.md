@@ -14,6 +14,9 @@ Rattle is a research preview that its authors say is not for production use; see
 | `anchor_verify/` | Checks a ledger segment against files of anchors, offline; parses Solana transactions. |
 | `anchor_solana/` | Writes anchors to Solana devnet and reads back the ones the anchoring key wrote. |
 | `anchor_icp/` | A canister that keeps anchors on the Internet Computer, and the script that writes and reads them. |
+| `admission/` | Decides whether the owner's grants and revocations admit a deploy. |
+| `admission_verify/` | Checks a deploy against files of those statements, offline. |
+| `chainfile/` | Reads the one file per chain that the two offline checkers take. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
@@ -334,6 +337,36 @@ Sepolia 119, BSC testnet 103). Polyhedra's [RPC](https://docs.polyhedra.network/
 On local networks every chain of roadmap Phase 9 is now written and read. On public ones nothing is
 anchored until the owner deploys and sends.
 
+## Admission
+
+The owner says what may run, and can take that back, with statements written on the chains. Each is
+one line:
+
+```text
+yakuza-grant-v1 <authority> <deploy>
+yakuza-revoke-v1 <authority> <deploy>
+```
+
+Both ids are 32 bytes in hexadecimal. The authority is a name the owner chooses, and the deploy is
+a digest of what would run.
+
+```sh
+admission_verify line  grant|revoke <authority> <deploy>
+admission_verify check <authority> <deploy> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]
+```
+
+`check` exits 0 if the files admit the deploy, 1 if not and 2 if it could not check.
+
+- Solana and ICP both have to grant. An owner who cannot write to one of them cannot admit anything.
+- A revocation on any chain given, EXPchain and zkBridge included, refuses the deploy.
+- A revocation is final: the order of lines is ignored, so a later or replayed grant does not undo
+  it. To admit the same thing again the owner uses a new authority.
+- A witness only takes away. It never stands in for a missing grant.
+
+**This is only the rule.** `admission_verify` reads no chain, so whoever writes the files decides
+the answer. Nothing writes these statements to a chain yet, and nothing asks before a sandbox
+starts: no sandbox is blocked by this today. Those are the next parts of roadmap Phase 10.
+
 ## What is proved
 
 `verdict/specs/Lib.antt` and the contracts in `verdict/src/lib.rt` are the claim: `decide` returns
@@ -354,6 +387,11 @@ chain's anchors against the ledger is what the tests say. `anchor_verify/` is I/
 dialect, with tests only, as is its parser of Solana transactions. `anchor_solana/` is a shell
 script with tests only, as is `anchor_icp/`, whose canister is ordinary Rust with unit tests.
 `anchor_evm/` is Solidity and a shell script with tests only.
+
+`admission/` is proved never to panic and to terminate, and `says` and `admitted` to compute the
+rules in `admission/specs/Lib.antt`: any revocation wins, both required chains have to grant, and a
+witness can only refuse. `admission_verify/` and `chainfile/` are I/O in the Rust dialect, with
+tests only.
 
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.

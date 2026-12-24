@@ -1,0 +1,8 @@
+# Its tests are those of the programs that use it.
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "chainfile",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)
