@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio::task;
 use tokio::time::{self, Duration};
 
-use crate::mount::{baremount, held_parent, refuses_links, unmount};
+use crate::mount::{baremount, held_parent, hold_confined, refuses_links, unmount};
 use crate::protocols::agent as protos;
 
 /// The maximum number of file system entries agent will watch for each mount.
@@ -95,11 +95,11 @@ impl Drop for Storage {
 /// Copies a file's content without following a link to either end, where links are refused.
 async fn copy_content(from: &Path, to: &Path, named_to: &Path) -> Result<()> {
     // A source on the shared directory could otherwise name any file of the guest's.
-    let held_from = confine::hold_confined(from)?;
-    let from = confine::name_of(held_from.as_ref(), from);
+    let held_from = hold_confined(from)?;
+    let named_from = confine::name_of(held_from.as_ref(), from);
 
     if !refuses_links(to) {
-        fs::copy(&from, to).await?;
+        fs::copy(&named_from, to).await?;
         return Ok(());
     }
     if fs::symlink_metadata(named_to)
@@ -109,7 +109,7 @@ async fn copy_content(from: &Path, to: &Path, named_to: &Path) -> Result<()> {
         fs::remove_file(named_to).await?;
     }
     let held_to = confine::file(to)?;
-    fs::copy(&from, held_to.path()).await?;
+    fs::copy(&named_from, held_to.path()).await?;
     Ok(())
 }
 

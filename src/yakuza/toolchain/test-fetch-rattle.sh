@@ -57,10 +57,40 @@ fetch "${tmp}/origin" || fail "replacing a linked .rattle failed"
 is_pinned "linked .rattle"
 [[ "$(cat "${tmp}/origin/f.txt")" = dirty ]] || fail "the link's target was touched"
 
-# A source without the pinned commit fails and leaves nothing behind.
+# A hostile system config reached via GIT_CONFIG_SYSTEM runs nothing and changes nothing.
+rm -rf -- "${tmp}/.rattle"
+mkdir -p "${tmp}/evilhooks"
+printf '#!/bin/sh\ntouch %q\n' "${tmp}/ran-system" >"${tmp}/evilhooks/fsmonitor"
+chmod +x "${tmp}/evilhooks/fsmonitor"
+printf '[core]\n\tfsmonitor = %s\n\thooksPath = %s\n' "${tmp}/evilhooks/fsmonitor" "${tmp}/evilhooks" >"${tmp}/evilconfig"
+GIT_CONFIG_SYSTEM="${tmp}/evilconfig" RATTLE_SRC="${tmp}/origin" "${tmp}/toolchain/fetch-rattle.sh" >"${tmp}/out" 2>&1 ||
+	fail "fetch under a hostile system config failed"
+is_pinned "hostile system config"
+[[ ! -e "${tmp}/ran-system" ]] || fail "the system config ran"
+
 git init -q "${tmp}/empty"
+# A verified, clean, pinned checkout is reused without consulting the source at all, so
+# offline/air-gapped builds work and a transient fetch failure cannot destroy it.
+fetch "${tmp}/empty" || fail "a verified .rattle was not reused offline"
+is_pinned "reused .rattle"
+
+# A source without the pinned commit fails and leaves nothing behind.
+rm -rf -- "${tmp}/.rattle"
 if fetch "${tmp}/empty"; then
 	fail "a source without the pinned commit was accepted"
 fi
 [[ ! -e "${tmp}/.rattle" ]] || fail "a failed fetch left .rattle"
+
+# A source that refuses fetching by hash (no allowTip/allowReachableSHA1InWant) still
+# yields the pinned commit via the refs fallback.
+git init -q "${tmp}/origin3"
+git -C "${tmp}/origin3" config uploadpack.allowTipSHA1InWant false
+git -C "${tmp}/origin3" config uploadpack.allowReachableSHA1InWant false
+printf 'pinned\n' >"${tmp}/origin3/f.txt"
+git -C "${tmp}/origin3" add f.txt
+git -C "${tmp}/origin3" commit -q -m pinned
+pinned="$(git -C "${tmp}/origin3" rev-parse HEAD)"
+echo "${pinned}" >"${tmp}/toolchain/RATTLE_COMMIT"
+fetch "${tmp}/origin3" || fail "a hash-refusing source failed"
+is_pinned "hash-refusing source"
 echo "ok: .rattle holds the pinned commit and nothing that was there before"

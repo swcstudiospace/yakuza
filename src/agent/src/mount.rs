@@ -70,6 +70,18 @@ pub(crate) fn refuses_links(path: &Path) -> bool {
     cfg!(feature = "yakuza-verdict") && confine::is_confined(path)
 }
 
+/// Holds what is at `path` where this crate refuses links there. Gated on this crate's
+/// `yakuza-verdict` feature, not on rustjail's `refuse-links`: the agent's decision to refuse
+/// must not silently depend on a feature edge in another crate's manifest. `yakuza-verdict`
+/// also enables `rustjail/refuse-links` (see Cargo.toml), which gates rustjail's own callers.
+pub(crate) fn hold_confined(path: &Path) -> Result<Option<Pinned>> {
+    if refuses_links(path) {
+        Ok(Some(confine::existing(path)?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Names `path` through a hold on its directory where links are refused, so that nothing on the way
 /// to it is followed. `make` creates the directory first. The name lasts as long as the hold.
 pub(crate) fn held_parent(path: &Path, make: bool) -> Result<(Option<Pinned>, PathBuf)> {
@@ -158,12 +170,12 @@ pub(crate) fn baremount_with_result(
 
     // Hold what is there and mount by the hold, so that no link the host left or swaps in is
     // followed on the way.
-    let held_destination = confine::hold_confined(destination)?;
+    let held_destination = hold_confined(destination)?;
     // A source that is a path is read by name, whether it is bound or holds a file system.
     let reads_source = !flags.contains(MsFlags::MS_REMOUNT)
         && (flags.contains(MsFlags::MS_BIND) || source.is_absolute());
     let held_source = if reads_source {
-        confine::hold_confined(source)?
+        hold_confined(source)?
     } else {
         None
     };
