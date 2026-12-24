@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# Writes a ledger's anchors to the anchor contract on EXPchain testnet, has zkBridge copy them to a
+# second testnet, and reads both back.
+#
+#   anchor-evm.sh write <rpc-url> <keystore> <password-file> <contract> <code-sha256> <ledger-id> <count> <head>
+#   anchor-evm.sh relay <rpc-url> <keystore> <password-file> <contract> <code-sha256> <copy-chain> <witness> <ledger-id> <count> <head>
+#   anchor-evm.sh read      <contract> <code-sha256> <writer> <anchors-file> <rpc-url> <rpc-url>...
+#   anchor-evm.sh read-copy <copy-chain> <witness> <code-sha256> <contract> <anchors-file> <rpc-url> <rpc-url>...
+#   anchor-evm.sh hash <artifact>
+#
+# <contract> is the YakuzaAnchor on EXPchain and <witness> the YakuzaWitness that holds its copy.
+# <copy-chain> is sepolia or bsc-testnet. <keystore> is an encrypted key file that `cast wallet`
+# makes. `hash` prints the <code-sha256> of a contract from what `forge build` wrote for it in out/.
+#
+# `write`, `relay` and `read` take these chains only, so no mainnet is ever used. `write` and
+# `relay` spend testnet gas, and `relay` pays zkBridge's fee up to ZKBRIDGE_MAX_FEE_WEI (0.01 of the
+# chain's token unless set).
+#
+# All but `hash` need Foundry's cast, which CAST_BIN names if it is not `cast`, and jq. `write` and
+# `relay` also need anchor_verify, which ANCHOR_VERIFY names. `read` and `read-copy` write the files
+# that `anchor_verify check --expchain` and `--bridge` take. It exits 0 if done and 2 if it could
+# not: a read then leaves the file as it was.
+#
+# What reading trusts. A node's answer carries no proof here, so two nodes or more are asked and
+# must report the same anchors, which holds as long as one of them is honest. Choose nodes run by
+# different parties, none by whoever holds the ledger. Each node must show the code with the hash
+# given, and the settings given: code that has no way to change a setting or take a line out.
+# These are witnesses. The required anchors are on Solana and ICP.
+set -uo pipefail
+umask 077
+
+# zkBridge's contract, at the same address on each testnet, as Polyhedra's documentation gives it.
+# ZKBRIDGE_ADDRESS names another, for a local chain.
+bridge_address="${ZKBRIDGE_ADDRESS:-0xa8a4547Be2eCe6Dde2Dd91b4A5adFe4A043b21C7}"
+max_fee="${ZKBRIDGE_MAX_FEE_WEI:-10000000000000000}"
+# A block that the chain will not take back. EVM_ANCHOR_BLOCK names `safe` or `latest` for a node
+# that does not know the tag.
+block_tag="${EVM_ANCHOR_BLOCK:-finalized}"
+cast="${CAST_BIN:-cast}"
+anchor_line='^yakuza-anchor-v1 [0-9a-f]{64} (0|[1-9][0-9]*) [0-9a-f]{64}$'
+# Nothing from the caller's environment may choose a key, a node or a setting of cast's.
+unset "${!ETH_@}" "${!FOUNDRY_@}" "${!CAST_@}"
+
+# Each chain's own id, and zkBridge's id for it.
+expchain_id=18880
+expchain_zk=131
+
+fail() {
+  echo "anchor-evm: $*" >&2
+  exit 2
+}
+
+# copy_chain <name>: sets the ids of the chain that holds the copy.
+copy_chain() {
+  case "$1" in
+    sepolia) copy_id=11155111 copy_zk=119 ;;
+    bsc-testnet) copy_id=97 copy_zk=103 ;;
+    *) fail "the copy is on sepolia or bsc-testnet" ;;
+  esac
+}
+
+# Refuses a URL that could be read or changed on the way: plain HTTP is for this machine only.
+endpoint() {
+  [[ "$1" =~ ^https://[^[:space:]]+$ ]] ||
+    [[ "$1" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/[^[:space:]]*)?$ ]] ||
+    fail "the RPC URL must be https, or http on this machine"
+}
+
+address() {
+  [[ "$1" =~ ^0x[0-9a-fA-F]{40}$ ]] || fail "$2 is not an address"
+}
+
+code_hash() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]] || fail "the code hash is 64 lowercase hexadecimal digits"
+}
+
+# run <cast arguments>...: cast, away from any configuration file of the caller's.
+run() {
+  (cd -- "${work}" && "${cast}" "$@" --rpc-url "${url}" --rpc-timeout 30)
+}
+
+# The node must answer for this chain.
+chain() {
+  local got
+  got="$(run chain-id)" || fail "could not ask the node which chain it serves"
+  [[ "${got}" == "$1" ]] || fail "the node serves chain ${got}, not $1"
+}
+
+# The SHA-256 of code given in hexadecimal.
+sha256_of() {
+  local digits="${1#0x}"
+  [[ -n "${digits}" && "${digits}" =~ ^[0-9a-fA-F]+$ ]] || return 1
+  printf '%s' "${digits^^}" | basenc --base16 -d | sha256sum | cut -d ' ' -f 1
+}
+
+# call <contract> <signature> <arguments>...: what the contract answers at ${block}, as JSON.
+call() {
+  run call "$@" --block "${block}" --json
+}
+
+# What cast prints is checked whatever it exits with: an empty or unexpected answer is a failure.
+# one <contract> <signature> <arguments>...: an answer of one value.
+one() {
+  local reply
+  reply="$(call "$@")" || return 1
+  jq -ser 'if length == 1 and (.[0] | type) == "array" and (.[0] | length) == 1
+    then .[0][0] | tostring else error("not one value") end' <<<"${reply}"
+}
+
+# Refuses a contract that does not run the code with this hash at ${block}.
+sealed() {
+  local contract="$1" want="$2" code got
+  code="$(run code "${contract}" --block "${block}")" || fail "could not read the contract's code"
+  got="$(sha256_of "${code}")" || fail "there is no contract at ${contract}"
+  [[ "${got}" == "${want}" ]] || fail "the contract at ${contract} does not run the code with that hash"
+}
+
+# setting <contract> <signature> <expected>: the contract must have it at ${block}.
+setting() {
+  local got
+  got="$(one "$1" "$2")" || fail "could not read the contract's $2"
+  [[ "${got,,}" == "${3,,}" ]] || fail "the contract's $2 is ${got}, not $3"
+}
+
+own_file() {
+  local mode
+  [[ -f "$1" && ! -L "$1" && -O "$1" ]] || fail "$2 must be a regular file of your own"
+  mode="$(stat -c %a -- "$1")" || fail "could not look at $2"
+  (((8#${mode} & 8#077) == 0)) || fail "others can reach $2: chmod 600 it"
+}
+
+anchor_line_of() {
+  local line
+  [[ -n "${ANCHOR_VERIFY:-}" && -x "${ANCHOR_VERIFY}" ]] || fail "set ANCHOR_VERIFY to the anchor_verify binary"
+  line="$("${ANCHOR_VERIFY}" line "$1" "$2" "$3")" || fail "that is not an anchor"
+  printf '%s\n' "${line}"
+}
+
+# send <keystore> <password-file> <arguments of cast send>...: sends and waits until it is in a
+# block and succeeded.
+send() {
+  local keystore="$1" password="$2" receipt
+  shift 2
+  receipt="$(run send "$@" --keystore "${keystore}" --password-file "${password}" --json)" || return 1
+  jq -se 'length == 1 and .[0].status == "0x1"' <<<"${receipt}" >/dev/null
+}
+
+holds() {
+  [[ "$(one "$1" 'holds(string)(bool)' "$2")" == true ]]
+}
+
+# prepare_send <rpc-url> <keystore> <password-file> <contract> <code-sha256>
+prepare_send() {
+  url="$1"
+  endpoint "${url}"
+  own_file "$2" "the keystore"
+  own_file "$3" "the password file"
+  address "$4" "the anchor contract"
+  code_hash "$5"
+  chain "${expchain_id}"
+  block=latest
+  sealed "$4" "$5"
+}
+
+write_anchor() {
+  local keystore password contract="$4" line
+  keystore="$(realpath -- "$2")" || fail "there is no keystore"
+  password="$(realpath -- "$3")" || fail "there is no password file"
+  line="$(anchor_line_of "$6" "$7" "$8")" || exit 2
+  prepare_send "$1" "${keystore}" "${password}" "${contract}" "$5"
+  send "${keystore}" "${password}" "${contract}" 'anchor(string)' "${line}" ||
+    fail "could not confirm that the anchor was written: writing it again adds nothing"
+  holds "${contract}" "${line}" || fail "the contract does not hold the anchor that was sent"
+  echo "written to ${contract}: ${line}"
+}
+
+relay_anchor() {
+  local keystore password contract="$4" witness="$7" line fee
+  keystore="$(realpath -- "$2")" || fail "there is no keystore"
+  password="$(realpath -- "$3")" || fail "there is no password file"
+  copy_chain "$6"
+  address "${witness}" "the witness contract"
+  address "${bridge_address}" "zkBridge's address"
+  [[ "${max_fee}" =~ ^(0|[1-9][0-9]{0,17})$ ]] || fail "ZKBRIDGE_MAX_FEE_WEI is a number of wei below 10^18"
+  line="$(anchor_line_of "$8" "$9" "${10}")" || exit 2
+  prepare_send "$1" "${keystore}" "${password}" "${contract}" "$5"
+  setting "${contract}" 'bridge()(address)' "${bridge_address}"
+  holds "${contract}" "${line}" || fail "that anchor has not been written, so there is nothing to copy"
+  fee="$(one "${bridge_address}" 'estimateFee(uint16)(uint256)' "${copy_zk}")" ||
+    fail "could not ask zkBridge its fee"
+  [[ "${fee}" =~ ^(0|[1-9][0-9]*)$ ]] || fail "zkBridge's fee is not a number: ${fee}"
+  ((${#fee} <= 18 && fee <= max_fee)) ||
+    fail "zkBridge asks ${fee} wei, more than the ${max_fee} allowed (ZKBRIDGE_MAX_FEE_WEI)"
+  send "${keystore}" "${password}" "${contract}" 'relay(string,uint16,address)' \
+    "${line}" "${copy_zk}" "${witness}" --value "${fee}" ||
+    fail "could not confirm that the copy was sent: sending it again adds nothing to the copy"
+  echo "sent to zkBridge for ${witness} on $6, for a fee of ${fee} wei: ${line}"
+}
+
+# The machine and port a URL reaches, so that one node is not asked twice and counted as two.
+node_of() {
+  local rest="${1#*://}"
+  rest="${rest%%[/?#]*}"
+  rest="${rest##*@}"
+  if [[ "$1" == https://* ]]; then rest="${rest%:443}"; else rest="${rest%:80}"; fi
+  rest="${rest,,}"
+  printf '%s\n' "${rest%.}"
+}
+
+# lines <contract> <file>: every line that the node reports at ${block}.
+lines() {
+  local contract="$1" file="$2" count start=0 pages=0 reply found held
+  count="$(one "${contract}" 'count()(uint256)')" || fail "could not count the anchors"
+  [[ "${count}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || fail "the number of anchors is not believable: ${count}"
+  : >"${file}"
+  while ((start < count)); do
+    ((pages += 1))
+    ((pages <= 1000)) || fail "the contract's list is too long"
+    reply="$(call "${contract}" 'page(uint256)(string[])' "${start}")" || fail "could not read the anchors"
+    found="$(jq -ser --arg line "${anchor_line}" '
+      if length == 1 and (.[0] | type) == "array" and (.[0] | length) == 1
+         and (.[0][0] | type) == "array" and (.[0][0] | length) > 0
+         and all(.[0][0][]; type == "string" and (contains("\n") | not) and test($line))
+      then .[0][0][] else error("not anchor lines") end' <<<"${reply}")" ||
+      fail "the answer is not a list of anchor lines"
+    printf '%s\n' "${found}" >>"${file}" || fail "could not take the answer in"
+    held="$(wc -l <<<"${found}")" || fail "could not take the answer in"
+    ((start += held))
+  done
+  ((start == count)) || fail "the list and its count do not match"
+}
+
+# read_nodes <chain-id> <contract> <code-sha256> <anchors-file> <signature> <expected>
+# (pairs of settings, ended by --) <rpc-url>...
+read_nodes() {
+  local id="$1" contract="$2" hash="$3" out="$4" node number=0 seen=" " settings=() index
+  shift 4
+  while [[ "$1" != -- ]]; do
+    settings+=("$1" "$2")
+    shift 2
+  done
+  shift
+  (($# >= 2)) || fail "ask two nodes or more"
+  for node in "$@"; do
+    endpoint "${node}"
+    [[ "${seen}" != *" $(node_of "${node}") "* ]] || fail "${node} is a node already named"
+    seen+="$(node_of "${node}") "
+  done
+  case "${block_tag}" in
+    finalized | safe | latest) ;;
+    *) fail "EVM_ANCHOR_BLOCK is finalized, safe or latest" ;;
+  esac
+
+  for url in "$@"; do
+    ((number += 1))
+    chain "${id}"
+    # One block of this node, so that the code, the settings and the lines go together.
+    block="$(run block "${block_tag}" --field number)" || fail "could not ask for the ${block_tag} block"
+    [[ "${block}" =~ ^(0|[1-9][0-9]*)$ ]] || fail "the node's ${block_tag} block has no number"
+    sealed "${contract}" "${hash}"
+    for ((index = 0; index < ${#settings[@]}; index += 2)); do
+      setting "${contract}" "${settings[index]}" "${settings[index + 1]}"
+    done
+    lines "${contract}" "${work}/node-${number}"
+    LC_ALL=C sort -u "${work}/node-${number}" >"${work}/set-${number}" || fail "could not compare"
+    cmp -s "${work}/set-1" "${work}/set-${number}" ||
+      fail "the nodes do not report the same anchors: one of them is behind, hides some or adds some"
+  done
+
+  # Written whole or not at all.
+  partial="$(mktemp -- "${out}.XXXXXX")" || fail "could not write ${out}"
+  cat -- "${work}/node-1" >"${partial}" || fail "could not write ${out}"
+  mv -f -- "${partial}" "${out}" || fail "could not write ${out}"
+  echo "read $(wc -l <"${out}") anchor lines from ${contract}, as ${number} nodes report them"
+}
+
+artifact_hash() {
+  local code
+  code="$(jq -er '.deployedBytecode.object | strings' -- "$1")" || fail "$1 is not a forge artifact"
+  sha256_of "${code}" || fail "$1 has no deployed code"
+}
+
+work="$(mktemp -d)" || fail "could not make a directory to work in"
+partial=
+trap 'rm -rf -- "${work}"; [[ -z "${partial}" ]] || rm -f -- "${partial}"' EXIT
+
+case "${1:-}" in
+  write)
+    [[ $# -eq 9 ]] || fail "write takes a URL, a keystore, its password file, a contract, its code hash, a ledger id, a count and a head"
+    write_anchor "${@:2}"
+    ;;
+  relay)
+    [[ $# -eq 11 ]] || fail "relay takes a URL, a keystore, its password file, a contract, its code hash, the copy's chain, a witness, a ledger id, a count and a head"
+    relay_anchor "${@:2}"
+    ;;
+  read)
+    [[ $# -ge 7 ]] || fail "read takes a contract, its code hash, its writer, a file for the anchors and two nodes or more"
+    address "$2" "the anchor contract"
+    code_hash "$3"
+    address "$4" "the writer"
+    read_nodes "${expchain_id}" "$2" "$3" "$5" 'writer()(address)' "$4" -- "${@:6}"
+    ;;
+  read-copy)
+    [[ $# -ge 8 ]] || fail "read-copy takes the copy's chain, a witness, its code hash, the anchor contract, a file for the anchors and two nodes or more"
+    copy_chain "$2"
+    address "$3" "the witness contract"
+    code_hash "$4"
+    address "$5" "the anchor contract"
+    address "${bridge_address}" "zkBridge's address"
+    read_nodes "${copy_id}" "$3" "$4" "$6" \
+      'bridge()(address)' "${bridge_address}" \
+      'sourceChainId()(uint16)' "${expchain_zk}" \
+      'sourceAnchor()(address)' "$5" -- "${@:7}"
+    ;;
+  hash)
+    [[ $# -eq 2 ]] || fail "hash takes a forge artifact"
+    artifact_hash "$2"
+    ;;
+  *) fail "usage: anchor-evm.sh write|relay|read|read-copy|hash ..." ;;
+esac
