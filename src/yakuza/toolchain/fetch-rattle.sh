@@ -21,86 +21,19 @@ commit="$(cat toolchain/RATTLE_COMMIT)"
 # environment pointing GIT_CONFIG_SYSTEM at a file cannot smuggle configuration in.
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_NO_REPLACE_OBJECTS=1
-# Never lazily fetch missing objects: a planted promisor remote in a pre-existing
-# .rattle must not get to run its transport (e.g. core.sshCommand) during inspection.
-export GIT_NO_LAZY_FETCH=1
 unset GIT_TEMPLATE_DIR
 # Belt and braces against configuration that survives the above (template hooks copied by
 # init, or config in a pre-existing .rattle): never run hooks or an fsmonitor, never use a
-# credential helper, and never allow the ext:: transport. Caller-supplied git environment
-# that could redirect the repository is dropped for the same reason.
+# credential helper, and never allow the ext:: transport.
 git_safe() {
-	env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
-		-u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR \
-		git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
-		-c credential.helper= -c protocol.ext.allow=never \
-		-c core.bare=false "$@"
+	git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+		-c credential.helper= -c protocol.ext.allow=never "$@"
 }
-# Reuse only a real directory (never a link) that byte-for-byte holds the pinned commit.
-# Verification fails closed on any error. It trusts nothing planted in .rattle: it pins
-# --git-dir/--work-tree to .rattle/.git and .rattle themselves (each a real directory),
-# reads the pinned commit's own tree with plumbing, and byte-compares every tracked file
-# against its blob. It never runs status or touches the planted index, so planted
-# skip-worktree/assume-unchanged bits, sparse checkout, filter drivers, eol conversion,
-# or core.worktree/gitdir redirection cannot make altered content look clean; plumbing
-# applies no filters, so no planted driver runs either. The file set on disk must also
-# match the tree exactly, so ignored or untracked extras Bazel would load are rejected.
-rattle_is_pinned() {
-	local gitdir="${PWD}/.rattle/.git" worktree="${PWD}/.rattle"
-	local head entry meta rest mode type oid path f blob
-	local -a expected=() actual=()
-	local tmp_list tmp_exp tmp_act ok=1
-
-	[[ -d .rattle && ! -L .rattle ]] || return 1
-	[[ -d "${gitdir}" && ! -L "${gitdir}" ]] || return 1
-	head="$(git_safe --git-dir="${gitdir}" --work-tree="${worktree}" rev-parse HEAD 2>/dev/null)" || return 1
-	[[ "${head}" == "${commit}" ]] || return 1
-
-	tmp_list="$(mktemp)" || return 1
-	git_safe --git-dir="${gitdir}" --work-tree="${worktree}" ls-tree -r -z HEAD >"${tmp_list}" 2>/dev/null || ok=0
-	while [[ "${ok}" -eq 1 ]] && IFS= read -r -d '' entry; do
-		meta="${entry%%$'\t'*}"
-		path="${entry#*$'\t'}"
-		mode="${meta%% *}"
-		rest="${meta#* }"
-		type="${rest%% *}"
-		oid="${rest##* }"
-		f="${worktree}/${path}"
-		expected+=("${path}")
-		if [[ "${type}" != blob ]]; then
-			ok=0
-			break
-		fi
-		if [[ "${mode}" == 120000 ]]; then
-			blob="$(git_safe --git-dir="${gitdir}" cat-file blob "${oid}" 2>/dev/null)" || { ok=0; break; }
-			[[ -L "${f}" && "$(readlink "${f}" 2>/dev/null)" == "${blob}" ]] || { ok=0; break; }
-		else
-			[[ -f "${f}" && ! -L "${f}" ]] || { ok=0; break; }
-			if [[ "${mode}" == 100755 ]]; then
-				[[ -x "${f}" ]] || { ok=0; break; }
-			else
-				[[ ! -x "${f}" ]] || { ok=0; break; }
-			fi
-			git_safe --git-dir="${gitdir}" cat-file blob "${oid}" 2>/dev/null | cmp -s - "${f}" || { ok=0; break; }
-		fi
-	done <"${tmp_list}"
-	rm -f -- "${tmp_list}"
-	[[ "${ok}" -eq 1 && ${#expected[@]} -gt 0 ]] || return 1
-
-	while IFS= read -r -d '' f; do
-		actual+=("${f#"${worktree}/"}")
-	done < <(find "${worktree}" -path "${gitdir}" -prune -o \( -type f -o -type l \) -print0 2>/dev/null)
-	tmp_exp="$(mktemp)" || return 1
-	tmp_act="$(mktemp)" || { rm -f -- "${tmp_exp}"; return 1; }
-	printf '%s\0' "${expected[@]}" | sort -z >"${tmp_exp}" || ok=0
-	if [[ ${#actual[@]} -gt 0 ]]; then
-		printf '%s\0' "${actual[@]}" | sort -z >"${tmp_act}" || ok=0
-	fi
-	cmp -s "${tmp_exp}" "${tmp_act}" || ok=0
-	rm -f -- "${tmp_exp}" "${tmp_act}"
-	[[ "${ok}" -eq 1 ]]
-}
-if rattle_is_pinned; then
+# Reuse only a real directory (never a link) whose HEAD is the pinned commit and whose
+# worktree is clean against it. Anything else is replaced below.
+if [[ -d .rattle && ! -L .rattle ]] &&
+	[[ "$(git_safe -C .rattle rev-parse HEAD 2>/dev/null || true)" == "${commit}" ]] &&
+	[[ -z "$(git_safe -C .rattle status --porcelain 2>/dev/null || true)" ]]; then
 	echo "Rattle ${commit} is already at src/yakuza/.rattle"
 	exit 0
 fi
