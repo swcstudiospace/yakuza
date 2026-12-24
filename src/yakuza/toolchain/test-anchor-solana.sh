@@ -116,6 +116,7 @@ history() {
 import json, sys
 case, key, ledger = sys.argv[1:4]
 memo = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
+newer = "Memo4c2pN8afCj432Lb7RMVKi9PbQnnW7ewFFaV3oAH"
 def line(count):
     return f"yakuza-anchor-v1 {ledger} {count} {'cd' * 32}"
 def signature(n):
@@ -130,7 +131,10 @@ def transaction(n, text, signer=key, err=None, program=memo):
                     {"pubkey": signer, "signer": True},
                     {"pubkey": key, "signer": signer == key},
                 ],
-                "instructions": [{"programId": program, "parsed": text}],
+                # A node names the memo program's versions that it knows.
+                "instructions": [
+                    {"programId": program, "parsed": text, **({"program": "spl-memo"} if program in (memo, newer) else {})}
+                ],
             },
         },
     }
@@ -140,11 +144,19 @@ transactions = {
     signature(3): transaction(3, "a note of the key's own"),
     signature(4): transaction(4, line(9), err={"InstructionError": [0, "Custom"]}),
     signature(5): transaction(5, line(9), program="11111111111111111111111111111111"),
-    signature(6): transaction(6, line(3)),
+    signature(6): transaction(6, line(3), program=newer),
 }
 def listed(*numbers):
-    return [{"signature": signature(n), "err": transactions.get(signature(n), {}).get("meta", {}).get("err")}
-            for n in numbers]
+    def entry(n):
+        sent = transactions.get(signature(n), {})
+        text = sent.get("transaction", {}).get("message", {}).get("instructions", [{}])[0].get("parsed")
+        is_memo = text is not None and n != 5
+        return {
+            "signature": signature(n),
+            "err": sent.get("meta", {}).get("err"),
+            "memo": f"[{len(text)}] {text}" if is_memo else None,
+        }
+    return [entry(n) for n in numbers]
 # Newest first, in two pages.
 answers = {
     "genesis": "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrBTG",
@@ -159,6 +171,9 @@ elif case == "missing":
     del transactions[signature(1)]
 elif case == "swapped":
     transactions[signature(1)] = transactions[signature(6)]
+elif case == "unreadable":
+    # A memo program that the node lists but does not parse.
+    del transactions[signature(1)]["transaction"]["message"]["instructions"][0]["program"]
 elif case == "two-lines":
     transactions[signature(6)] = transaction(6, line(3) + "\n" + line(4))
 elif case == "looping":
@@ -173,7 +188,7 @@ printf '%s\n' "$(line 1 "$(printf 'cd%.0s' {1..32})")" "$(line 3 "$(printf 'cd%.
 expect 0 "the key's anchors are read" "${anchor}" read "${node}" "${key}" anchors
 same "and only those it wrote and that took effect, oldest first" expected anchors
 
-for case in another-chain mainnet missing swapped two-lines looping; do
+for case in another-chain mainnet missing swapped unreadable two-lines looping; do
   history "${case}"
   echo "as it was" >kept
   expect 2 "${case}: nothing is read" "${anchor}" read "${node}" "${key}" kept

@@ -63,7 +63,9 @@ chain() {
     fail "the node serves the chain ${got}, not the one expected (devnet unless SOLANA_ANCHOR_CHAIN says)"
 }
 
-# The anchor lines of one transaction, if the anchoring key signed it and it took effect.
+# The anchor lines of one transaction, if the anchoring key signed it and it took effect. The node
+# says which instructions are memos, so that every version of the memo program counts. $marked says
+# that the node's list showed the tag in this transaction's memo: then a line must come of it.
 # shellcheck disable=SC2016 # the $ names are jq's
 memos='
   .result
@@ -71,12 +73,12 @@ memos='
   | if .transaction.signatures[0] != $signature then error("another transaction") else . end
   | select(.meta.err == null)
   | select(any(.transaction.message.accountKeys[]; .pubkey == $key and .signer == true))
-  | .transaction.message.instructions[]
-  | select(.programId == "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
-      or .programId == "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo")
-  | .parsed
-  | strings
-  | select(startswith($tag + " "))
+  | [.transaction.message.instructions[]
+      | select(.program == "spl-memo")
+      | .parsed
+      | strings
+      | select(startswith($tag + " "))]
+  | if $marked and length == 0 then error("an anchor memo that cannot be read") else .[] end
   | if contains("\n") then error("an anchor memo of more than one line") else . end
 '
 
@@ -104,7 +106,7 @@ write_anchor() {
 }
 
 read_anchors() {
-  local key="$1" out="$2" before=null page signatures signature transaction pages=0 next
+  local key="$1" out="$2" before=null page signatures signature marked transaction pages=0 next
   base58 "${key}" 32 44 || fail "the anchoring address is not one"
   chain
   : >"${work}/newest-first"
@@ -115,18 +117,21 @@ read_anchors() {
       '[$address, {limit: 1000, commitment: "finalized"}
         + (if $before == null then {} else {before: $before} end)]')")" ||
       fail "could not list the address's transactions"
-    signatures="$(jq -r 'if (.result | type) != "array" then error("not a list")
-      else .result[] | select(.err == null) | .signature end' <<<"${page}")" ||
+    signatures="$(jq -r --arg tag "${tag}" 'if (.result | type) != "array" then error("not a list")
+      else .result[] | select(.err == null)
+        | "\(.signature) \((.memo // "") | contains($tag + " "))" end' <<<"${page}")" ||
       fail "the list of transactions is not one"
     [[ "$(jq '.result | length' <<<"${page}")" != 0 ]] || break
-    for signature in ${signatures}; do
+    while read -r signature marked; do
+      [[ -n "${signature}" ]] || continue
       base58 "${signature}" 64 90 || fail "a signature in the list is not one"
       transaction="$(rpc getTransaction "$(jq -cn --arg signature "${signature}" \
         '[$signature, {encoding: "jsonParsed", commitment: "finalized",
           maxSupportedTransactionVersion: 0}]')")" || fail "could not fetch ${signature}"
-      jq -r --arg key "${key}" --arg signature "${signature}" --arg tag "${tag}" "${memos}" \
-        <<<"${transaction}" >>"${work}/newest-first" || fail "could not take the anchors of ${signature}"
-    done
+      jq -r --arg key "${key}" --arg signature "${signature}" --arg tag "${tag}" \
+        --argjson marked "${marked}" "${memos}" <<<"${transaction}" >>"${work}/newest-first" ||
+        fail "could not take the anchors of ${signature}"
+    done <<<"${signatures}"
     next="$(jq -ce '.result[-1].signature | strings' <<<"${page}")" || fail "the list has no end"
     [[ "${next}" != "${before}" ]] || fail "the node lists the same transactions again"
     before="${next}"
