@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Writes a ledger's anchors to an anchor canister on the Internet Computer, and reads them back.
 #
-#   anchor-icp.sh write <url> <root-key> <canister> <identity> <ledger-id> <count> <head>
+#   anchor-icp.sh write <url> <root-key> <canister> <module-sha256> <identity> <ledger-id> <count> <head>
 #   anchor-icp.sh read  <url> <root-key> <canister> <module-sha256> <anchors-file>
 #
 # <url> is a gateway to the network. <root-key> is that network's: `mainnet`, or its 266
@@ -12,7 +12,7 @@
 # Both need the icp command line, which ICP_BIN names if it is not `icp`, and jq. `write` also
 # needs anchor_verify, which ANCHOR_VERIFY names. `read` writes the file that
 # `anchor_verify check --icp` takes. It exits 0 if done and 2 if it could not: `read` then leaves
-# the file as it was.
+# the file as it was. Neither goes on unless the canister runs that code and has no controller.
 #
 # What reading trusts. Every answer is signed by the subnet that runs the canister and checked
 # against the root key, so the gateway cannot make an anchor up, change one or leave one out. The
@@ -67,21 +67,10 @@ call() {
   jq -er '.response_candid | strings' <<<"${reply}"
 }
 
-write_anchor() {
-  local identity="$1" line answer
-  [[ -n "${ANCHOR_VERIFY:-}" && -x "${ANCHOR_VERIFY}" ]] || fail "set ANCHOR_VERIFY to the anchor_verify binary"
-  [[ "${identity}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "${identity}" != anonymous ]] ||
-    fail "name the icp identity that writes anchors"
-  line="$("${ANCHOR_VERIFY}" line "$2" "$3" "$4")" || fail "that is not an anchor"
-  answer="$(call "${identity}" anchor "(\"${line}\")")" ||
-    fail "could not confirm that the anchor was written: writing it again adds nothing"
-  [[ "${answer}" =~ ^\([0-9_]+\ :\ nat64\)$ ]] || fail "the canister's answer is not a place: ${answer}"
-  echo "written to ${canister}: ${line}"
-}
-
 # Refuses a canister that could be rewritten, or that runs other code.
 sealed() {
   local module="$1" status
+  [[ "${module}" =~ ^[0-9a-f]{64}$ ]] || fail "the module hash is 64 lowercase hexadecimal digits"
   status="$(cd -- "${work}" && "${icp}" canister status "${canister}" --public --json \
     --network "${url}" --root-key "${key}" --identity anonymous)" ||
     fail "could not read the canister's controllers and code"
@@ -91,9 +80,22 @@ sealed() {
     fail "the canister does not run the code with that hash"
 }
 
+write_anchor() {
+  local module="$1" identity="$2" line answer
+  [[ -n "${ANCHOR_VERIFY:-}" && -x "${ANCHOR_VERIFY}" ]] || fail "set ANCHOR_VERIFY to the anchor_verify binary"
+  [[ "${identity}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "${identity}" != anonymous ]] ||
+    fail "name the icp identity that writes anchors"
+  line="$("${ANCHOR_VERIFY}" line "$3" "$4" "$5")" || fail "that is not an anchor"
+  # An anchor in a list that can be emptied is no anchor.
+  sealed "${module}"
+  answer="$(call "${identity}" anchor "(\"${line}\")")" ||
+    fail "could not confirm that the anchor was written: writing it again adds nothing"
+  [[ "${answer}" =~ ^\([0-9_]+\ :\ nat64\)$ ]] || fail "the canister's answer is not a place: ${answer}"
+  echo "written to ${canister}: ${line}"
+}
+
 read_anchors() {
-  local module="$1" out="$2" start=0 pages=0 answer found rest count
-  [[ "${module}" =~ ^[0-9a-f]{64}$ ]] || fail "the module hash is 64 lowercase hexadecimal digits"
+  local module="$1" out="$2" start=0 pages=0 answer found rest count status
   sealed "${module}"
 
   : >"${work}/lines"
@@ -105,7 +107,11 @@ read_anchors() {
     rest="$(sed -E "s/\"${anchor_line}\";?//g; s/vec|[(){},[:space:]]//g" <<<"${answer}")" ||
       fail "could not take the answer in"
     [[ -z "${rest//$'\n'/}" ]] || fail "the answer is not a list of anchor lines"
-    found="$(grep -oE "\"${anchor_line}\"" <<<"${answer}")" || break
+    status=0
+    found="$(grep -oE "\"${anchor_line}\"" <<<"${answer}")" || status=$?
+    # 1 is a page with no lines, the end of the list. Anything above it is a failure.
+    ((status != 1)) || break
+    ((status == 0)) || fail "could not take the answer in"
     tr -d '"' <<<"${found}" >>"${work}/lines" || fail "could not take the answer in"
     count="$(wc -l <<<"${found}")" || fail "could not take the answer in"
     ((start += count))
@@ -124,7 +130,7 @@ trap 'rm -rf -- "${work}"; [[ -z "${partial}" ]] || rm -f -- "${partial}"' EXIT
 
 case "${1:-}" in
   write)
-    [[ $# -eq 8 ]] || fail "write takes a URL, a root key, a canister, an identity, a ledger id, a count and a head"
+    [[ $# -eq 9 ]] || fail "write takes a URL, a root key, a canister, its module hash, an identity, a ledger id, a count and a head"
     network "$2" "$3"
     canister_id "$4"
     write_anchor "${@:5}"

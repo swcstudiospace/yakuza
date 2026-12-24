@@ -113,7 +113,7 @@ canister="$(on canister create --detached --quiet)"
 on canister install "${canister}" --wasm "${wasm}" --args "(principal \"${writer}\")" >/dev/null
 module="$(sha256sum "${wasm}" | cut -d' ' -f1)"
 
-write() { "${anchor}" write "${url}" "${root}" "${canister}" "$@"; }
+write() { "${anchor}" write "${url}" "${root}" "${canister}" "${module}" "$@"; }
 read_into() { "${anchor}" read "${url}" "${root}" "${canister}" "${module}" "$1"; }
 
 segment 5 ledger
@@ -121,6 +121,13 @@ segment 5 rewritten 1
 
 expect 2 "a canister with a controller is not read" read_into anchors
 said "a canister with a controller is not read" "has a controller"
+expect 2 "nor written to" write anchoring "${id}" 3 "$(head_at ledger 3)"
+said "nor written to" "has a controller"
+expect 1 "the canister is not upgraded" \
+  on canister install "${canister}" --wasm "${wasm}" --mode upgrade --args "(principal \"${writer}\")"
+said "the canister is not upgraded" "an anchor canister is not upgraded"
+
+on canister settings update "${canister}" --remove-controller "${writer}" --force >/dev/null
 
 expect 0 "an anchor is written" write anchoring "${id}" 3 "$(head_at ledger 3)"
 expect 0 "and a later one" write anchoring "${id}" 5 "$(head_at ledger 5)"
@@ -128,14 +135,13 @@ expect 0 "writing one again is accepted" write anchoring "${id}" 3 "$(head_at le
 expect 2 "another identity writes nothing" write stranger "${id}" 5 "$(head_at rewritten 5)"
 expect 2 "the anonymous identity is not used to write" write anonymous "${id}" 5 "$(head_at rewritten 5)"
 expect 2 "a count with a leading zero is not written" write anchoring "${id}" 05 "$(head_at ledger 5)"
+expect 2 "nothing is written to a canister with other code" \
+  "${anchor}" write "${url}" "${root}" "${canister}" "$(printf '0%.0s' {1..64})" \
+  anchoring "${id}" 5 "$(head_at rewritten 5)"
+said "nothing is written to a canister with other code" "does not run the code"
 expect 1 "what is not an anchor is refused by the canister itself" \
   on canister call "${canister}" anchor '("not an anchor")'
 said "what is not an anchor is refused by the canister itself" "that is not an anchor line"
-expect 1 "the canister is not upgraded" \
-  on canister install "${canister}" --wasm "${wasm}" --mode upgrade --args "(principal \"${writer}\")"
-said "the canister is not upgraded" "an anchor canister is not upgraded"
-
-on canister settings update "${canister}" --remove-controller "${writer}" --force >/dev/null
 
 expect 0 "with no controller the anchors are read" read_into anchors
 cat out.log

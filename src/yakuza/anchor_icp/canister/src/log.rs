@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 /// The first word of an anchor line, with the format's version.
 const TAG: &str = "yakuza-anchor-v1";
 
+/// The longest anchor line: the tag, two digests, a count of twenty digits and the spaces.
+const LONGEST: usize = TAG.len() + 64 + 20 + 64 + 3;
+
 /// The most anchors kept, which holds a full list under 20 MB.
 const MOST: usize = 100_000;
 
@@ -46,6 +49,9 @@ fn is_count(word: &str) -> bool {
 /// Whether a line is `yakuza-anchor-v1 <ledger-id> <count> <head>`, written the one way that
 /// `anchor_verify` reads.
 fn is_anchor(line: &str) -> bool {
+    if line.len() > LONGEST {
+        return false;
+    }
     let words: Vec<&str> = line.split(' ').collect();
     matches!(words.as_slice(), [tag, ledger, count, head]
         if *tag == TAG && is_digest(ledger) && is_count(count) && is_digest(head))
@@ -132,6 +138,17 @@ mod tests {
             assert_eq!(log.add(bad.clone()), Err(Refusal::NotAnchor), "{bad:?}");
         }
         assert!(log.page(0).is_empty());
+    }
+
+    #[test]
+    fn the_longest_line_is_kept_and_no_longer_one() {
+        let longest = line(u64::MAX);
+        assert_eq!(longest.len(), LONGEST);
+        assert_eq!(Log::default().add(longest.clone()), Ok(0));
+        assert_eq!(
+            Log::default().add(format!("{longest}a")),
+            Err(Refusal::NotAnchor)
+        );
     }
 
     #[test]

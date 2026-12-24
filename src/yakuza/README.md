@@ -245,7 +245,7 @@ nothing has been sent to devnet yet.
 ### Internet Computer
 
 ```sh
-anchor_icp/anchor-icp.sh write <url> <root-key> <canister> <identity> <ledger-id> <count> <head>
+anchor_icp/anchor-icp.sh write <url> <root-key> <canister> <module-sha256> <identity> <ledger-id> <count> <head>
 anchor_icp/anchor-icp.sh read  <url> <root-key> <canister> <module-sha256> <anchors-file>
 ```
 
@@ -253,8 +253,8 @@ An anchor on ICP is a line in an anchor canister (`anchor_icp/canister/`): a lis
 identity named at install adds to and anyone reads, with no way to change or remove a line. It is
 ordinary Rust, since the Rattle compiler does not target WebAssembly. Both of its methods are
 update calls, so the subnet signs every answer, and `read` checks the signature against the
-network's root key. `read` also refuses a canister that has a controller or runs other code than
-the hash given, because a controller could reinstall it and start the list again. It needs the
+network's root key. `write` and `read` both refuse a canister that has a controller or runs other
+code than the hash given, because a controller could reinstall it and start the list again. They need the
 `icp` command line and jq. CI runs both against a local network (`toolchain/test-anchor-icp.sh`);
 no canister has been deployed publicly.
 
@@ -270,7 +270,7 @@ icp canister install <canister> --network ic \
 icp canister settings update <canister> --remove-controller <your-principal> --network ic
 ```
 
-- The last command cannot be undone: after it nobody can change or delete the canister through its
+- Anchors are written only after the last command. It cannot be undone: after it nobody can change or delete the canister through its
   settings. Keep the wasm you deployed, since readers need its SHA-256.
 - The canister pays for every call, and anyone can read it, so keep it topped up with cycles
   (anyone can top it up). One that runs out is in time removed with its list, and reads then fail.
@@ -278,8 +278,9 @@ icp canister settings update <canister> --remove-controller <your-principal> --n
   holder cannot change. `read` trusts the subnet that runs the canister and the network's
   governance, which can change any canister. No single node or gateway can forge an answer.
 
-EXPchain and zkBridge are not written or read yet: that is the rest of roadmap Phase 9. Until
-ICP is, no ledger can pass `check` on anchors that were all read from a chain.
+EXPchain and zkBridge are not written or read yet: that is the rest of roadmap Phase 9. On local
+networks both required chains are now written and read; on public ones nothing is anchored until
+the owner sends to Solana and deploys a canister.
 
 ## What is proved
 
