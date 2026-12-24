@@ -1,0 +1,11 @@
+{
+  "name": "yakuza-anchor-evm-tools",
+  "private": true,
+  "description": "Foundry at the version that CI tests the witness contracts with, pinned by hash in the lock file.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@foundry-rs/anvil-linux-amd64": "1.7.1",
+    "@foundry-rs/cast-linux-amd64": "1.7.1",
+    "@foundry-rs/forge-linux-amd64": "1.7.1"
+  }
+}

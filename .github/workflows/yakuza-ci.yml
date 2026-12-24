@@ -207,9 +207,43 @@ jobs:
           src/yakuza/toolchain/test-anchor-icp.sh "$RUNNER_TEMP/anchor/anchor_verify" \
             src/yakuza/anchor_icp/canister/target/wasm32-unknown-unknown/release/yakuza_anchor_canister.wasm
 
+  evm-witness:
+    name: EXPchain witness on local chains
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      # The binaries themselves, not the launchers that npm links, which exit 0 when the tool fails.
+      # `npm ci` checks each download against the hash in the lock file.
+      - name: Install the pinned Foundry
+        working-directory: src/yakuza/anchor_evm/tools
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          for tool in forge cast anvil; do
+            echo "$PWD/node_modules/@foundry-rs/$tool-linux-amd64/bin" >>"$GITHUB_PATH"
+          done
+      - name: Check the contracts' formatting
+        working-directory: src/yakuza/anchor_evm
+        run: forge fmt --check
+      - name: Write, copy, read and check anchors
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify"
+          src/yakuza/toolchain/test-anchor-evm.sh "$RUNNER_TEMP/anchor/anchor_verify"
+
   gate:
     name: Yakuza CI
-    needs: [build-checks, govulncheck, rattle, ledger-proof, solana-anchor, icp-anchor]
+    needs: [build-checks, govulncheck, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -224,6 +258,7 @@ jobs:
           PROOF: ${{ needs.ledger-proof.result }}
           ANCHOR: ${{ needs.solana-anchor.result }}
           ICP: ${{ needs.icp-anchor.result }}
+          EVM: ${{ needs.evm-witness.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -238,6 +273,7 @@ jobs:
             [[ "$PROOF" == success ]] || fail "The Expander proof of the ledger did not pass: $PROOF"
             [[ "$ANCHOR" == success ]] || fail "The Solana anchor test did not pass: $ANCHOR"
             [[ "$ICP" == success ]] || fail "The ICP anchor test did not pass: $ICP"
+            [[ "$EVM" == success ]] || fail "The EXPchain witness test did not pass: $EVM"
             exit 0
           fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.
