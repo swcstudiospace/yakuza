@@ -446,6 +446,16 @@ async fn refuses_a_container_that_reaches_further_into_the_guest() {
                 .Mounts
                 .push(mount("/c2", "bind", source, &["rbind"]));
         }),
+        ("a user namespace", |r| {
+            let mut namespace = oci::LinuxNamespace::new();
+            namespace.Type = "user".into();
+            linux(r).Namespaces.push(namespace);
+        }),
+        ("storage over another container's directory", |r| {
+            let point = "/run/kata-containers/shared/containers/c2";
+            r.storages
+                .push(storage("ephemeral", "tmpfs", "tmpfs", point));
+        }),
         ("an agent device", |r| r.devices.push(Default::default())),
         ("a mount shared between containers", |r| {
             r.shared_mounts.push(Default::default());

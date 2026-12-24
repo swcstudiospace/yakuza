@@ -194,7 +194,10 @@ is_bind(_, options) if "rbind" in options
 # Where a storage may be mounted.
 mount_place(path) if path in {share_dir, "/run/kata-containers/shared/", shared_memory}
 
-mount_place(path) if entry(path)
+mount_place(path) if {
+	entry(path)
+	not container_dir(path)
+}
 
 mount_place(path) if local_dir(path)
 
@@ -403,6 +406,7 @@ own_namespaces(namespaces) if {
 	has_namespace(namespaces, "ipc")
 	has_namespace(namespaces, "uts")
 	every namespace in namespaces {
+		namespace.Type in {"ipc", "mount", "pid", "uts"}
 		namespace.Path == ""
 	}
 }
