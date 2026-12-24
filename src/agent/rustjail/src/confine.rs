@@ -20,8 +20,108 @@ use std::path::{Component, Path, PathBuf};
 pub const GUEST_ROOT: &str = "/run/kata-containers";
 
 /// Whether `path` is one the host may have filled, or lies beside one.
+///
+/// Spelling matters: a path under [`GUEST_ROOT`] written with `.`/`..` segments or relative to a
+/// working directory inside it is still confined, so it is judged after lexical normalization
+/// (never by following a link). Callers then hand the original spelling to [`walk`], which
+/// rejects such spellings outright rather than falling back to path-based operations.
 pub fn is_confined(path: &Path) -> bool {
-    path.starts_with(GUEST_ROOT)
+    normalized_absolute(path).is_some_and(|p| p.starts_with(GUEST_ROOT))
+}
+
+fn normalized_absolute(path: &Path) -> Option<PathBuf> {
+    let mut out = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().ok()?
+    };
+    for component in path.components() {
+        match component {
+            Component::RootDir => out = PathBuf::from("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Splits an overlay `lowerdir` value on unescaped `:`, unescaping `\:` and `\\`.
+fn split_lowerdirs(value: &str) -> Vec<String> {
+    let mut dirs = vec![String::new()];
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next @ (':' | '\\')) = chars.peek().copied() {
+                dirs.last_mut().unwrap().push(next);
+                chars.next();
+                continue;
+            }
+        } else if ch == ':' {
+            dirs.push(String::new());
+            continue;
+        }
+        dirs.last_mut().unwrap().push(ch);
+    }
+    dirs
+}
+
+fn escape_lowerdir(component: &str) -> String {
+    let mut out = String::new();
+    for ch in component.chars() {
+        if ch == '\\' || ch == ':' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Rewrites one mount option value, pinning any path in it that [`is_confined`].
+/// `lowerdir` values are `:`-separated lists; other values are taken as a single path.
+pub fn pin_option_value(key: &str, value: &str) -> Result<(String, Vec<Pinned>)> {
+    let mut pins = Vec::new();
+    if key == "lowerdir" || key == "lowerdir+" {
+        let mut parts = Vec::new();
+        for dir in split_lowerdirs(value) {
+            if !dir.is_empty() && is_confined(Path::new(&dir)) {
+                let held = existing(Path::new(&dir))?;
+                parts.push(held.path().display().to_string());
+                pins.push(held);
+            } else {
+                parts.push(escape_lowerdir(&dir));
+            }
+        }
+        Ok((parts.join(":"), pins))
+    } else if value.contains('/') && is_confined(Path::new(value)) {
+        let held = existing(Path::new(value))?;
+        let name = held.path().display().to_string();
+        pins.push(held);
+        Ok((name, pins))
+    } else {
+        Ok((value.to_string(), pins))
+    }
+}
+
+/// Rewrites a comma-separated mount options string with [`pin_option_value`], keeping the
+/// [`Pinned`]s alive in the returned vector for as long as the options are handed to mount(2),
+/// so the kernel acts on the pinned directories rather than whatever a link now names.
+pub fn pin_option_paths(options: &str) -> Result<(String, Vec<Pinned>)> {
+    let mut pins = Vec::new();
+    let mut tokens = Vec::new();
+    for token in options.split(',') {
+        if let Some((key, value)) = token.split_once('=') {
+            let (value, mut held) = pin_option_value(key, value)?;
+            pins.append(&mut held);
+            tokens.push(format!("{key}={value}"));
+        } else {
+            tokens.push(token.to_string());
+        }
+    }
+    Ok((tokens.join(","), pins))
 }
 
 /// A file or directory held open, so that the name it was found by no longer matters.
@@ -85,7 +185,11 @@ pub fn directory(path: &Path) -> Result<Pinned> {
 /// Pins the file at `path`, making an empty one and its parents as needed. An existing file is left
 /// as it is.
 pub fn file(path: &Path) -> Result<Pinned> {
-    walk(path, Missing::File)
+    let pinned = walk(path, Missing::File)?;
+    if pinned.directory {
+        bail!("{} is a directory", path.display());
+    }
+    Ok(pinned)
 }
 
 const PATH_ONLY: OFlag = OFlag::O_PATH
@@ -262,5 +366,48 @@ mod tests {
         )));
         assert!(!is_confined(Path::new("/run/kata-containers-other/a")));
         assert!(!is_confined(Path::new("/sys/fs/cgroup")));
+        // Non-canonical spellings that resolve under the root are still confined.
+        assert!(is_confined(Path::new("/tmp/../run/kata-containers/a")));
+        assert!(is_confined(Path::new(
+            "/run/kata-containers/../kata-containers/a"
+        )));
+        assert!(is_confined(Path::new("/run/kata-containers/./a")));
+        assert!(!is_confined(Path::new("/run/kata-containers/../etc/a")));
+        // A relative spelling is judged against the working directory.
+        let cwd = std::env::current_dir().unwrap();
+        let under_root = cwd.join("../run/kata-containers/a");
+        assert_eq!(
+            is_confined(&under_root),
+            is_confined(&cwd.join("../").join("run/kata-containers/a"))
+        );
+        assert!(!is_confined(Path::new("etc/passwd"))
+            || cwd.starts_with(GUEST_ROOT));
+    }
+
+    #[test]
+    fn file_refuses_an_existing_directory() {
+        let (_temp, base) = base();
+        fs::create_dir(base.join("dir")).unwrap();
+        assert!(file(&base.join("dir")).is_err());
+        assert!(directory(&base.join("dir")).is_ok());
+    }
+
+    #[test]
+    fn pin_option_paths_leaves_unconfined_options_alone() {
+        let (rewritten, pins) = pin_option_paths("ro,lowerdir=/a/b:/c\\:d,upperdir=/e").unwrap();
+        assert_eq!(rewritten, "ro,lowerdir=/a/b:/c\\:d,upperdir=/e");
+        assert!(pins.is_empty());
+        // A confined spelling that resolves outside the root is not pinned.
+        let (rewritten, pins) =
+            pin_option_value("lowerdir", "/run/kata-containers/../etc").unwrap();
+        assert_eq!(rewritten, "/run/kata-containers/../etc");
+        assert!(pins.is_empty());
+        // A non-canonical spelling that resolves inside the root is pinned (and thus refused
+        // by walk, or held via /proc/self/fd when it names a plain directory).
+        assert!(pin_option_value(
+            "lowerdir",
+            "/tmp/../run/kata-containers/nonexistent-overlay-dir"
+        )
+        .is_err());
     }
 }

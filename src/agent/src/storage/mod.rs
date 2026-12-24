@@ -550,7 +550,27 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
     let fs_fd = fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)?;
     let mut flags = MsFlags::empty();
 
+    // Pin confined overlay dirs (and the destination) so fsconfig/move_mount act on the holds,
+    // not on names a link in the shared tree may have been swapped onto.
+    let mut pinned_dirs = Vec::new();
+    let mut pinned_options = Vec::new();
     for option in &storage.options {
+        if cfg!(feature = "yakuza-verdict") {
+            if let Some((key, value)) = option.split_once('=') {
+                let (value, mut held) = confine::pin_option_value(key, value)?;
+                pinned_dirs.append(&mut held);
+                pinned_options.push(format!("{key}={value}"));
+                continue;
+            }
+        }
+        pinned_options.push(option.clone());
+    }
+    let held_destination = hold_confined(Path::new(&storage.mount_point))?;
+    let destination = held_destination
+        .as_ref()
+        .map_or_else(|| storage.mount_point.clone(), |h| h.path().display().to_string());
+
+    for option in &pinned_options {
         if let Some(lowerdirs) = option.strip_prefix("lowerdir=") {
             for lowerdir in split_lowerdirs(lowerdirs) {
                 fsconfig_set_string(fs_fd.as_fd(), "lowerdir+", lowerdir)?;
@@ -596,9 +616,10 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
         mount_fd.as_fd(),
         "",
         CWD,
-        storage.mount_point.as_str(),
+        destination.as_str(),
         MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
     )?;
+    drop(pinned_dirs);
     Ok(())
 }
 
@@ -802,6 +823,10 @@ pub fn recursive_ownership_change(
         }
     }
 
+    // A link swapped in for a directory during the walk must not be followed by the chown below.
+    if path.is_symlink() {
+        return Ok(());
+    }
     change_ownership(path, uid, gid, read_only)
 }
 
@@ -811,6 +836,11 @@ fn change_ownership(
     gid: Option<Gid>,
     read_only: bool,
 ) -> Result<()> {
+    // Recheck immediately before chown/chmod: never apply ownership/mode through a link.
+    // A held path (/proc/self/fd/…) is a magic link to the pinned inode, not a swapped-in link.
+    if path.is_symlink() && !path.starts_with("/proc/self/fd") {
+        return Ok(());
+    }
     let mut mask = if read_only { RO_MASK } else { RW_MASK };
     if path.is_dir() {
         mask |= EXEC_MASK;

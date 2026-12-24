@@ -146,13 +146,20 @@ pub(crate) fn baremount_with_result(
     };
     let source_name = held_source.as_ref().map(Pinned::path);
     let destination_name = held_destination.as_ref().map(Pinned::path);
+    // Overlay dirs (lowerdir=/upperdir=/workdir=) travel in the options string and the kernel
+    // would resolve them by name; pin confined ones and hand mount(2) the holds instead.
+    let (pinned_options, _pinned_option_dirs) = if cfg!(feature = "yakuza-verdict") {
+        confine::pin_option_paths(options)?
+    } else {
+        (options.to_string(), Vec::new())
+    };
 
     nix::mount::mount(
         Some(source_name.as_deref().unwrap_or(source)),
         destination_name.as_deref().unwrap_or(destination),
         Some(fs_type),
         flags,
-        Some(options),
+        Some(pinned_options.as_str()),
     )
     .map_err(|e| {
         anyhow!(

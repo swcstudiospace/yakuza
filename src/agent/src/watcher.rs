@@ -131,7 +131,12 @@ async fn copy_content(from: &Path, to: &Path, named_to: &Path) -> Result<()> {
 }
 
 async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
-    let metadata = fs::symlink_metadata(&from).await?;
+    // Pin the source's parent where links are refused, and name the source through that hold:
+    // a link planted in a parent component must not import a link (or its metadata) from
+    // outside the shared source tree. The leaf itself may still be a symlink to copy as one.
+    let (held_from, named_from) = held_parent(from.as_ref(), false)?;
+    let _held_from = &held_from;
+    let metadata = fs::symlink_metadata(&named_from).await?;
     let (_held, named_to) = held_parent(to.as_ref(), true)?;
     if metadata.file_type().is_symlink() {
         // if source is a symlink, create new symlink with same link source. If
@@ -139,7 +144,7 @@ async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
         if fs::symlink_metadata(&named_to).await.is_ok() {
             fs::remove_file(&named_to).await?;
         }
-        fs::symlink(fs::read_link(&from).await?, &named_to).await?;
+        fs::symlink(fs::read_link(&named_from).await?, &named_to).await?;
     } else {
         copy_content(from.as_ref(), to.as_ref(), &named_to).await?;
     }

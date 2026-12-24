@@ -938,12 +938,19 @@ fn mount_from(
     }
 
     let held_dest = hold_confined(&dest)?;
+    // Path-valued options (e.g. overlay lowerdir=/upperdir=/workdir=) are resolved by the
+    // kernel by name; pin confined ones so a swapped-in link is not followed.
+    let (pinned_data, _pinned_option_dirs) = if cfg!(feature = "refuse-links") {
+        confine::pin_option_paths(&d)?
+    } else {
+        (d.clone(), Vec::<confine::Pinned>::new())
+    };
     mount(
         Some(src.as_str()),
         mount_name(&held_dest, &dest).as_str(),
         Some(mount_typ.as_str()),
         flags,
-        Some(d.as_str()).filter(|s| !s.is_empty()),
+        Some(pinned_data.as_str()).filter(|s| !s.is_empty()),
     )
     .inspect_err(|e| log_child!(cfd_log, "mount error: {:?}", e))?;
 
