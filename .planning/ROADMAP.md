@@ -109,8 +109,8 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   2. An Expander proof of a ledger segment verifies, and fails for a changed segment
 **Plans**: 3
 - [x] 07-01: Chain core in Rattle and an offline verifier
-- [ ] 07-02: `verdictd` records each decision and gives out the checkpoint
-- [ ] 07-03: An Expander proof of a segment, with Expander as a separate program
+- [x] 07-02: `verdictd` records each decision and gives out the checkpoint
+- [x] 07-03: An Expander proof of a segment, with Expander as a separate program
 
 #### Phase 8: Signed, measured guest images
 **Goal**: Only the expected guest boots

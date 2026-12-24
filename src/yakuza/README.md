@@ -9,6 +9,7 @@ Rattle is a research preview that its authors say is not for production use; see
 | `verdictd/` | Serves that decision to the process that starts it. |
 | `ledger/` | Chains a record of each action and its verdict, so that a change shows. |
 | `ledger_verify/` | Checks a ledger segment against a checkpoint, offline. |
+| `ledger_proof/` | Proves with Expander that a segment leads from one checkpoint to another. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
@@ -132,9 +133,52 @@ error, which is the agent's. The checkpoint has to come from somewhere that the 
 segment can't write: whoever can write both can write a new chain that verifies. A line that was
 collected outside the guest before the guest was tampered with is such a place against someone who
 is root inside the guest, though not against the host that collected it; the ledger file and
-anything read back from the guest afterwards are not. Nothing collects those lines yet, checkpoints
-are not signed or anchored, and there is no Expander proof of a segment. Those are the rest of
-roadmap Phases 7 and 9.
+anything read back from the guest afterwards are not. Nothing collects those lines yet, and checkpoints
+are not signed or anchored. That is roadmap Phase 9.
+
+## The Expander proof
+
+A proof says that there are records leading from one checkpoint to another, so someone who has the
+two checkpoints and the proof can check that without the records.
+
+```sh
+toolchain/build-expander.sh /path/to/expander     # needs git, rustup, libopenmpi-dev and AVX2
+bazel build //ledger_proof
+export LEDGER_PROOF="$PWD/bazel-bin/ledger_proof/ledger_proof"
+export EXPANDER_EXEC=/path/to/expander/target/release/expander-exec
+
+ledger_proof/ledger-proof.sh prove  <segment> <from-count> <from-head> <count> <head> <proof>
+ledger_proof/ledger-proof.sh verify <proof> <from-count> <from-head> <count> <head>
+```
+
+The segment holds just the records between the two checkpoints. It exits 0 if the proof was made
+or accepted, 1 if the segment does not hold or the proof is refused and 2 if it could not tell.
+`toolchain/test-ledger-proof.sh` proves segments and checks that a changed record, another
+checkpoint and a damaged proof are all refused; CI runs it.
+
+[Expander](https://github.com/PolyhedraZK/Expander) is Polyhedra Network's prover (AGPL-3.0). It
+runs as a separate program, built from the commit in `toolchain/EXPANDER_COMMIT`; Yakuza contains
+none of its code. `ledger_proof` writes Expander's circuit and witness files itself. The circuit
+is over GF(2) and one layer deep: every SHA-256 value in between is an input, each tied down by a
+constraint of degree two, about 31,000 inputs a record.
+
+What to know before relying on it:
+
+- **Expander's own `verify` is not enough.** It checks a proof against the output the proof claims
+  and does not require that output to be zero, so it accepts a proof of a segment that fails.
+  `ledger_proof claim` makes that check, and the CI test shows both halves. Verify with
+  `ledger-proof.sh`, never with `expander-exec` alone.
+- **It reads a setup file from `/tmp`.** Expander loads `/tmp/kzg_srs_<n>.bin` if it exists, and
+  whoever writes it chooses what proofs are checked against. The script counts a run only if the
+  file was the caller's alone throughout.
+- **What a verification trusts** is the two programs, the script and the checkpoints, not the
+  segment or the proof. That the circuit says what a ledger is comes from its tests, not from a
+  proof about the code. Expander's soundness is its authors' claim; we have not reviewed it.
+- **The proof does not save space yet.** It is 1.7 to 3.6 MB, far more than the 43 bytes a record of
+  the segments it covers. It is not zero-knowledge either: treat it as revealing the records.
+- **Size and cost.** A proof covers 1 to 128 records. At 128, proving took 7 seconds and 4.2 GB of
+  memory, and verifying 3 seconds and 2.7 GB, on four cores with AVX-512. Longer stretches are
+  proved in pieces: each proof names its two checkpoints, so pieces that meet link up.
 
 ## What is proved
 
