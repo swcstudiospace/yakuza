@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Checks the anchor canister and anchor-icp.sh against a network on this machine: PocketIC, which
+# icp-cli runs. It has its own identities and settings, and touches none of the user's.
+#
+# Usage: test-anchor-icp.sh <anchor_verify> <canister wasm>
+#
+# Needs icp (ICP_BIN names it otherwise), jq and python3. ICP_LAUNCHER_VERSION pins the network
+# launcher that icp-cli downloads and runs.
+set -euo pipefail
+
+if [[ $# -ne 2 ]]; then
+  echo "usage: $0 <anchor_verify> <canister-wasm>" >&2
+  exit 2
+fi
+ANCHOR_VERIFY="$(realpath "$1")"
+export ANCHOR_VERIFY
+wasm="$(realpath "$2")"
+anchor="$(realpath "$(dirname "$0")/../anchor_icp/anchor-icp.sh")"
+icp="$(command -v "${ICP_BIN:-icp}")" || { echo "icp is not installed" >&2; exit 2; }
+export ICP_BIN="${icp}"
+work="$(mktemp -d)"
+export ICP_HOME="${work}/home"
+cleanup() {
+  [[ ! -d "${work}/project" ]] ||
+    (cd "${work}/project" && "${icp}" network stop local >/dev/null 2>&1) || true
+  rm -rf -- "${work}"
+}
+trap cleanup EXIT
+mkdir -p "${work}/project" "${ICP_HOME}"
+cd "${work}"
+
+# expect <status> <what> <command...>
+expect() {
+  local want="$1" what="$2" got=0
+  shift 2
+  "$@" >out.log 2>&1 || got=$?
+  if [[ "${got}" != "${want}" ]]; then
+    echo "FAIL: ${what}: exit ${got}, not ${want}" >&2
+    cat out.log >&2
+    exit 1
+  fi
+  echo "ok: ${what}"
+}
+
+# said <what> <text>: the last command failed for this reason and no other.
+said() {
+  if ! grep -qF -- "$2" out.log; then
+    echo "FAIL: $1: it did not say '$2'" >&2
+    cat out.log >&2
+    exit 1
+  fi
+}
+
+# same <what> <expected> <got>
+same() {
+  if ! diff -u "$2" "$3" >&2; then
+    echo "FAIL: $1" >&2
+    exit 1
+  fi
+  echo "ok: $1"
+}
+
+id="$(printf 'ab%.0s' {1..32})"
+
+# segment <records> <file> [<changed record>]: writes a segment from the start of a ledger, with its
+# head after each number of records in <file>.heads. A changed record is chained like the others.
+segment() {
+  python3 -I - "$@" <<'PY'
+import hashlib, sys
+count, path = int(sys.argv[1]), sys.argv[2]
+changed = int(sys.argv[3]) if len(sys.argv) > 3 else -1
+head, out, heads = bytes(32), b"", [bytes(32).hex()]
+for number in range(count):
+    verdict = (number % 2) ^ (number == changed)
+    record = number.to_bytes(8, "big") + head + (number % 41).to_bytes(2, "big") + bytes([verdict])
+    out += record
+    head = hashlib.sha256(record).digest()
+    heads.append(head.hex())
+open(path, "wb").write(out)
+open(path + ".heads", "w").write("".join(h + "\n" for h in heads))
+PY
+}
+head_at() {
+  sed -n "$(($2 + 1))p" "$1.heads"
+}
+line() {
+  echo "yakuza-anchor-v1 ${id} $1 $2"
+}
+
+"${icp}" settings telemetry false >/dev/null
+"${icp}" settings update-check false >/dev/null 2>&1 || true
+for name in anchoring stranger; do
+  # The seed phrase it prints is of a key that lives only as long as this test.
+  "${icp}" identity new "${name}" --storage plaintext >/dev/null 2>&1
+done
+writer="$("${icp}" identity principal --identity anchoring)"
+
+{
+  printf 'networks:\n  - name: local\n    mode: managed\n'
+  [[ -z "${ICP_LAUNCHER_VERSION:-}" ]] || printf '    version: "%s"\n' "${ICP_LAUNCHER_VERSION}"
+  printf '    gateway:\n      bind: 127.0.0.1\n      port: 0\n'
+} >project/icp.yaml
+cd project
+"${icp}" network start --background local >"${work}/network.log" 2>&1 ||
+  { echo "FAIL: the local network did not start" >&2; cat "${work}/network.log" >&2; exit 1; }
+status="$("${icp}" network status local --json)"
+url="$(jq -er '.api_url | strings | rtrimstr("/")' <<<"${status}")"
+root="$(jq -er '.root_key | strings' <<<"${status}")"
+cd "${work}"
+
+on() { "${icp}" "$@" --network "${url}" --root-key "${root}" --identity anchoring; }
+canister="$(on canister create --detached --quiet)"
+on canister install "${canister}" --wasm "${wasm}" --args "(principal \"${writer}\")" >/dev/null
+module="$(sha256sum "${wasm}" | cut -d' ' -f1)"
+
+write() { "${anchor}" write "${url}" "${root}" "${canister}" "$@"; }
+read_into() { "${anchor}" read "${url}" "${root}" "${canister}" "${module}" "$1"; }
+
+segment 5 ledger
+segment 5 rewritten 1
+
+expect 2 "a canister with a controller is not read" read_into anchors
+said "a canister with a controller is not read" "has a controller"
+
+expect 0 "an anchor is written" write anchoring "${id}" 3 "$(head_at ledger 3)"
+expect 0 "and a later one" write anchoring "${id}" 5 "$(head_at ledger 5)"
+expect 0 "writing one again is accepted" write anchoring "${id}" 3 "$(head_at ledger 3)"
+expect 2 "another identity writes nothing" write stranger "${id}" 5 "$(head_at rewritten 5)"
+expect 2 "the anonymous identity is not used to write" write anonymous "${id}" 5 "$(head_at rewritten 5)"
+expect 2 "a count with a leading zero is not written" write anchoring "${id}" 05 "$(head_at ledger 5)"
+expect 1 "what is not an anchor is refused by the canister itself" \
+  on canister call "${canister}" anchor '("not an anchor")'
+said "what is not an anchor is refused by the canister itself" "that is not an anchor line"
+expect 1 "the canister is not upgraded" \
+  on canister install "${canister}" --wasm "${wasm}" --mode upgrade --args "(principal \"${writer}\")"
+said "the canister is not upgraded" "an anchor canister is not upgraded"
+
+on canister settings update "${canister}" --remove-controller "${writer}" --force >/dev/null
+
+expect 0 "with no controller the anchors are read" read_into anchors
+cat out.log
+printf '%s\n' "$(line 3 "$(head_at ledger 3)")" "$(line 5 "$(head_at ledger 5)")" >expected
+same "exactly what the anchoring identity wrote, once each and in order" expected anchors
+expect 1 "no one can reinstall it" \
+  on canister install "${canister}" --wasm "${wasm}" --mode reinstall --args "(principal \"${writer}\")"
+
+# Until both chains are read in one place, a copy stands in for the other.
+cp anchors other
+expect 0 "the ledger fits what was read" "${ANCHOR_VERIFY}" check "${id}" ledger --solana other --icp anchors
+expect 1 "a rewritten ledger does not" "${ANCHOR_VERIFY}" check "${id}" rewritten --solana other --icp anchors
+
+echo "as it was" >kept
+expect 0 "the root key can be fetched from a network on this machine" \
+  "${anchor}" read "${url}" fetch "${canister}" "${module}" fetched
+same "and reads the same" expected fetched
+expect 2 "another root key is refused" \
+  "${anchor}" read "${url}" "${root:0:260}000000" "${canister}" "${module}" kept
+expect 2 "other code is refused" \
+  "${anchor}" read "${url}" "${root}" "${canister}" "$(printf '0%.0s' {1..64})" kept
+said "other code is refused" "does not run the code"
+expect 2 "a canister that is not there is refused" \
+  "${anchor}" read "${url}" "${root}" aaaaa-bbbbb-ccccc-ddddd-cai "${module}" kept
+expect 2 "a fetched root key is refused for another machine" \
+  "${anchor}" read https://icp-api.io fetch "${canister}" "${module}" kept
+said "a fetched root key is refused for another machine" "only for a network on this machine"
+expect 2 "plain HTTP to another machine is refused" \
+  "${anchor}" read http://192.0.2.1:4943 "${root}" "${canister}" "${module}" kept
+expect 2 "a URL that only starts like this machine" \
+  "${anchor}" read http://127.0.0.1.example:1 fetch "${canister}" "${module}" kept
+expect 2 "what is not a canister id is refused" \
+  "${anchor}" read "${url}" "${root}" "--help" "${module}" kept
+same "no refused read touched the file" <(echo "as it was") kept
