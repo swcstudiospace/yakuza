@@ -826,7 +826,10 @@ fn mount_from(
         .to_string();
 
     let mount_source = m.source().as_ref().unwrap().display().to_string();
-    let held_source = if mount_typ == "bind" {
+    // The kernel binds whenever the flag says so, whatever the type is called.
+    let is_bind = mount_typ == "bind"
+        || (flags.contains(MsFlags::MS_BIND) && !flags.contains(MsFlags::MS_REMOUNT));
+    let held_source = if is_bind {
         hold_confined(&mount_source)?
     } else {
         None
@@ -837,14 +840,22 @@ fn mount_from(
         // Make the mount point here: the calls below would follow a link put at `dest` since it
         // was resolved.
         let target = Path::new(&dest);
-        if mount_typ == "bind" {
-            let source = mount_name(&held_source, &mount_source);
-            if Path::new(&source).is_dir() {
+        if is_bind {
+            // A source that is missing fails here, before anything is made for it.
+            let (source, is_dir) = match &held_source {
+                Some(held) => (held.path(), held.is_dir()),
+                None => {
+                    let source = fs::canonicalize(&mount_source)?;
+                    let is_dir = source.is_dir();
+                    (source, is_dir)
+                }
+            };
+            if is_dir {
                 confine::directory(target)?;
             } else {
                 confine::file(target)?;
             }
-            source
+            source.display().to_string()
         } else {
             confine::directory(target)?;
             if mount_typ == "cgroup2" {
@@ -2087,5 +2098,43 @@ mod tests {
         let linked = bind(base.join("link"));
         assert!(mount_from(-1, &linked, &rootfs, MsFlags::MS_BIND, "", "").is_err());
         assert!(take_mount_calls().is_empty());
+    }
+
+    #[cfg(feature = "refuse-links")]
+    #[test]
+    fn mount_from_holds_the_source_of_a_bind_under_any_type() {
+        skip_if_not_root!();
+
+        fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("mount-typed-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["source", "rootfs"] {
+            fs::create_dir(base.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("source"), base.join("link")).unwrap();
+        let rootfs = base.join("rootfs").display().to_string();
+        let tmpfs = |source: &str| {
+            let mut mount = oci::Mount::default();
+            mount.set_source(Some(base.join(source)));
+            mount.set_typ(Some("tmpfs".into()));
+            mount.set_destination(PathBuf::from("/data"));
+            mount
+        };
+        let run = |source: &str| mount_from(-1, &tmpfs(source), &rootfs, MsFlags::MS_BIND, "", "");
+
+        take_mount_calls();
+        assert!(run("link").is_err());
+        assert!(take_mount_calls().is_empty());
+
+        run("source").unwrap();
+        let calls = take_mount_calls();
+        assert!(calls[0]
+            .source
+            .as_deref()
+            .unwrap()
+            .starts_with("/proc/self/fd/"));
     }
 }

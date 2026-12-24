@@ -8,11 +8,11 @@ use std::fmt::Debug;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use kata_sys_util::mount::{get_linux_mount_info, parse_mount_options};
-use nix::mount::MsFlags;
+use nix::mount::{MntFlags, MsFlags};
 use regex::Regex;
 use rustjail::confine::{self, Pinned};
 use slog::Logger;
@@ -75,6 +75,33 @@ pub(crate) fn hold_confined(path: &Path) -> Result<Option<Pinned>> {
     refuses_links(path)
         .then(|| confine::existing(path))
         .transpose()
+}
+
+/// Names `path` through a hold on its directory where links are refused, so that nothing on the way
+/// to it is followed. `make` creates the directory first. The name lasts as long as the hold.
+pub(crate) fn held_parent(path: &Path, make: bool) -> Result<(Option<Pinned>, PathBuf)> {
+    if !refuses_links(path) {
+        return Ok((None, path.to_path_buf()));
+    }
+    let parent = path.parent().context("path has no parent")?;
+    let name = path.file_name().context("path has no name")?;
+    let held = if make {
+        confine::directory(parent)?
+    } else {
+        confine::existing(parent)?
+    };
+    let named = held.path().join(name);
+    Ok((Some(held), named))
+}
+
+/// Unmounts what is at `path`. Where links are refused, none is followed to it.
+pub(crate) fn unmount(path: &Path, mut flags: MntFlags) -> Result<()> {
+    let (_held, named) = held_parent(path, false)?;
+    if refuses_links(path) {
+        flags |= MntFlags::UMOUNT_NOFOLLOW;
+    }
+    nix::mount::umount2(&named, flags)?;
+    Ok(())
 }
 
 #[instrument]
@@ -362,7 +389,8 @@ pub fn cgroups_mount(logger: &Logger, unified_cgroup_hierarchy: bool) -> Result<
 #[instrument]
 pub fn remove_mounts<P: AsRef<str> + std::fmt::Debug>(mounts: &[P]) -> Result<()> {
     for m in mounts.iter() {
-        nix::mount::umount(m.as_ref()).context(format!("failed to umount {:?}", m.as_ref()))?;
+        unmount(Path::new(m.as_ref()), MntFlags::empty())
+            .context(format!("failed to umount {:?}", m.as_ref()))?;
     }
     Ok(())
 }
@@ -1162,7 +1190,14 @@ mod tests {
 
         bind("source", "target").unwrap();
         let mounted = std::fs::read_to_string(base.join("target/file"));
-        nix::mount::umount(&base.join("target")).unwrap();
+        unmount(&base.join("target"), MntFlags::empty()).unwrap();
+        assert_eq!(mounted.unwrap(), "content");
+
+        // A single file binds the same way.
+        std::fs::write(base.join("one"), "").unwrap();
+        bind("source/file", "one").unwrap();
+        let mounted = std::fs::read_to_string(base.join("one"));
+        unmount(&base.join("one"), MntFlags::empty()).unwrap();
         assert_eq!(mounted.unwrap(), "content");
     }
 }

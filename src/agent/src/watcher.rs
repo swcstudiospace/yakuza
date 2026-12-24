@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio::task;
 use tokio::time::{self, Duration};
 
-use crate::mount::{baremount, hold_confined, refuses_links};
+use crate::mount::{baremount, held_parent, hold_confined, refuses_links};
 use crate::protocols::agent as protos;
 
 /// The maximum number of file system entries agent will watch for each mount.
@@ -89,24 +89,6 @@ impl Drop for Storage {
     }
 }
 
-/// The watched copy lies where containers can write, so a link may have been put anywhere on the way
-/// to `path`. Where links are refused, holds the directory `path` is in and names `path` through
-/// that hold; `make` creates the directory first.
-fn held_parent(path: &Path, make: bool) -> Result<(Option<Pinned>, PathBuf)> {
-    if !refuses_links(path) {
-        return Ok((None, path.to_path_buf()));
-    }
-    let parent = path.parent().context("path has no parent")?;
-    let name = path.file_name().context("path has no name")?;
-    let held = if make {
-        confine::directory(parent)?
-    } else {
-        confine::existing(parent)?
-    };
-    let named = held.path().join(name);
-    Ok((Some(held), named))
-}
-
 /// Copies a file's content without following a link to either end, where links are refused.
 async fn copy_content(from: &Path, to: &Path, named_to: &Path) -> Result<()> {
     // A source on the shared directory could otherwise name any file of the guest's.
@@ -131,9 +113,9 @@ async fn copy_content(from: &Path, to: &Path, named_to: &Path) -> Result<()> {
 }
 
 async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
-    // Pin the source's parent where links are refused, and name the source through that hold:
-    // a link planted in a parent component must not import a link (or its metadata) from
-    // outside the shared source tree. The leaf itself may still be a symlink to copy as one.
+    // Where links are refused, both ends are named through a hold on their directory: the host
+    // fills the source and containers can write the watched copy. The source itself may be a link,
+    // which is copied as one.
     let (_held_from, named_from) = held_parent(from.as_ref(), false)?;
     let metadata = fs::symlink_metadata(&named_from).await?;
     let (_held, named_to) = held_parent(to.as_ref(), true)?;

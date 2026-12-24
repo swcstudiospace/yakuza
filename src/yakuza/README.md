@@ -92,10 +92,9 @@ For a stricter or looser image, give the builder your own `AGENT_POLICY_FILE`, a
 
 With a file system shared over virtio-fs, the host controls what is in the shared directory, links
 included, and the path rules can't see through them. A gated agent therefore walks each path under
-`/run/kata-containers` itself before it mounts from it or onto it, copies to or from it, or changes
-its owner or mode: a link anywhere on the way fails the request. What the host can still do there is
-change the contents of what it shares. Clean up also still unmounts, and removes empty directories,
-by name.
+`/run/kata-containers` itself before it mounts from it or onto it, copies to or from it, changes
+its owner or mode, or unmounts and removes it: a link anywhere on the way fails the request. What
+the host can still do there is change the contents of what it shares.
 
 ## What is proved
 

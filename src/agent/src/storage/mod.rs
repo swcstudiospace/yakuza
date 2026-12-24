@@ -16,7 +16,7 @@ use kata_sys_util::mount::{
     create_mount_destination, parse_mount_flags, parse_mount_options, Error as MountError,
 };
 use kata_types::mount::{StorageDevice, StorageHandlerManager, KATA_SHAREDFS_GUEST_PREMOUNT_TAG};
-use nix::mount::MsFlags;
+use nix::mount::{MntFlags, MsFlags};
 use nix::unistd::{Gid, Uid};
 use protocols::agent::Storage;
 use protocols::types::FSGroupChangePolicy;
@@ -39,7 +39,8 @@ use self::image_pull_handler::ImagePullHandler;
 use self::local_handler::LocalHandler;
 use self::multi_layer_erofs::{handle_multi_layer_erofs_group, is_multi_layer_storage};
 use crate::mount::{
-    baremount_with_result, hold_confined, is_mounted, refuses_links, remove_mounts, MountResult,
+    baremount_with_result, held_parent, hold_confined, is_mounted, refuses_links, remove_mounts,
+    unmount, MountResult,
 };
 use crate::sandbox::{Sandbox, StorageState};
 
@@ -149,7 +150,12 @@ impl StorageDevice for StorageDeviceGeneric {
             return Err(anyhow!("failed to umount mountpoint {}", path));
         }
 
-        let p = Path::new(path);
+        // Looked at and removed through a hold on its directory, where links are refused.
+        let (_held, named) = held_parent(Path::new(path), false)?;
+        let p = named.as_path();
+        if refuses_links(Path::new(path)) && p.is_symlink() {
+            return Err(anyhow!("storage path {} is a link", path));
+        }
         if p.is_dir() {
             let is_empty = p.read_dir()?.next().is_none();
             if !is_empty {
@@ -479,6 +485,18 @@ fn common_storage_handler(logger: &Logger, storage: &Storage) -> Result<MountGua
     Ok(mount)
 }
 
+fn detach_tree(path: &Path) -> Result<()> {
+    let (_held, named) = held_parent(path, false)?;
+    nix::mount::mount(
+        None::<&str>,
+        &named,
+        None::<&str>,
+        MsFlags::MS_PRIVATE | MsFlags::MS_REC,
+        None::<&str>,
+    )?;
+    unmount(path, MntFlags::MNT_DETACH)
+}
+
 #[derive(Debug)]
 struct MountRollback {
     logger: Logger,
@@ -492,15 +510,7 @@ impl MountRollback {
             let result = if self.flags.contains(MsFlags::MS_BIND | MsFlags::MS_REC) {
                 // Isolate replicated submounts from their source peers before
                 // detaching the whole tree, including busy child mounts.
-                nix::mount::mount(
-                    None::<&str>,
-                    path.as_str(),
-                    None::<&str>,
-                    MsFlags::MS_PRIVATE | MsFlags::MS_REC,
-                    None::<&str>,
-                )
-                .and_then(|_| nix::mount::umount2(path.as_str(), nix::mount::MntFlags::MNT_DETACH))
-                .context("failed to detach recursive bind mount")
+                detach_tree(Path::new(&path)).context("failed to detach recursive bind mount")
             } else {
                 remove_mounts(std::slice::from_ref(&path))
             };
@@ -2252,5 +2262,48 @@ mod tests {
         let mounted = std::fs::read_to_string(base.join("target/file"));
         nix::mount::umount(&base.join("target")).unwrap();
         assert_eq!(mounted.unwrap(), "content");
+    }
+
+    #[cfg(feature = "yakuza-verdict")]
+    #[test]
+    fn storage_cleanup_follows_no_link_under_the_guest_root() {
+        skip_if_not_root!();
+
+        std::fs::create_dir_all(confine::GUEST_ROOT).unwrap();
+        let guest = tempfile::Builder::new()
+            .prefix("cleanup-")
+            .tempdir_in(confine::GUEST_ROOT)
+            .unwrap();
+        let base = guest.path().canonicalize().unwrap();
+        for dir in ["source", "other", "other/volume", "own", "own/volume"] {
+            std::fs::create_dir(base.join(dir)).unwrap();
+        }
+        // Another volume's mount, and a link the host put where this one's parent was.
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let victim = base.join("other/volume");
+        crate::mount::baremount(
+            &base.join("source"),
+            &victim,
+            "bind",
+            MsFlags::MS_BIND,
+            "",
+            &logger,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(base.join("other"), base.join("link")).unwrap();
+        let path = |name: &str| base.join(name).display().to_string();
+
+        let cleaned = StorageDeviceGeneric::new(path("link/volume")).cleanup();
+        let detached = detach_tree(&base.join("link/volume"));
+        let still_mounted = is_mounted(victim.to_str().unwrap()).unwrap();
+
+        assert!(cleaned.is_err());
+        assert!(detached.is_err());
+        assert!(still_mounted);
+        remove_mounts(&[path("other/volume")]).unwrap();
+        StorageDeviceGeneric::new(path("own/volume"))
+            .cleanup()
+            .unwrap();
+        assert!(!base.join("own/volume").exists());
     }
 }
