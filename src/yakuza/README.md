@@ -111,6 +111,9 @@ ledger_verify <segment-file> <count> <head, 64 hexadecimal digits>
 It exits 0 if every record follows the one before and the segment ends at the checkpoint, 1 if not
 and 2 if it could not check. A changed, dropped, added or reordered record fails.
 
+It reads no further than one record past the checkpoint's count, so making the segment longer
+can't keep it from answering.
+
 The checkpoint has to come from somewhere that the holder of the segment can't write: whoever can
 write both can write a new chain that verifies. Nothing writes the ledger yet. `verdictd` does not
 record its decisions, checkpoints are not signed or anchored, and there is no Expander proof of a

@@ -30,8 +30,10 @@ enum Finding {
     Broken(u64),
     /// The segment ends inside the record with this number.
     Partial(u64),
-    /// Every record follows, but the segment has this many records and not the checkpoint's.
-    Count(u64),
+    /// Every record follows, but the segment ends after this many, short of the checkpoint.
+    Short(u64),
+    /// There is more in the segment after the checkpoint's last record.
+    Longer,
     /// It has the checkpoint's number of records and a different last record.
     Head,
 }
@@ -53,11 +55,14 @@ fn next_record(input: &mut impl Read) -> io::Result<Result<Option<[u8; ledger::R
 }
 
 /// Follows the segment from the start of the ledger and compares where it ends with `to`.
+///
+/// It reads no further than one record past the checkpoint's count, so whoever holds the segment
+/// can't keep it from answering by making the segment longer, even while it is being read.
 fn check(mut input: impl Read, to: &ledger::Checkpoint) -> io::Result<Finding> {
     let mut at = ledger::start();
-    loop {
+    while at.count < to.count {
         match next_record(&mut input)? {
-            Ok(None) => break,
+            Ok(None) => return Ok(Finding::Short(at.count)),
             Ok(Some(record)) => match ledger::advance(&at, &record) {
                 Some(next) => at = next,
                 None => return Ok(Finding::Broken(at.count)),
@@ -65,12 +70,10 @@ fn check(mut input: impl Read, to: &ledger::Checkpoint) -> io::Result<Finding> {
             Err(_) => return Ok(Finding::Partial(at.count)),
         }
     }
-    Ok(if at.count != to.count {
-        Finding::Count(at.count)
-    } else if at.head != to.head {
-        Finding::Head
-    } else {
-        Finding::Holds
+    Ok(match next_record(&mut input)? {
+        Ok(None) if at.head == to.head => Finding::Holds,
+        Ok(None) => Finding::Head,
+        Ok(Some(_)) | Err(_) => Finding::Longer,
     })
 }
 
@@ -132,9 +135,16 @@ fn main() {
             println!("broken: the segment ends inside record {number}");
             process::exit(1);
         }
-        Ok(Finding::Count(count)) => {
+        Ok(Finding::Short(count)) => {
             println!(
                 "broken: {count} records, and the checkpoint has {}",
+                to.count
+            );
+            process::exit(1);
+        }
+        Ok(Finding::Longer) => {
+            println!(
+                "broken: the segment goes on after the checkpoint's {} records",
                 to.count
             );
             process::exit(1);
@@ -187,7 +197,42 @@ mod tests {
     fn a_cut_segment_is_found() {
         let (bytes, end) = segment();
         assert_eq!(found(&bytes[..ledger::RECORD + 1], &end), Finding::Partial(1));
-        assert_eq!(found(&bytes[..2 * ledger::RECORD], &end), Finding::Count(2));
+        assert_eq!(found(&bytes[..2 * ledger::RECORD], &end), Finding::Short(2));
+    }
+
+    /// A chain that never stops growing.
+    struct Endless {
+        at: ledger::Checkpoint,
+        record: [u8; ledger::RECORD],
+        sent: usize,
+    }
+
+    impl Read for Endless {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.sent == ledger::RECORD {
+                self.record = ledger::write(&self.at, 0, 1).unwrap();
+                self.at = ledger::advance(&self.at, &self.record).unwrap();
+                self.sent = 0;
+            }
+            let count = buffer.len().min(ledger::RECORD - self.sent);
+            buffer[..count].copy_from_slice(&self.record[self.sent..self.sent + count]);
+            self.sent += count;
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn a_segment_that_never_ends_gets_an_answer() {
+        let mut at = ledger::start();
+        for _ in 0..3 {
+            at = ledger::advance(&at, &ledger::write(&at, 0, 1).unwrap()).unwrap();
+        }
+        let endless = Endless {
+            at: ledger::start(),
+            record: [0; ledger::RECORD],
+            sent: ledger::RECORD,
+        };
+        assert_eq!(check(endless, &at).unwrap(), Finding::Longer);
     }
 
     #[test]
