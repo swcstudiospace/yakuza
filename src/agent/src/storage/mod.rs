@@ -565,10 +565,10 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
         }
         pinned_options.push(option.clone());
     }
-    // move_mount onto a non-bind overlay uses the plain dest name (see baremount);
-    // pinned option dirs stay alive until after move_mount below.
-    let _ = hold_confined(Path::new(&storage.mount_point))?;
-    let destination = storage.mount_point.clone();
+    let held_destination = hold_confined(Path::new(&storage.mount_point))?;
+    let destination = held_destination
+        .as_ref()
+        .map_or_else(|| storage.mount_point.clone(), |h| h.path().display().to_string());
 
     for option in &pinned_options {
         if let Some(lowerdirs) = option.strip_prefix("lowerdir=") {
@@ -784,39 +784,23 @@ pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
     );
     let gid = Some(Gid::from_raw(fs_group.group_id));
     match held {
-        Some(held) => held_ownership_change(&held, None, gid, read_only),
+        Some(held) => held_ownership_change(&held, gid, read_only),
         None => recursive_ownership_change(mount_path, None, gid, read_only),
     }
 }
 
 /// [`recursive_ownership_change`] on a tree the host may be changing: each name is opened from the
 /// directory already held, and a link is left alone.
-fn held_ownership_change(
-    held: &Pinned,
-    uid: Option<Uid>,
-    gid: Option<Gid>,
-    read_only: bool,
-) -> Result<()> {
+fn held_ownership_change(held: &Pinned, gid: Option<Gid>, read_only: bool) -> Result<()> {
     if held.is_dir() {
         for entry in fs::read_dir(held.path())? {
-            // child() is None for a link and for a name that vanished since the listing.
             if let Some(child) = held.child(&entry?.file_name())? {
-                held_ownership_change(&child, uid, gid, read_only)?;
+                held_ownership_change(&child, gid, read_only)?;
             }
         }
     }
 
-    // By descriptor (fchownat AT_EMPTY_PATH / fchmod), not chown("/proc/self/fd/N"):
-    // an O_PATH fd's magic-link name is not reliably chownable on every kernel.
-    let mut mask = if read_only { RO_MASK } else { RW_MASK };
-    if held.is_dir() {
-        mask |= EXEC_MASK | MODE_SETGID;
-    }
-    held.chown(uid, gid)?;
-    if gid.is_some() {
-        held.chmod(held.mode()? | mask)?;
-    }
-    Ok(())
+    change_ownership(&held.path(), None, gid, read_only)
 }
 
 #[instrument]

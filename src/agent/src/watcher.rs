@@ -108,33 +108,15 @@ fn held_parent(path: &Path, make: bool) -> Result<(Option<Pinned>, PathBuf)> {
 }
 
 /// Copies a file's content without following a link to either end, where links are refused.
-/// `named_from` is the source already named through its held parent (never re-walked by the
-/// original spelling), and the destination leaf is pinned as a child of its held parent in
-/// the same openat chain, so a leaf swapped between checks cannot redirect the copy.
-async fn copy_content(
-    from: &Path,
-    to: &Path,
-    named_from: &Path,
-    held_to_parent: &Option<Pinned>,
-    named_to: &Path,
-) -> Result<()> {
-    // A source on the shared directory could otherwise name any file of the guest's. Where
-    // the lexical source is not confined but reaching it through a link lands in the guest
-    // root (canonical form confined), pin the canonical inode instead of following the link.
-    let mut held_from = hold_confined(from)?;
-    if held_from.is_none() && refuses_links(to) {
-        if let Ok(canon) = from.canonicalize() {
-            if confine::is_confined(&canon) {
-                held_from = Some(confine::existing(&canon)?);
-            }
-        }
-    }
-    let from_path = held_from
+async fn copy_content(from: &Path, to: &Path, named_to: &Path) -> Result<()> {
+    // A source on the shared directory could otherwise name any file of the guest's.
+    let held_from = hold_confined(from)?;
+    let from = held_from
         .as_ref()
-        .map_or_else(|| named_from.to_path_buf(), Pinned::path);
+        .map_or_else(|| from.to_path_buf(), Pinned::path);
 
     if !refuses_links(to) {
-        fs::copy(&from_path, to).await?;
+        fs::copy(&from, to).await?;
         return Ok(());
     }
     if fs::symlink_metadata(named_to)
@@ -143,23 +125,8 @@ async fn copy_content(
     {
         fs::remove_file(named_to).await?;
     }
-    let held_to = match held_to_parent {
-        Some(parent) => {
-            let name = to.file_name().context("destination has no name")?;
-            match parent.child(name)? {
-                Some(child) => child,
-                None => {
-                    // Leaf is a link (or vanished): remove via the held parent, then pin anew.
-                    if fs::symlink_metadata(named_to).await.is_ok() {
-                        fs::remove_file(named_to).await?;
-                    }
-                    confine::file(to)?
-                }
-            }
-        }
-        None => confine::file(to)?,
-    };
-    fs::copy(&from_path, held_to.path()).await?;
+    let held_to = confine::file(to)?;
+    fs::copy(&from, held_to.path()).await?;
     Ok(())
 }
 
@@ -170,7 +137,7 @@ async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     let (held_from, named_from) = held_parent(from.as_ref(), false)?;
     let _held_from = &held_from;
     let metadata = fs::symlink_metadata(&named_from).await?;
-    let (held_to_parent, named_to) = held_parent(to.as_ref(), true)?;
+    let (_held, named_to) = held_parent(to.as_ref(), true)?;
     if metadata.file_type().is_symlink() {
         // if source is a symlink, create new symlink with same link source. If
         // the symlink exists, remove and create new one:
@@ -179,14 +146,7 @@ async fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
         }
         fs::symlink(fs::read_link(&named_from).await?, &named_to).await?;
     } else {
-        copy_content(
-            from.as_ref(),
-            to.as_ref(),
-            &named_from,
-            &held_to_parent,
-            &named_to,
-        )
-        .await?;
+        copy_content(from.as_ref(), to.as_ref(), &named_to).await?;
     }
     // preserve the source uid and gid to the destination.
     nix::unistd::fchownat(
@@ -304,15 +264,9 @@ impl Storage {
             // chance the target (a subdirectory or file under a prior removed target) was already
             // removed. Make sure we check if the target exists before checking the metadata, and
             // don't return an error if the remove fails
-            // A parent that has gone, or has become a link, leaves nothing safely ours to
-            // remove through the held parent; fall back to the named target (previous
-            // behavior) and log, instead of silently leaking the watched target.
-            let (_held, target) = match held_parent(&target, false) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    warn!(logger, "removing {} by name: held parent failed: {:?}", target.display(), e);
-                    (None, target.clone())
-                }
+            // A parent that has gone, or has become a link, leaves nothing of ours to remove.
+            let Ok((_held, target)) = held_parent(&target, false) else {
+                continue;
             };
             if target.exists() && target.symlink_metadata()?.file_type().is_dir() {
                 debug!(logger, "Removing a directory: {}", target.display());
