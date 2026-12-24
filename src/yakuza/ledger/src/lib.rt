@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The ledger of what a sandbox was asked to do and what it was told, chained so that a change
+//! shows.
+//!
+//! A record is 43 bytes: its number, from 0 (8 bytes, most significant first), the SHA-256
+//! digest of the record before it (32 bytes, zeros in the first), the method asked for (2 bytes,
+//! most significant first) and the verdict (1 byte). A segment is records back to back. A
+//! checkpoint is how many records there are and the digest of the last one.
+//!
+//! A segment holds between two checkpoints only if each record in it has the next number and the
+//! digest of the one before, and the segment ends at the second checkpoint. Changing, removing,
+//! adding or reordering a record breaks a link or moves the end. The second checkpoint has to
+//! come from somewhere that whoever holds the segment can't change: a chain alone says nothing
+//! against a chain that was written again from the start.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod sha256;
+
+/// The length of a record.
+pub const RECORD: usize = 43;
+
+/// How far a ledger has got.
+#[derive(Clone, Copy)]
+pub struct Checkpoint {
+    /// How many records there are.
+    pub count: u64,
+    /// The digest of the last one, or zeros if there are none.
+    pub head: [u8; 32],
+}
+
+/// The checkpoint of a ledger with no records.
+pub fn start() -> Checkpoint {
+    Checkpoint {
+        count: 0,
+        head: [0; 32],
+    }
+}
+
+/// The record that comes after `at`, or `None` if no more can be numbered.
+pub fn write(at: &Checkpoint, method: u16, verdict: u8) -> Option<[u8; RECORD]> {
+    if at.count == u64::MAX {
+        return None;
+    }
+    let mut record = [0u8; RECORD];
+    record[0..8].copy_from_slice(&at.count.to_be_bytes());
+    record[8..40].copy_from_slice(&at.head);
+    record[40..42].copy_from_slice(&method.to_be_bytes());
+    record[42] = verdict;
+    Some(record)
+}
+
+/// Whether a record has the next number after `at` and the digest of its head.
+fn follows(at: &Checkpoint, record: &[u8; RECORD]) -> bool {
+    let number = at.count.to_be_bytes();
+    record[0..8] == number[..] && record[8..40] == at.head[..]
+}
+
+/// The checkpoint after one more record, or `None` if the record does not follow `at`.
+pub fn advance(at: &Checkpoint, record: &[u8; RECORD]) -> Option<Checkpoint> {
+    if at.count == u64::MAX || !follows(at, record) {
+        return None;
+    }
+    Some(Checkpoint {
+        count: at.count + 1,
+        head: sha256::digest(record),
+    })
+}
+
+/// Where a segment ends if each of its records follows from `from`, or `None` if one does not or
+/// the segment ends inside a record.
+pub fn replay(from: Checkpoint, segment: &[u8]) -> Option<Checkpoint> {
+    if segment.len() % RECORD != 0 {
+        return None;
+    }
+    let mut at = from;
+    for chunk in segment.chunks_exact(RECORD) {
+        let Ok(record) = <[u8; RECORD]>::try_from(chunk) else {
+            return None;
+        };
+        match advance(&at, &record) {
+            Some(next) => at = next,
+            None => return None,
+        }
+    }
+    Some(at)
+}
+
+/// Whether a segment leads from one checkpoint to the other.
+pub fn holds(from: Checkpoint, segment: &[u8], to: &Checkpoint) -> bool {
+    match replay(from, segment) {
+        Some(end) => end.count == to.count && end.head[..] == to.head[..],
+        None => false,
+    }
+}
