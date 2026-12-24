@@ -440,6 +440,10 @@ async fn refuses_a_container_that_reaches_further_into_the_guest() {
         ("a remounted memory file system", |r| {
             spec(r).Mounts[1].options.push("remount".into());
         }),
+        ("another container's directory", |r| {
+            let source = "/run/kata-containers/shared/containers/c2";
+            spec(r).Mounts.push(mount("/c2", "bind", source, &["rbind"]));
+        }),
         ("an agent device", |r| r.devices.push(Default::default())),
         ("a mount shared between containers", |r| {
             r.shared_mounts.push(Default::default());

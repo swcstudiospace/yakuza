@@ -164,12 +164,22 @@ entry(path) if {
 	not name in {"", ".", ".."}
 }
 
+# A directory of the share named like a container id holds that container's root, which no other
+# container may bind.
+container_dir(path) if {
+	startswith(path, share_dir)
+	not contains(trim_prefix(path, share_dir), "-")
+}
+
 local_dir(path) if {
 	regex.match(local_volume, path)
 	not climbs(path)
 }
 
-bind_source(source) if entry(source)
+bind_source(source) if {
+	entry(source)
+	not container_dir(source)
+}
 
 bind_source(source) if source == shared_memory
 
