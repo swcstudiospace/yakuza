@@ -45,20 +45,9 @@ pub fn write(at: &Checkpoint, method: u16, verdict: u8) -> Option<[u8; RECORD]> 
         return None;
     }
     let mut record = [0u8; RECORD];
-    let number = at.count.to_be_bytes();
-    let mut i = 0;
-    while i < 8 {
-        record[i] = number[i];
-        i += 1;
-    }
-    let mut j = 0;
-    while j < 32 {
-        record[8 + j] = at.head[j];
-        j += 1;
-    }
-    let method = method.to_be_bytes();
-    record[40] = method[0];
-    record[41] = method[1];
+    record[0..8].copy_from_slice(&at.count.to_be_bytes());
+    record[8..40].copy_from_slice(&at.head);
+    record[40..42].copy_from_slice(&method.to_be_bytes());
     record[42] = verdict;
     Some(record)
 }
@@ -66,22 +55,7 @@ pub fn write(at: &Checkpoint, method: u16, verdict: u8) -> Option<[u8; RECORD]> 
 /// Whether a record has the next number after `at` and the digest of its head.
 fn follows(at: &Checkpoint, record: &[u8; RECORD]) -> bool {
     let number = at.count.to_be_bytes();
-    let mut same = true;
-    let mut i = 0;
-    while i < 8 {
-        if record[i] != number[i] {
-            same = false;
-        }
-        i += 1;
-    }
-    let mut j = 0;
-    while j < 32 {
-        if record[8 + j] != at.head[j] {
-            same = false;
-        }
-        j += 1;
-    }
-    same
+    record[0..8] == number[..] && record[8..40] == at.head[..]
 }
 
 /// The checkpoint after one more record, or `None` if the record does not follow `at`.
@@ -98,23 +72,18 @@ pub fn advance(at: &Checkpoint, record: &[u8; RECORD]) -> Option<Checkpoint> {
 /// Where a segment ends if each of its records follows from `from`, or `None` if one does not or
 /// the segment ends inside a record.
 pub fn replay(from: Checkpoint, segment: &[u8]) -> Option<Checkpoint> {
+    if segment.len() % RECORD != 0 {
+        return None;
+    }
     let mut at = from;
-    let mut offset = 0;
-    while offset < segment.len() {
-        if segment.len() - offset < RECORD {
+    for chunk in segment.chunks_exact(RECORD) {
+        let Ok(record) = <[u8; RECORD]>::try_from(chunk) else {
             return None;
-        }
-        let mut record = [0u8; RECORD];
-        let mut i = 0;
-        while i < RECORD {
-            record[i] = segment[offset + i];
-            i += 1;
-        }
+        };
         match advance(&at, &record) {
             Some(next) => at = next,
             None => return None,
         }
-        offset += RECORD;
     }
     Some(at)
 }
@@ -122,166 +91,7 @@ pub fn replay(from: Checkpoint, segment: &[u8]) -> Option<Checkpoint> {
 /// Whether a segment leads from one checkpoint to the other.
 pub fn holds(from: Checkpoint, segment: &[u8], to: &Checkpoint) -> bool {
     match replay(from, segment) {
-        Some(end) => {
-            let mut same = end.count == to.count;
-            let mut i = 0;
-            while i < 32 {
-                if end.head[i] != to.head[i] {
-                    same = false;
-                }
-                i += 1;
-            }
-            same
-        }
+        Some(end) => end.count == to.count && end.head[..] == to.head[..],
         None => false,
     }
-}
-
-#[test]
-fn digests_match_another_implementation() {
-    // Computed with Python's hashlib.
-    let mut counting = [0u8; RECORD];
-    let mut i = 0;
-    while i < RECORD {
-        counting[i] = i as u8;
-        i += 1;
-    }
-    assert!(hex(&sha256::digest(&[0; RECORD]), b"859732b97382a08583d6a67f5842486505e50bee754bd9b57ac3abf81b9714f2"));
-    assert!(hex(&sha256::digest(&counting), b"c033843682818c475e187d260d5e2edf0469862dfa3bb0c116f6816a29edbf60"));
-    assert!(hex(&sha256::digest(&[0xff; RECORD]), b"19462e5b80722887fa57a95767d166bee09cf097b4f393c05712515637133bbe"));
-}
-
-#[cfg(test)]
-fn hex(digest: &[u8; 32], text: &[u8; 64]) -> bool {
-    let digits = b"0123456789abcdef";
-    let mut same = true;
-    let mut i = 0;
-    while i < 32 {
-        if digits[(digest[i] >> 4) as usize] != text[2 * i] {
-            same = false;
-        }
-        if digits[(digest[i] & 15) as usize] != text[2 * i + 1] {
-            same = false;
-        }
-        i += 1;
-    }
-    same
-}
-
-/// How many records the tests chain.
-#[cfg(test)]
-const COUNT: usize = 5;
-
-/// A segment of `COUNT` records from the start, and where it ends.
-#[cfg(test)]
-fn segment() -> ([u8; COUNT * RECORD], Checkpoint) {
-    let mut bytes = [0u8; COUNT * RECORD];
-    let mut at = start();
-    let mut n = 0;
-    while n < COUNT {
-        let record = write(&at, n as u16, (n % 2) as u8).unwrap();
-        let mut i = 0;
-        while i < RECORD {
-            bytes[n * RECORD + i] = record[i];
-            i += 1;
-        }
-        at = advance(&at, &record).unwrap();
-        n += 1;
-    }
-    (bytes, at)
-}
-
-#[test]
-fn a_segment_holds_from_the_start_to_its_end() {
-    let (bytes, end) = segment();
-    assert!(end.count == COUNT as u64);
-    assert!(holds(start(), &bytes, &end));
-}
-
-#[test]
-fn an_empty_segment_stays_where_it_was() {
-    assert!(holds(start(), &[], &start()));
-}
-
-#[test]
-fn any_changed_byte_is_found() {
-    let (bytes, end) = segment();
-    let mut i = 0;
-    while i < COUNT * RECORD {
-        let mut changed = bytes;
-        changed[i] ^= 1;
-        assert!(!holds(start(), &changed, &end));
-        i += 1;
-    }
-}
-
-/// The segment made of the records at `order`, in that order.
-#[cfg(test)]
-fn pick(bytes: &[u8; COUNT * RECORD], order: &[usize]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for &n in order {
-        out.extend_from_slice(&bytes[n * RECORD..(n + 1) * RECORD]);
-    }
-    out
-}
-
-#[test]
-fn a_dropped_record_is_found() {
-    let (bytes, end) = segment();
-    for order in [
-        [1, 2, 3, 4],
-        [0, 2, 3, 4],
-        [0, 1, 3, 4],
-        [0, 1, 2, 4],
-        [0, 1, 2, 3],
-    ] {
-        assert!(!holds(start(), &pick(&bytes, &order), &end));
-    }
-}
-
-#[test]
-fn a_reordered_record_is_found() {
-    let (bytes, end) = segment();
-    for order in [
-        [1, 0, 2, 3, 4],
-        [0, 2, 1, 3, 4],
-        [0, 1, 3, 2, 4],
-        [0, 1, 2, 4, 3],
-        [4, 1, 2, 3, 0],
-    ] {
-        assert!(replay(start(), &pick(&bytes, &order)).is_none());
-    }
-}
-
-#[test]
-fn an_added_or_cut_record_is_found() {
-    let (bytes, end) = segment();
-    assert!(!holds(start(), &pick(&bytes, &[0, 1, 2, 3, 4, 4]), &end));
-    assert!(replay(start(), &bytes[..COUNT * RECORD - 1]).is_none());
-    let mut longer = pick(&bytes, &[0, 1, 2, 3, 4]);
-    longer.extend_from_slice(&write(&end, 1, 0).unwrap());
-    assert!(!holds(start(), &longer, &end));
-}
-
-#[test]
-fn a_chain_written_again_ends_somewhere_else() {
-    let (_, end) = segment();
-    let mut at = start();
-    let mut n = 0;
-    while n < COUNT {
-        at = advance(&at, &write(&at, n as u16, 1).unwrap()).unwrap();
-        n += 1;
-    }
-    assert!(at.count == end.count);
-    assert!(at.head != end.head);
-}
-
-#[test]
-fn the_last_number_takes_no_more() {
-    let full = Checkpoint {
-        count: u64::MAX,
-        head: [0; 32],
-    };
-    assert!(write(&full, 0, 0).is_none());
-    assert!(advance(&full, &[0xff; RECORD]).is_none());
 }

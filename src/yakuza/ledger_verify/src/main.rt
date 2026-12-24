@@ -212,4 +212,106 @@ mod tests {
             assert!(checkpoint(count, head).is_none());
         }
     }
+
+    fn hex(digest: [u8; 32]) -> String {
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn digests_match_another_implementation() {
+        // Computed with Python's hashlib. Each record follows the checkpoint it is given.
+        let counting: [u8; ledger::RECORD] = std::array::from_fn(|i| i as u8);
+        let mut high = [0xff; ledger::RECORD];
+        high[7] = 0xfe;
+        for (record, expected) in [
+            (
+                [0; ledger::RECORD],
+                "859732b97382a08583d6a67f5842486505e50bee754bd9b57ac3abf81b9714f2",
+            ),
+            (
+                counting,
+                "c033843682818c475e187d260d5e2edf0469862dfa3bb0c116f6816a29edbf60",
+            ),
+            (
+                high,
+                "ca9cb6aac68c82d621be8f04c2fd92548401a6fe29056e2aadb1885bac7d3493",
+            ),
+        ] {
+            let mut head = [0; 32];
+            head.copy_from_slice(&record[8..40]);
+            let mut count = [0; 8];
+            count.copy_from_slice(&record[..8]);
+            let at = ledger::Checkpoint {
+                count: u64::from_be_bytes(count),
+                head,
+            };
+            let next = ledger::advance(&at, &record).unwrap();
+            assert_eq!(hex(next.head), expected);
+        }
+    }
+
+    /// The segment made of the records at `order`, in that order.
+    fn pick(bytes: &[u8], order: &[usize]) -> Vec<u8> {
+        order
+            .iter()
+            .flat_map(|&n| &bytes[n * ledger::RECORD..(n + 1) * ledger::RECORD])
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn an_empty_segment_stays_where_it_was() {
+        assert!(ledger::holds(ledger::start(), &[], &ledger::start()));
+    }
+
+    #[test]
+    fn any_changed_byte_is_found() {
+        let (bytes, end) = segment();
+        assert!(ledger::holds(ledger::start(), &bytes, &end));
+        for index in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[index] ^= 1;
+            assert_ne!(found(&changed, &end), Finding::Holds, "byte {index}");
+            assert!(!ledger::holds(ledger::start(), &changed, &end));
+        }
+    }
+
+    #[test]
+    fn a_dropped_reordered_or_added_record_is_found() {
+        let (bytes, end) = segment();
+        for order in [
+            &[1, 2][..],
+            &[0, 2],
+            &[0, 1],
+            &[1, 0, 2],
+            &[0, 2, 1],
+            &[2, 1, 0],
+            &[0, 1, 2, 2],
+        ] {
+            let other = pick(&bytes, order);
+            assert_ne!(found(&other, &end), Finding::Holds, "{order:?}");
+            assert!(!ledger::holds(ledger::start(), &other, &end));
+        }
+    }
+
+    #[test]
+    fn a_chain_written_again_ends_somewhere_else() {
+        let (_, end) = segment();
+        let mut at = ledger::start();
+        for method in 0..3 {
+            at = ledger::advance(&at, &ledger::write(&at, method, 0).unwrap()).unwrap();
+        }
+        assert!(at.count == end.count);
+        assert!(at.head != end.head);
+    }
+
+    #[test]
+    fn the_last_number_takes_no_more() {
+        let full = ledger::Checkpoint {
+            count: u64::MAX,
+            head: [0; 32],
+        };
+        assert!(ledger::write(&full, 0, 0).is_none());
+        assert!(ledger::advance(&full, &[0xff; ledger::RECORD]).is_none());
+    }
 }

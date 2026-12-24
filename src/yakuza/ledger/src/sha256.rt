@@ -3,7 +3,7 @@
 //! SHA-256 (FIPS 180-4) of one ledger record.
 //!
 //! A record is 43 bytes, which with its padding is exactly one block, so there is no streaming
-//! here and no second block. It never panics and it ends. That it computes SHA-256 is not
+//! here. It never panics and it ends. That it computes SHA-256 is not
 //! proved: the tests compare it with digests from another implementation.
 
 /// The round constants: the first 32 bits of the fractional parts of the cube roots of the
@@ -27,40 +27,26 @@ const START: [u32; 8] = [
 
 /// The digest of a record.
 pub fn digest(record: &[u8; 43]) -> [u8; 32] {
-    // The record, a one bit, zeros and the length in bits (344) fill one block.
-    let mut block = [0u8; 64];
-    let mut i = 0;
-    while i < 43 {
-        block[i] = record[i];
-        i += 1;
-    }
-    block[43] = 0x80;
-    block[62] = 0x01;
-    block[63] = 0x58;
-
-    let mut schedule = [0u32; 64];
-    let mut word = 0;
-    while word < 16 {
-        schedule[word] = u32::from_be_bytes([
-            block[4 * word],
-            block[4 * word + 1],
-            block[4 * word + 2],
-            block[4 * word + 3],
-        ]);
-        word += 1;
-    }
-    let mut t = 16;
-    while t < 64 {
-        let early = schedule[t - 15];
-        let late = schedule[t - 2];
-        let low = early.rotate_right(7) ^ early.rotate_right(18) ^ (early >> 3);
-        let high = late.rotate_right(17) ^ late.rotate_right(19) ^ (late >> 10);
-        schedule[t] = schedule[t - 16]
-            .wrapping_add(low)
-            .wrapping_add(schedule[t - 7])
-            .wrapping_add(high);
-        t += 1;
-    }
+    // The record, a one bit, zeros and the length in bits (344) fill one block of 16 words. The
+    // message schedule needs only the last 16 words, so they are kept in a ring.
+    let mut ring: [u32; 16] = [
+        u32::from_be_bytes([record[0], record[1], record[2], record[3]]),
+        u32::from_be_bytes([record[4], record[5], record[6], record[7]]),
+        u32::from_be_bytes([record[8], record[9], record[10], record[11]]),
+        u32::from_be_bytes([record[12], record[13], record[14], record[15]]),
+        u32::from_be_bytes([record[16], record[17], record[18], record[19]]),
+        u32::from_be_bytes([record[20], record[21], record[22], record[23]]),
+        u32::from_be_bytes([record[24], record[25], record[26], record[27]]),
+        u32::from_be_bytes([record[28], record[29], record[30], record[31]]),
+        u32::from_be_bytes([record[32], record[33], record[34], record[35]]),
+        u32::from_be_bytes([record[36], record[37], record[38], record[39]]),
+        u32::from_be_bytes([record[40], record[41], record[42], 0x80]),
+        0,
+        0,
+        0,
+        0,
+        344,
+    ];
 
     let mut a = START[0];
     let mut b = START[1];
@@ -70,48 +56,51 @@ pub fn digest(record: &[u8; 43]) -> [u8; 32] {
     let mut f = START[5];
     let mut g = START[6];
     let mut h = START[7];
-    let mut round = 0;
-    while round < 64 {
+    let mut slot: usize = 0;
+    let mut first_block = true;
+    for &constant in &K {
+        let here = slot % 16;
+        if !first_block {
+            let early = ring[slot.wrapping_add(1) % 16];
+            let late = ring[slot.wrapping_add(14) % 16];
+            let low = early.rotate_right(7) ^ early.rotate_right(18) ^ (early >> 3);
+            let high = late.rotate_right(17) ^ late.rotate_right(19) ^ (late >> 10);
+            ring[here] = ring[here]
+                .wrapping_add(low)
+                .wrapping_add(ring[slot.wrapping_add(9) % 16])
+                .wrapping_add(high);
+        }
         let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let choose = (e & f) ^ (!e & g);
-        let first = h
+        let mixed = h
             .wrapping_add(sum1)
             .wrapping_add(choose)
-            .wrapping_add(K[round])
-            .wrapping_add(schedule[round]);
+            .wrapping_add(constant)
+            .wrapping_add(ring[here]);
         let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let majority = (a & b) ^ (a & c) ^ (b & c);
-        let second = sum0.wrapping_add(majority);
         h = g;
         g = f;
         f = e;
-        e = d.wrapping_add(first);
+        e = d.wrapping_add(mixed);
         d = c;
         c = b;
         b = a;
-        a = first.wrapping_add(second);
-        round += 1;
+        a = mixed.wrapping_add(sum0).wrapping_add(majority);
+        slot = slot.wrapping_add(1) % 16;
+        if slot == 0 {
+            first_block = false;
+        }
     }
 
-    let state = [
-        START[0].wrapping_add(a),
-        START[1].wrapping_add(b),
-        START[2].wrapping_add(c),
-        START[3].wrapping_add(d),
-        START[4].wrapping_add(e),
-        START[5].wrapping_add(f),
-        START[6].wrapping_add(g),
-        START[7].wrapping_add(h),
-    ];
     let mut out = [0u8; 32];
-    let mut part = 0;
-    while part < 8 {
-        let bytes = state[part].to_be_bytes();
-        out[4 * part] = bytes[0];
-        out[4 * part + 1] = bytes[1];
-        out[4 * part + 2] = bytes[2];
-        out[4 * part + 3] = bytes[3];
-        part += 1;
-    }
+    out[0..4].copy_from_slice(&START[0].wrapping_add(a).to_be_bytes());
+    out[4..8].copy_from_slice(&START[1].wrapping_add(b).to_be_bytes());
+    out[8..12].copy_from_slice(&START[2].wrapping_add(c).to_be_bytes());
+    out[12..16].copy_from_slice(&START[3].wrapping_add(d).to_be_bytes());
+    out[16..20].copy_from_slice(&START[4].wrapping_add(e).to_be_bytes());
+    out[20..24].copy_from_slice(&START[5].wrapping_add(f).to_be_bytes());
+    out[24..28].copy_from_slice(&START[6].wrapping_add(g).to_be_bytes());
+    out[28..32].copy_from_slice(&START[7].wrapping_add(h).to_be_bytes());
     out
 }
