@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The check that Expander's verifier leaves to its caller.
+//!
+//! A proof carries the value it claims for the circuit's outputs, and `expander-exec verify` only
+//! asks whether the proof is consistent with that claim. A proof of inputs that fail the
+//! constraints passes it just as well, so a proof counts only if it also claims zero.
+
+#![dialect(Rust)]
+
+/// The bytes of the claimed output value, a GF(2^128) element, at the end of a proof file.
+const CLAIM: usize = 16;
+
+/// Whether a proof file is well formed and claims that every output is zero.
+pub fn nothing_fails(proof: &[u8]) -> bool {
+    // The proof's length, the proof, the claimed output value.
+    let Some((length, rest)) = proof.split_first_chunk::<8>() else {
+        return false;
+    };
+    let Some(body) = rest.len().checked_sub(CLAIM) else {
+        return false;
+    };
+    u64::from_le_bytes(*length) == body as u64 && rest[body..].iter().all(|&byte| byte == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proof(body: usize, claim: u8) -> Vec<u8> {
+        let mut bytes = (body as u64).to_le_bytes().to_vec();
+        bytes.resize(8 + body, 7);
+        bytes.resize(8 + body + CLAIM, 0);
+        *bytes.last_mut().unwrap() = claim;
+        bytes
+    }
+
+    #[test]
+    fn only_a_claim_of_zero_counts() {
+        assert!(nothing_fails(&proof(100, 0)));
+        assert!(!nothing_fails(&proof(100, 1)));
+        let good = proof(100, 0);
+        let mut longer = good.clone();
+        longer.push(0);
+        for bad in [
+            &good[..good.len() - 1],
+            &good[..7],
+            &good[..20],
+            &longer,
+            &[],
+        ] {
+            assert!(!nothing_fails(bad), "{} bytes", bad.len());
+        }
+    }
+}

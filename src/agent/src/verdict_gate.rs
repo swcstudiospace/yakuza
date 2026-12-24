@@ -39,6 +39,10 @@ pub const SERVER: &str = "/usr/bin/yakuza-verdictd";
 /// The server's policy inside the guest.
 pub const POLICY: &str = "/etc/yakuza/policy";
 
+/// Where the server records its answers. Under `/run`, which is memory in the guest and outside
+/// the directories that the host and containers can name.
+pub const LEDGER: &str = "/run/yakuza/ledger";
+
 /// The longest one exchange with the server may take. A question also gives up, without asking,
 /// if it waits this long for its turn.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -192,7 +196,7 @@ fn nothing_waiting(stream: &UnixStream) -> io::Result<()> {
 
 /// Starts the verdict server with one end of a socket pair as its input and output, and returns
 /// the other end.
-fn start_server(server: &Path, policy: &Path) -> io::Result<UnixStream> {
+fn start_server(server: &Path, policy: &Path, ledger: &Path) -> io::Result<UnixStream> {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
     let replies = theirs.try_clone()?;
     // The agent's SIGCHLD handler reaps every child, this one included.
@@ -200,6 +204,7 @@ fn start_server(server: &Path, policy: &Path) -> io::Result<UnixStream> {
     let mut command = Command::new(server);
     command
         .arg(policy)
+        .arg(ledger)
         .env_clear()
         .current_dir("/")
         .stdin(Stdio::from(OwnedFd::from(theirs)))
@@ -275,7 +280,7 @@ impl MethodHandler for Gated {
 ///
 /// Starts the verdict server, so call it from a Tokio runtime, and before serving any request.
 pub fn gate(services: HashMap<String, Service>) -> HashMap<String, Service> {
-    let channel = start_server(Path::new(SERVER), Path::new(POLICY))
+    let channel = start_server(Path::new(SERVER), Path::new(POLICY), Path::new(LEDGER))
         .map_err(|error| {
             error!(slog_scope::logger(), "could not start the verdict server; every request is denied";
                 "error" => error.to_string());
@@ -451,15 +456,18 @@ mod tests {
     #[tokio::test]
     async fn talks_to_the_server_it_starts() {
         let dir = tempfile::tempdir().unwrap();
-        // A shell stands in for verdictd: it takes the policy path as its script.
+        // A shell stands in for verdictd: it takes the policy path as its script, which answers
+        // only if the ledger's path came after it.
         let script = dir.path().join("server.sh");
         std::fs::write(
             &script,
-            "/usr/bin/head -c 4 >/dev/null; printf '\\000\\001'\n\
+            "[ \"$1\" = /nowhere/ledger ] || exit 1\n\
+             /usr/bin/head -c 4 >/dev/null; printf '\\000\\001'\n\
              /usr/bin/head -c 4 >/dev/null; printf '\\001\\000'\n",
         )
         .unwrap();
-        let channel = start_server(Path::new("/bin/sh"), &script).unwrap();
+        let ledger = Path::new("/nowhere/ledger");
+        let channel = start_server(Path::new("/bin/sh"), &script, ledger).unwrap();
         let verdicts = Arc::new(Verdicts::new(Some(channel), Duration::from_secs(5)));
 
         assert!(Arc::clone(&verdicts).allows(0).await);

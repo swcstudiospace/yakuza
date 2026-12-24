@@ -1,6 +1,6 @@
 # Yakuza's required CI. It reuses upstream Kata's build-checks matrix unchanged
 # (check, test and root test for each component) so upstream merges stay clean, and adds the
-# Rattle build, proofs and tests for src/yakuza.
+# Rattle build, proofs and tests for src/yakuza, and the Expander proof of the ledger.
 # Branch protection requires the single "Yakuza CI" job at the end.
 name: CI
 
@@ -89,10 +89,161 @@ jobs:
           path: ${{ runner.temp }}/dist/yakuza-verdictd
           if-no-files-found: error
           retention-days: 30
+      - run: install -D -m0755 bazel-bin/ledger_proof/ledger_proof "$RUNNER_TEMP/proof/ledger_proof"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: yakuza-ledger-proof-x86_64
+          path: ${{ runner.temp }}/proof/ledger_proof
+          if-no-files-found: error
+          retention-days: 7
+      - run: install -D -m0755 bazel-bin/anchor_verify/anchor_verify "$RUNNER_TEMP/anchor/anchor_verify"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor/anchor_verify
+          if-no-files-found: error
+          retention-days: 7
+
+  # Proves ledger segments with Expander and checks that changed ones are refused. Expander is
+  # AGPL-3.0 and only ever run as a separate program: it is built here, on a GitHub-hosted runner,
+  # from a pinned commit.
+  ledger-proof:
+    name: Expander proof of the ledger
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-ledger-proof-x86_64
+          path: ${{ runner.temp }}/proof
+      - name: Install the MPI library that Expander links
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopenmpi-dev openmpi-bin
+      - name: Build Expander at the pinned commit
+        run: src/yakuza/toolchain/build-expander.sh "$RUNNER_TEMP/expander"
+      - name: Prove and verify ledger segments
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/proof/ledger_proof"
+          src/yakuza/toolchain/test-ledger-proof.sh "$RUNNER_TEMP/proof/ledger_proof" \
+            "$RUNNER_TEMP/expander/target/release/expander-exec"
+
+  # Writes anchors to a Solana chain that lives only on the runner, reads them back and checks a
+  # ledger against them. Nothing is sent to any public chain.
+  solana-anchor:
+    name: Solana anchor on a local chain
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      - name: Install the pinned Solana tools
+        env:
+          AGAVE_VERSION: "4.2.2"
+          AGAVE_SHA256: "5fc8684f7430038105fde953d4308ed56addf627f658daa61709f345448247ee"
+        run: |
+          set -euo pipefail
+          asset="https://github.com/anza-xyz/agave/releases/download/v${AGAVE_VERSION}/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 200000000 -o "$RUNNER_TEMP/agave.tar.bz2" "$asset"
+          echo "${AGAVE_SHA256}  $RUNNER_TEMP/agave.tar.bz2" | sha256sum -c -
+          tar -xjf "$RUNNER_TEMP/agave.tar.bz2" -C "$RUNNER_TEMP"
+      - name: Write, read and check anchors
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify"
+          src/yakuza/toolchain/test-anchor-solana.sh "$RUNNER_TEMP/anchor/anchor_verify" \
+            "$RUNNER_TEMP/solana-release/bin"
+
+  icp-anchor:
+    name: ICP anchor on a local network
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      # The Rattle compiler does not target WebAssembly, so the canister is ordinary Rust.
+      - name: Check, test and build the canister
+        working-directory: src/yakuza/anchor_icp/canister
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          rustup component add clippy rustfmt
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --release --target wasm32-unknown-unknown
+      - name: Install the pinned icp command line
+        run: npm install --global @icp-sdk/icp-cli@1.11.0
+      - name: Write, read and check anchors
+        env:
+          ICP_LAUNCHER_VERSION: v16.1.0-2026-12-11-03-25
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify"
+          src/yakuza/toolchain/test-anchor-icp.sh "$RUNNER_TEMP/anchor/anchor_verify" \
+            src/yakuza/anchor_icp/canister/target/wasm32-unknown-unknown/release/yakuza_anchor_canister.wasm
+
+  evm-witness:
+    name: EXPchain witness on local chains
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      # The binaries themselves, not the launchers that npm links, which exit 0 when the tool fails.
+      # `npm ci` checks each download against the hash in the lock file.
+      - name: Install the pinned Foundry
+        working-directory: src/yakuza/anchor_evm/tools
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          for tool in forge cast anvil; do
+            echo "$PWD/node_modules/@foundry-rs/$tool-linux-amd64/bin" >>"$GITHUB_PATH"
+          done
+      - name: Check the contracts' formatting
+        working-directory: src/yakuza/anchor_evm
+        run: forge fmt --check
+      - name: Write, copy, read and check anchors
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify"
+          src/yakuza/toolchain/test-anchor-evm.sh "$RUNNER_TEMP/anchor/anchor_verify"
 
   gate:
     name: Yakuza CI
-    needs: [build-checks, govulncheck, rattle]
+    needs: [build-checks, govulncheck, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -104,6 +255,10 @@ jobs:
           BUILD: ${{ needs.build-checks.result }}
           VULNS: ${{ needs.govulncheck.result }}
           RATTLE: ${{ needs.rattle.result }}
+          PROOF: ${{ needs.ledger-proof.result }}
+          ANCHOR: ${{ needs.solana-anchor.result }}
+          ICP: ${{ needs.icp-anchor.result }}
+          EVM: ${{ needs.evm-witness.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -115,6 +270,10 @@ jobs:
           [[ "$BUILD" == success ]] || fail "The build checks did not pass: $BUILD"
           [[ "$VULNS" == success ]] || fail "The vulnerability check did not pass: $VULNS"
           if [[ "$RATTLE" == success ]]; then
+            [[ "$PROOF" == success ]] || fail "The Expander proof of the ledger did not pass: $PROOF"
+            [[ "$ANCHOR" == success ]] || fail "The Solana anchor test did not pass: $ANCHOR"
+            [[ "$ICP" == success ]] || fail "The ICP anchor test did not pass: $ICP"
+            [[ "$EVM" == success ]] || fail "The EXPchain witness test did not pass: $EVM"
             exit 0
           fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.

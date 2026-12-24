@@ -107,7 +107,10 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Success Criteria** (what must be TRUE):
   1. Editing, dropping or reordering any record fails verification
   2. An Expander proof of a ledger segment verifies, and fails for a changed segment
-**Plans**: TBD
+**Plans**: 3
+- [x] 07-01: Chain core in Rattle and an offline verifier
+- [x] 07-02: `verdictd` records each decision and gives out the checkpoint
+- [x] 07-03: An Expander proof of a segment, with Expander as a separate program
 
 #### Phase 8: Signed, measured guest images
 **Goal**: Only the expected guest boots
@@ -128,7 +131,17 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   1. Verification fails when either chain disagrees or is missing the checkpoint
   2. A checkpoint sent to EXPchain testnet arrives unchanged on a second testnet through zkBridge
   3. With EXPchain, zkBridge or Proof Cloud switched off, the first criterion still holds
-**Plans**: TBD
+**Plans**: 4
+- [x] 09-01: The anchor line, and a proved rule that both chains match, checked offline
+- [ ] 09-02: Solana devnet: write anchors and read them back by the anchoring key, which stays on
+  the host (W3-06). Sending needs the owner's yes. Written and tested on a local chain; nothing
+  has been sent to devnet
+- [ ] 09-03: ICP: an anchor canister, tested on a local replica. Deploying it publicly spends
+  cycles and is the owner's decision. Written and tested on a local network; nothing has been
+  deployed publicly
+- [ ] 09-04: EXPchain testnet and a zkBridge copy as witnesses. Testnet gas is the owner's to
+  claim. Written and tested on local chains with a stand-in for zkBridge; nothing has been sent to
+  a testnet
 
 #### Phase 10: Deploy admission and revocation
 **Goal**: The owner controls what runs, and can stop it
