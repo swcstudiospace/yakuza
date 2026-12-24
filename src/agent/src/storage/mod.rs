@@ -39,8 +39,8 @@ use self::image_pull_handler::ImagePullHandler;
 use self::local_handler::LocalHandler;
 use self::multi_layer_erofs::{handle_multi_layer_erofs_group, is_multi_layer_storage};
 use crate::mount::{
-    baremount_with_result, held_parent, hold_confined, is_mounted, refuses_links, remove_mounts,
-    unmount, MountResult,
+    baremount_with_result, held_parent, is_mounted, refuses_links, remove_mounts, unmount,
+    MountResult,
 };
 use crate::sandbox::{Sandbox, StorageState};
 
@@ -488,7 +488,7 @@ fn common_storage_handler(logger: &Logger, storage: &Storage) -> Result<MountGua
 fn detach_tree(path: &Path) -> Result<()> {
     // The hold on the mounted tree ends here, before the tree is detached.
     {
-        let held = hold_confined(path)?;
+        let held = confine::hold_confined(path)?;
         let named = confine::name_of(held.as_ref(), path);
         nix::mount::mount(
             None::<&str>,
@@ -580,7 +580,7 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
         pinned_options.push(option.clone());
     }
     let mount_point = Path::new(&storage.mount_point);
-    let held_destination = hold_confined(mount_point)?;
+    let held_destination = confine::hold_confined(mount_point)?;
     let destination = confine::name_of(held_destination.as_ref(), mount_point);
 
     for option in &pinned_options {
@@ -765,7 +765,7 @@ pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
     let read_only = storage.options.contains(&String::from("ro"));
     let mount_path = Path::new(&storage.mount_point);
     // Held, so that a link swapped in for the mount point is not walked.
-    let held = hold_confined(mount_path)?;
+    let held = confine::hold_confined(mount_path)?;
     let target = confine::name_of(held.as_ref(), mount_path);
     let metadata = target.metadata().inspect_err(|err| {
         error!(logger, "failed to obtain metadata for mount path";

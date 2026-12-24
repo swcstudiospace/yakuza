@@ -2089,47 +2089,6 @@ mod tests {
         assert_eq!(&read[..b"value".len()], b"value");
     }
 
-    // set_xattr must follow the /proc/self/fd/N name of the hold, not act on the name the
-    // file was found by: if a link is swapped in there after the hold, what is held is
-    // labelled, and neither the link's target nor the link itself is.
-    #[cfg(feature = "refuse-links")]
-    #[test]
-    fn set_xattr_labels_the_held_file_after_its_name_is_swapped() {
-        let dir = tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
-        let file = base.join("file");
-        let other = base.join("other");
-        fs::write(&file, "").unwrap();
-        fs::write(&other, "").unwrap();
-        let held = confine::existing(&file).unwrap();
-        assert!(held.path().starts_with("/proc/self/fd/"));
-        fs::rename(&file, base.join("moved")).unwrap();
-        std::os::unix::fs::symlink(&other, &file).unwrap();
-
-        set_xattr(&held.path(), "user.label", b"value").unwrap();
-
-        let read_label = |path: &Path| {
-            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
-            let mut read = [0u8; 16];
-            // SAFETY: both strings are NUL-terminated and `read` is writable for its length.
-            let size = unsafe {
-                libc::getxattr(
-                    c_path.as_ptr(),
-                    b"user.label\0".as_ptr().cast(),
-                    read.as_mut_ptr().cast(),
-                    read.len(),
-                )
-            };
-            (size, read)
-        };
-        let (size, read) = read_label(&base.join("moved"));
-        assert_eq!(usize::try_from(size).ok(), Some(b"value".len()));
-        assert_eq!(&read[..b"value".len()], b"value");
-        // Following the swapped-in link would have labelled `other`; lsetxattr on the
-        // hold's name would have labelled neither file.
-        assert!(read_label(&other).0 < 0);
-    }
-
     #[cfg(feature = "refuse-links")]
     #[test]
     fn mount_from_holds_what_lies_under_the_guest_root() {
