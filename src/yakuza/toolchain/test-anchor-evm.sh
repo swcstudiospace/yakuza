@@ -92,26 +92,25 @@ solc=()
 (cd "${here}" && forge build "${solc[@]}" --out "${out}" --cache-path "${work}/cache" test src >/dev/null)
 cd "${work}"
 
-# chain <name> <chain id>: starts a chain and sets url_<name>.
+# chain <name> <chain id> [<anvil arguments>...]: starts a chain and sets url_<name>.
 chain() {
-  local port=
-  anvil --chain-id "$2" --port 0 --slots-in-an-epoch 1 >"$1.log" 2>&1 &
+  local name="$1" id="$2" port=
+  shift 2
+  anvil --chain-id "${id}" --port 0 --slots-in-an-epoch 1 "$@" >"${name}.log" 2>&1 &
   chains+=($!)
   for _ in $(seq 100); do
-    port="$(sed -n 's/^Listening on 127\.0\.0\.1:\([0-9]*\)$/\1/p' "$1.log")"
+    port="$(sed -n 's/^Listening on 127\.0\.0\.1:\([0-9]*\)$/\1/p' "${name}.log")"
     [[ -z "${port}" ]] || break
     sleep 0.1
   done
-  [[ -n "${port}" ]] || { echo "FAIL: the chain $1 did not start" >&2; cat "$1.log" >&2; exit 1; }
-  printf -v "url_$1" 'http://127.0.0.1:%s' "${port}"
+  [[ -n "${port}" ]] || { echo "FAIL: the chain ${name} did not start" >&2; cat "${name}.log" >&2; exit 1; }
+  printf -v "url_${name}" 'http://127.0.0.1:%s' "${port}"
 }
-url_exp='' url_copy='' url_behind='' url_wrong=''
+url_exp='' url_exp_too='' url_copy='' url_copy_too='' url_behind='' url_wrong=''
 chain exp 18880
 chain copy 11155111
 chain behind 18880
 chain wrong 1
-# The same chain under another name, for the second node that a read asks.
-also() { printf '%s\n' "${1/127.0.0.1/localhost}"; }
 
 # The keys of anvil's published test accounts, which hold value on these chains and nowhere else.
 keystore() {
@@ -164,12 +163,19 @@ relay() {
   "${anchor}" relay "${url_exp}" "$1" password "${contract}" "${code}" sepolia "${witness}" \
     "${id}" "$2" "$3"
 }
+# second <name> <chain id>: a second node of a chain as it now is, forked from the first.
+second() {
+  local first="url_$1"
+  chain "$1_too" "$2" --fork-url "${!first}"
+}
 read_into() {
-  "${anchor}" read "${contract}" "${code}" "${writer}" "$1" "${url_exp}" "$(also "${url_exp}")"
+  second exp 18880
+  "${anchor}" read "${contract}" "${code}" "${writer}" "$1" "${url_exp}" "${url_exp_too}"
 }
 copy_into() {
+  second copy 11155111
   "${anchor}" read-copy sepolia "${witness}" "${copy_code}" "${contract}" "$1" \
-    "${url_copy}" "$(also "${url_copy}")"
+    "${url_copy}" "${url_copy_too}"
 }
 
 expect 0 "an anchor is written" write writer 3 "$(head_at ledger 3)"
@@ -263,29 +269,35 @@ expect 2 "one node is not enough" "${anchor}" read "${contract}" "${code}" "${wr
 expect 2 "nor one node twice" \
   "${anchor}" read "${contract}" "${code}" "${writer}" kept "${url_exp}" "${url_exp}/"
 said "nor one node twice" "already named"
+expect 2 "nor this machine under its other name" \
+  "${anchor}" read "${contract}" "${code}" "${writer}" kept "${url_exp}" "${url_exp/127.0.0.1/localhost}"
+said "nor this machine under its other name" "already named"
+expect 2 "nor one host on two ports" \
+  "${anchor}" read "${contract}" "${code}" "${writer}" kept https://node.example/rpc https://NODE.example.:8443/
+said "nor one host on two ports" "already named"
 expect 2 "nodes that disagree are refused" \
   "${anchor}" read "${contract}" "${code}" "${writer}" kept "${url_exp}" "${url_behind}"
 said "nodes that disagree are refused" "do not report the same anchors"
 expect 2 "a node on another chain is refused" \
   "${anchor}" read "${contract}" "${code}" "${writer}" kept "${url_exp}" "${url_wrong}"
 expect 2 "other code is refused" \
-  "${anchor}" read "${contract}" "${zeros}" "${writer}" kept "${url_exp}" "$(also "${url_exp}")"
+  "${anchor}" read "${contract}" "${zeros}" "${writer}" kept "${url_exp}" "${url_exp_too}"
 said "other code is refused" "does not run the code"
 expect 2 "another writer is refused" \
-  "${anchor}" read "${contract}" "${code}" "${bridge}" kept "${url_exp}" "$(also "${url_exp}")"
+  "${anchor}" read "${contract}" "${code}" "${bridge}" kept "${url_exp}" "${url_exp_too}"
 said "another writer is refused" "writer()(address) is"
 expect 2 "a witness of another contract is refused" \
   "${anchor}" read-copy sepolia "${witness}" "${copy_code}" "${bridge}" kept \
-  "${url_copy}" "$(also "${url_copy}")"
+  "${url_copy}" "${url_copy_too}"
 said "a witness of another contract is refused" "sourceAnchor()(address) is"
 expect 2 "the copy is not read on a mainnet" \
   "${anchor}" read-copy mainnet "${witness}" "${copy_code}" "${contract}" kept \
-  "${url_copy}" "$(also "${url_copy}")"
+  "${url_copy}" "${url_copy_too}"
 expect 2 "an address with no contract is refused" \
-  "${anchor}" read "${writer}" "${code}" "${writer}" kept "${url_exp}" "$(also "${url_exp}")"
+  "${anchor}" read "${writer}" "${code}" "${writer}" kept "${url_exp}" "${url_exp_too}"
 said "an address with no contract is refused" "there is no contract"
 expect 2 "plain HTTP to another machine is refused" \
   "${anchor}" read "${contract}" "${code}" "${writer}" kept http://192.0.2.1:8545 "${url_exp}"
 expect 2 "what is not an address is refused" \
-  "${anchor}" read --help "${code}" "${writer}" kept "${url_exp}" "$(also "${url_exp}")"
+  "${anchor}" read --help "${code}" "${writer}" kept "${url_exp}" "${url_exp_too}"
 same "no refused read touched the file" <(echo "as it was") kept

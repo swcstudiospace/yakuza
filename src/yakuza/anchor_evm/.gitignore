@@ -1,2 +1,6 @@
 out/
 cache/
+# An anchoring key and its password belong outside the repository. These are the names that are
+# easiest to create here by mistake.
+anchoring
+password

@@ -23,7 +23,8 @@
 #
 # What reading trusts. A node's answer carries no proof here, so two nodes or more are asked and
 # must report the same anchors, which holds as long as one of them is honest. Choose nodes run by
-# different parties, none by whoever holds the ledger. Each node must show the code with the hash
+# different parties, none by whoever holds the ledger, and take their addresses from nobody who
+# holds it: this script cannot tell that two addresses lead to one server. Each node must show the code with the hash
 # given, and the settings given: code that has no way to change a setting or take a line out.
 # These are witnesses. The required anchors are on Solana and ICP.
 set -uo pipefail
@@ -197,14 +198,25 @@ relay_anchor() {
   echo "sent to zkBridge for ${witness} on $6, for a fee of ${fee} wei: ${line}"
 }
 
-# The machine and port a URL reaches, so that one node is not asked twice and counted as two.
+# What tells one node from another, to catch the same node named twice: the host of an https URL,
+# whatever its port or path, or the port of a node on this machine, under either of its names. It
+# catches a mistake, not a lie: two names can still lead to one server, so the caller has to choose
+# nodes of different parties.
 node_of() {
-  local rest="${1#*://}"
+  local rest="${1#*://}" host port=80
   rest="${rest%%[/?#]*}"
   rest="${rest##*@}"
-  if [[ "$1" == https://* ]]; then rest="${rest%:443}"; else rest="${rest%:80}"; fi
-  rest="${rest,,}"
-  printf '%s\n' "${rest%.}"
+  host="${rest,,}"
+  if [[ "${host}" =~ ^(.*):([0-9]*)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    [[ -z "${BASH_REMATCH[2]}" ]] || port="${BASH_REMATCH[2]}"
+  fi
+  while [[ "${host}" == *. ]]; do host="${host%.}"; done
+  if [[ "${host}" =~ ^(localhost|127(\.[0-9]+){1,3}|\[::1\])$ ]]; then
+    printf 'this machine, port %d\n' "$((10#${port}))"
+  else
+    printf '%s\n' "${host}"
+  fi
 }
 
 # lines <contract> <file>: every line that the node reports at ${block}.
@@ -233,7 +245,7 @@ lines() {
 # read_nodes <chain-id> <contract> <code-sha256> <anchors-file> <signature> <expected>
 # (pairs of settings, ended by --) <rpc-url>...
 read_nodes() {
-  local id="$1" contract="$2" hash="$3" out="$4" node number=0 seen=" " settings=() index
+  local id="$1" contract="$2" hash="$3" out="$4" node number=0 seen="" settings=() index
   shift 4
   while [[ "$1" != -- ]]; do
     settings+=("$1" "$2")
@@ -243,8 +255,8 @@ read_nodes() {
   (($# >= 2)) || fail "ask two nodes or more"
   for node in "$@"; do
     endpoint "${node}"
-    [[ "${seen}" != *" $(node_of "${node}") "* ]] || fail "${node} is a node already named"
-    seen+="$(node_of "${node}") "
+    [[ "${seen}" != *"|$(node_of "${node}")|"* ]] || fail "${node} is a node already named"
+    seen+="|$(node_of "${node}")|"
   done
   case "${block_tag}" in
     finalized | safe | latest) ;;

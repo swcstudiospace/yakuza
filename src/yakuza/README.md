@@ -302,12 +302,13 @@ To deploy, which spends testnet gas that the owner claims from the faucet:
 
 ```sh
 cd anchor_evm
-cast wallet new . anchoring          # an encrypted key; chmod 600 it and the password file
+cast wallet new ~/.yakuza anchoring  # an encrypted key, kept outside the repository
+# Put its password in ~/.yakuza/password, then: chmod 600 ~/.yakuza/anchoring ~/.yakuza/password
 bridge=0xa8a4547Be2eCe6Dde2Dd91b4A5adFe4A043b21C7     # zkBridge, on all three testnets
 forge create src/YakuzaAnchor.sol:YakuzaAnchor --broadcast --rpc-url <expchain> \
-  --keystore anchoring --password-file password --constructor-args <writer> $bridge
+  --keystore ~/.yakuza/anchoring --password-file ~/.yakuza/password --constructor-args <writer> $bridge
 forge create src/YakuzaWitness.sol:YakuzaWitness --broadcast --rpc-url <sepolia> \
-  --keystore anchoring --password-file password --constructor-args $bridge 131 <anchor-contract>
+  --keystore ~/.yakuza/anchoring --password-file ~/.yakuza/password --constructor-args $bridge 131 <anchor-contract>
 ./anchor-evm.sh hash out/YakuzaAnchor.sol/YakuzaAnchor.json     # <code-sha256> for write and read
 ./anchor-evm.sh hash out/YakuzaWitness.sol/YakuzaWitness.json   # and for read-copy
 ```
@@ -320,7 +321,8 @@ Sepolia 119, BSC testnet 103). Polyhedra's [RPC](https://docs.polyhedra.network/
 - A reader gets the addresses, the writer and the code hashes from somewhere the ledger's holder
   cannot change. The code hash is that of the source here, so build it yourself.
 - An answer from an EVM node carries no proof, so two nodes or more must agree. One honest node is
-  enough to stop another from hiding or adding a line.
+  enough to stop another from hiding or adding a line. The script refuses the same host twice, and
+  cannot tell that two hosts are one server: take the addresses from nobody who holds the ledger.
 - zkBridge is a hosted service behind a contract that its operator can upgrade. It could deliver
   late, not at all, or something that was never sent. That is why its copy is only a witness.
 - A testnet can be reset, so these anchors are evidence for testing, not a lasting record.
