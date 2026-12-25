@@ -20,7 +20,8 @@
 #
 # The anchoring key stays on the host, where no workload can reach it, and signs nothing else. The
 # owner's key is another one and never goes to a host that runs sandboxes: write statements from
-# the owner's own machine, and give hosts only the address, which is all that reading takes.
+# the owner's own machine, and give hosts only the address, which is all that reading takes. A key
+# that has signed an anchor is on such a host, so `read` refuses its statements.
 #
 # What reading trusts. No node can make up an anchor: each is taken from a transaction whose
 # signature by the anchoring key is verified here. A node can hide one, or call a transaction
@@ -44,7 +45,7 @@ marks='yakuza-anchor-v1 '
 if [[ "${1:-}" == --statements ]]; then
   shift
   a_line="a statement" noun=statement verifier="${ADMISSION_VERIFY:-}" verifier_name=ADMISSION_VERIFY
-  marks='yakuza-(grant|revoke)-v1 '
+  marks='yakuza-(anchor|grant|revoke)-v1 '
 fi
 
 need_verifier() {
@@ -142,6 +143,10 @@ anchors() {
     fail "the key did not sign ${signature}, whatever the node says"
   [[ "${marked}" == false || -s "${work}/memos" ]] ||
     fail "${a_line} memo that cannot be read in ${signature}"
+  # admission_verify prints the key's anchors too, so that they are seen here.
+  if [[ "${noun}" == statement ]] && grep -q '^yakuza-anchor-v1 ' "${work}/memos"; then
+    fail "the key has signed an anchor, so it is no owner's key: ${signature}"
+  fi
   cat -- "${work}/memos"
 }
 

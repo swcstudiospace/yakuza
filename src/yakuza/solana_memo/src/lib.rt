@@ -12,9 +12,11 @@
 
 #![dialect(Rust)]
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::{fs, io};
 
 use chainfile::{Input, invalid};
 
@@ -236,6 +238,21 @@ pub fn read<'a>(
     })
 }
 
+/// Writes a file of the caller's own in place of whatever the path names, so that a link left
+/// there is replaced, not followed.
+fn write_new(path: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(bytes)
+}
+
 /// The `transaction` command of the offline checkers: `<address> <id> <file> <message>
 /// <signature> <public-key>`. For a transaction in `file` that names the address as a signer,
 /// writes what was signed, the signature and the key for the caller to verify, prints the memos,
@@ -260,9 +277,9 @@ pub fn command(arguments: &[OsString], tags: &[&str]) -> io::Result<u8> {
         Err(Refusal::NotSigned) => return Ok(1),
         Err(refusal) => return Err(invalid(format!("the transaction is refused: {refusal:?}"))),
     };
-    fs::write(message, signed.message)?;
-    fs::write(signature, signed.signature)?;
-    fs::write(public, [ED25519_DER.as_slice(), &key].concat())?;
+    write_new(message, signed.message)?;
+    write_new(signature, signed.signature)?;
+    write_new(public, &[ED25519_DER.as_slice(), &key].concat())?;
     for memo in signed.memos.iter().rev() {
         println!("{memo}");
     }
@@ -365,6 +382,48 @@ mod tests {
             let bytes = wire(false, &[KEY], memo_program(), &[datum]);
             assert_eq!(read(&bytes, &ID, &KEY, &[TAG]), Err(Refusal::TwoLines));
         }
+    }
+
+    #[test]
+    fn only_a_key_that_did_not_sign_gives_one() {
+        let directory = std::env::temp_dir().join(format!("solana-memo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        let file = |name: &str| directory.join(name).into_os_string();
+        let zeros = OsString::from("1".repeat(32));
+        let id = OsString::from("1".repeat(64));
+        let run = |bytes: &[u8]| {
+            fs::write(directory.join("transaction"), bytes).unwrap();
+            let arguments = [
+                zeros.clone(),
+                id.clone(),
+                file("transaction"),
+                file("message"),
+                file("signature"),
+                file("public"),
+            ];
+            command(&arguments, &[TAG])
+        };
+        // Not a transaction at all, or not the one asked for: an error, never 1.
+        assert!(run(b"junk").is_err());
+        assert!(run(&wire(false, &[KEY], memo_program(), &[b"tag one"])).is_err());
+        assert!(command(&[OsString::from("short")], &[TAG]).is_err());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn what_is_written_replaces_a_link_and_leaves_its_target() {
+        let directory = std::env::temp_dir().join(format!("solana-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        let (target, link) = (directory.join("target"), directory.join("link"));
+        fs::write(&target, b"kept").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_new(link.as_os_str(), b"new").unwrap();
+        write_new(link.as_os_str(), b"newer").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"kept");
+        assert_eq!(fs::read(&link).unwrap(), b"newer");
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

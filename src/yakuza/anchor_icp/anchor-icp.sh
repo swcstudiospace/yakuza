@@ -7,11 +7,11 @@
 #   anchor-icp.sh --statements write <url> <root-key> <canister> <module-sha256> <identity> grant|revoke <authority> <deploy>
 #   anchor-icp.sh --statements read  <url> <root-key> <canister> <module-sha256> <statements-file>
 #
-# Statements need a canister of their own, installed with the owner's identity as its writer. The
-# owner's identity never goes to a host that runs sandboxes: write from the owner's own machine,
-# and give hosts only what reading takes. ADMISSION_VERIFY names admission_verify, and `read`
-# writes the file that `admission_verify check --icp` takes. Below, "anchor" stands for either.
-# A list may hold lines of both kinds, and each reader takes only its own.
+# Statements need a canister of their own, installed to hold statements and with the owner's
+# identity as its writer: a canister takes one kind of line only. The owner's identity never goes
+# to a host that runs sandboxes: write from the owner's own machine, and give hosts only what
+# reading takes. ADMISSION_VERIFY names admission_verify, and `read` writes the file that
+# `admission_verify check --icp` takes. Below, "anchor" stands for either.
 #
 # <url> is a gateway to the network. <root-key> is that network's: `mainnet`, or its 266
 # hexadecimal digits, or `fetch`, which takes the gateway's word for the key and is only for a
@@ -36,8 +36,6 @@ did="${here}/canister/yakuza_anchor.did"
 icp="${ICP_BIN:-icp}"
 anchor_line='yakuza-anchor-v1 [0-9a-f]{64} (0|[1-9][0-9]*) [0-9a-f]{64}'
 statement_line='yakuza-(grant|revoke)-v1 [0-9a-f]{64} [0-9a-f]{64}'
-# What the canister may hold.
-any_line="(${anchor_line}|${statement_line})"
 # The network is always named here, so neither of these may name another.
 unset ICP_ENVIRONMENT ICP_NETWORK
 
@@ -125,18 +123,19 @@ read_anchors() {
     ((pages += 1))
     ((pages <= 1000)) || fail "the canister's list has no end"
     answer="$(call anonymous anchors "(${start} : nat64)")" || fail "could not read the ${noun}s"
-    # Nothing but anchor and statement lines in a vector: anything else is not the canister's interface.
-    rest="$(sed -E "s/\"${any_line}\";?//g; s/vec|[(){},[:space:]]//g" <<<"${answer}")" ||
+    # A vector of strings and nothing else, and every string, whole, a line of the kind asked for.
+    rest="$(sed -E 's/"([^"\\]|\\.)*";?//g; s/vec|[(){},[:space:]]//g' <<<"${answer}")" ||
       fail "could not take the answer in"
-    [[ -z "${rest//$'\n'/}" ]] || fail "the answer is not a list of anchor and statement lines"
+    [[ -z "${rest//$'\n'/}" ]] || fail "the answer is not a list of ${noun} lines"
     status=0
-    found="$(grep -oE "\"${any_line}\"" <<<"${answer}")" || status=$?
+    found="$(grep -oE '"([^"\\]|\\.)*"' <<<"${answer}")" || status=$?
     # 1 is a page with no lines, the end of the list. Anything above it is a failure.
     ((status != 1)) || break
     ((status == 0)) || fail "could not take the answer in"
-    # Only the lines of the kind asked for are kept. None on a page is no failure.
-    tr -d '"' <<<"${found}" | { grep -xE "${wanted}" || (($? == 1)); } >>"${work}/lines" ||
-      fail "could not take the answer in"
+    status=0
+    grep -qvxE "\"${wanted}\"" <<<"${found}" || status=$?
+    ((status == 1)) || fail "the answer is not a list of ${noun} lines"
+    tr -d '"' <<<"${found}" >>"${work}/lines" || fail "could not take the answer in"
     count="$(wc -l <<<"${found}")" || fail "could not take the answer in"
     ((start += count))
   done

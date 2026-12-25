@@ -239,13 +239,14 @@ elif case == "unreadable":
     # A memo program that is not known: the node's list shows the memo.
     unread = transaction(6, line(7), program=UNKNOWN)
     first, second = node(good + [unread]), node(good + [unread])
-elif case in ("statements", "unreadable-statement"):
-    # The key's grant and revocation, among its anchor and someone else's grant.
+elif case in ("statements", "unreadable-statement", "anchoring-owner"):
+    # The key's grant and revocation beside someone else's grant and anchor. In one case the key
+    # has also signed an anchor, as only a key on a host does.
     held = [
         transaction(1, grant),
         transaction(2, grant, signer="stranger"),
-        transaction(3, line(1)),
-        transaction(4, revocation, program=NEWER if case == "statements" else UNKNOWN),
+        transaction(3, line(1), signer="anchoring" if case == "anchoring-owner" else "stranger"),
+        transaction(4, revocation, program=UNKNOWN if case == "unreadable-statement" else NEWER),
     ]
     first, second = node(held), node(held)
 elif case == "two-lines":
@@ -280,10 +281,12 @@ expect 2 "mainnet is refused even when named" \
 history statements
 expect 0 "the key's statements are read" "${anchor}" --statements read "${key}" stated "${nodes[@]}"
 same "and only those, oldest first" expected stated
-expect 0 "its anchors are read beside them" "${anchor}" read "${key}" anchors "${nodes[@]}"
-same "and no statement among them" <(line 1 "$(printf 'cd%.0s' {1..32})") anchors
 cp stated other
 expect 1 "a revoked deploy is refused" admits --solana stated --icp other
+history anchoring-owner
+expect 2 "a key that anchors is no owner's" "${anchor}" --statements read "${key}" kept "${nodes[@]}"
+expect 0 "though its anchors are read" "${anchor}" read "${key}" anchors "${nodes[@]}"
+same "without its statements" <(line 1 "$(printf 'cd%.0s' {1..32})") anchors
 history unreadable-statement
 expect 2 "a revocation that cannot be read is not dropped" \
   "${anchor}" --statements read "${key}" kept "${nodes[@]}"
@@ -408,3 +411,9 @@ expect 0 "the owner revokes it" state revoke
 expect 0 "the statements are read again" statements_into stated
 same "the grant and its revocation" <(printf '%s\n' "${grant}" "${revocation}") stated
 expect 1 "a revoked deploy is refused" admits --solana stated --icp elsewhere
+expect 0 "the owner grants it again" state grant
+expect 0 "the statements are read once more" statements_into stated
+same "all three, in order" <(printf '%s\n' "${grant}" "${revocation}" "${grant}") stated
+expect 1 "and a revoked deploy stays refused" admits --solana stated --icp elsewhere
+expect 2 "the anchoring key is no owner's" \
+  "${anchor}" --statements read "${address}" kept "${url}" http://localhost:18899

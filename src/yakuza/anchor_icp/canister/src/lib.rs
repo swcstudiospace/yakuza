@@ -3,7 +3,8 @@
 //! An anchor canister: a ledger's anchors, or an owner's grants and revocations of deploys, on the
 //! Internet Computer.
 //!
-//! One identity, named when the canister is installed, adds lines. Anyone reads them all.
+//! One identity, named when the canister is installed, adds lines. Anyone reads them all. Whether
+//! the list holds anchors or statements is also named then, and it takes no other.
 //! Both are update calls, so the subnet signs what it answers and a reader checks that signature
 //! against the network's root key: no single node can make an anchor up or leave one out.
 //!
@@ -26,12 +27,14 @@ thread_local! {
     static LOG: RefCell<Log> = RefCell::default();
 }
 
+/// `statements` makes the list one of grants and revocations instead of anchors.
 #[init]
-fn init(writer: Principal) {
+fn init(writer: Principal, statements: bool) {
     if writer == Principal::anonymous() {
         trap("the writer cannot be anonymous: anyone could write lines");
     }
     WRITER.set(writer);
+    LOG.set(Log::of(statements));
 }
 
 /// An upgrade would lose the list. Trapping here undoes the whole upgrade.

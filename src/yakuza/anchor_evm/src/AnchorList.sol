@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.30;
 
-/// @notice Lines that can be added to and never changed or removed. Only a line in one of the forms
-/// `yakuza-anchor-v1 <ledger-id> <count> <head>`, `yakuza-grant-v1 <authority> <deploy>` and
-/// `yakuza-revoke-v1 <authority> <deploy>` gets in, so nothing added by mistake can spoil the list
-/// for its readers. Adding a line that is already held does nothing, so a write or a delivery can be
-/// repeated safely.
+/// @notice Lines that can be added to and never changed or removed. A list holds anchors,
+/// `yakuza-anchor-v1 <ledger-id> <count> <head>`, or statements,
+/// `yakuza-grant-v1 <authority> <deploy>` and `yakuza-revoke-v1 <authority> <deploy>`, never both,
+/// as set when it is deployed. So whoever writes a ledger's anchors cannot put a grant where a host
+/// would read one, and nothing added by mistake can spoil the list for its readers. Adding a line
+/// that is already held does nothing, so a write or a delivery can be repeated safely.
 abstract contract AnchorList {
     /// @notice The most lines that one call of `page` returns.
     uint256 public constant PAGE = 500;
+
+    /// @notice Whether the list holds statements, not anchors. Nothing changes it after the
+    /// constructor.
+    bool public statements;
 
     string[] private lines;
     mapping(bytes32 lineHash => bool isHeld) private held;
@@ -16,6 +21,10 @@ abstract contract AnchorList {
     event Anchored(uint256 indexed index, string line);
 
     error NotALine();
+
+    constructor(bool statements_) {
+        statements = statements_;
+    }
 
     /// @notice How many lines are held.
     function count() external view returns (uint256) {
@@ -39,7 +48,9 @@ abstract contract AnchorList {
     }
 
     function add(string calldata line) internal {
-        if (!isAnchorLine(bytes(line)) && !isStatementLine(bytes(line))) revert NotALine();
+        if (!(statements ? isStatementLine(bytes(line)) : isAnchorLine(bytes(line)))) {
+            revert NotALine();
+        }
         if (holds(line)) return;
         held[keccak256(bytes(line))] = true;
         lines.push(line);

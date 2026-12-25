@@ -12,10 +12,10 @@
 # With --statements first, `write` and `relay` take `grant|revoke <authority> <deploy>` where they
 # take a ledger id, a count and a head, and `read` and `read-copy` write the files that
 # `admission_verify check --expchain` and `--bridge` take. ADMISSION_VERIFY names admission_verify.
-# Statements need contracts of their own, deployed with the owner's account as writer. The owner's
-# key never goes to a host that runs sandboxes: write from the owner's own machine, and give hosts
-# only what reading takes. A list may hold lines of both kinds, and each reader takes only its own.
-# Below, "anchor" stands for either.
+# Statements need contracts of their own, deployed to hold statements and with the owner's account
+# as writer: a contract takes one kind of line only. The owner's key never goes to a host that runs
+# sandboxes: write from the owner's own machine, and give hosts only what reading takes. Below,
+# "anchor" stands for either.
 #
 # <contract> is the YakuzaAnchor on EXPchain and <witness> the YakuzaWitness that holds its copy.
 # <copy-chain> is sepolia or bsc-testnet. <keystore> is an encrypted key file that `cast wallet`
@@ -47,10 +47,8 @@ max_fee="${ZKBRIDGE_MAX_FEE_WEI:-10000000000000000}"
 # that does not know the tag.
 block_tag="${EVM_ANCHOR_BLOCK:-finalized}"
 cast="${CAST_BIN:-cast}"
-anchor_line='yakuza-anchor-v1 [0-9a-f]{64} (0|[1-9][0-9]*) [0-9a-f]{64}'
-statement_line='yakuza-(grant|revoke)-v1 [0-9a-f]{64} [0-9a-f]{64}'
-# What a contract may hold.
-any_line="^(${anchor_line}|${statement_line})\$"
+anchor_line='^yakuza-anchor-v1 [0-9a-f]{64} (0|[1-9][0-9]*) [0-9a-f]{64}$'
+statement_line='^yakuza-(grant|revoke)-v1 [0-9a-f]{64} [0-9a-f]{64}$'
 # Nothing from the caller's environment may choose a key, a node or a setting of cast's.
 unset "${!ETH_@}" "${!FOUNDRY_@}" "${!CAST_@}"
 # cast is run from another directory, so a path to it cannot stay relative.
@@ -66,11 +64,11 @@ fail() {
 }
 
 # What is read and written, and the tool that knows its lines.
-wanted="${anchor_line}" noun=anchor a_line="an anchor"
+wanted="${anchor_line}" holds_statements=false noun=anchor a_line="an anchor"
 verifier="${ANCHOR_VERIFY:-}" verifier_name=ANCHOR_VERIFY
 if [[ "${1:-}" == --statements ]]; then
   shift
-  wanted="${statement_line}" noun=statement a_line="a statement"
+  wanted="${statement_line}" holds_statements=true noun=statement a_line="a statement"
   verifier="${ADMISSION_VERIFY:-}" verifier_name=ADMISSION_VERIFY
 fi
 
@@ -201,7 +199,7 @@ write_anchor() {
   line="$(anchor_line_of "$6" "$7" "$8")" || exit 2
   prepare_send "$1" "${keystore}" "${password}" "${contract}" "$5"
   send "${keystore}" "${password}" "${contract}" 'anchor(string)' "${line}" ||
-    fail "could not confirm that the ${noun} was written: writing it again adds nothing"
+    fail "could not confirm that the ${noun} was written: check that the key is the contract's writer and read the list; writing it again adds nothing"
   holds "${contract}" "${line}" || fail "the contract does not hold the ${noun} that was sent"
   echo "written to ${contract}: ${line}"
 }
@@ -260,15 +258,13 @@ lines() {
     ((pages += 1))
     ((pages <= 1000)) || fail "the contract's list is too long"
     reply="$(call "${contract}" 'page(uint256)(string[])' "${start}")" || fail "could not read the ${noun}s"
-    found="$(jq -ser --arg line "${any_line}" '
+    found="$(jq -ser --arg line "${wanted}" '
       if length == 1 and (.[0] | type) == "array" and (.[0] | length) == 1
          and (.[0][0] | type) == "array" and (.[0][0] | length) > 0
          and all(.[0][0][]; type == "string" and (contains("\n") | not) and test($line))
-      then .[0][0][] else error("not anchor or statement lines") end' <<<"${reply}")" ||
-      fail "the answer is not a list of anchor and statement lines"
-    # Only the lines of the kind asked for are kept. None on a page is no failure.
-    { grep -xE "${wanted}" <<<"${found}" || (($? == 1)); } >>"${file}" ||
-      fail "could not take the answer in"
+      then .[0][0][] else error("not the lines asked for") end' <<<"${reply}")" ||
+      fail "the answer is not a list of ${noun} lines"
+    printf '%s\n' "${found}" >>"${file}" || fail "could not take the answer in"
     held="$(wc -l <<<"${found}")" || fail "could not take the answer in"
     ((start += held))
   done
@@ -344,7 +340,9 @@ case "${1:-}" in
     address "$2" "the anchor contract"
     code_hash "$3"
     address "$4" "the writer"
-    read_nodes "${expchain_id}" "$2" "$3" "$5" 'writer()(address)' "$4" -- "${@:6}"
+    read_nodes "${expchain_id}" "$2" "$3" "$5" \
+      'writer()(address)' "$4" \
+      'statements()(bool)' "${holds_statements}" -- "${@:6}"
     ;;
   read-copy)
     [[ $# -ge 8 ]] || fail "read-copy takes the copy's chain, a witness, its code hash, the anchor contract, a file for the anchors and two nodes or more"
@@ -356,7 +354,8 @@ case "${1:-}" in
     read_nodes "${copy_id}" "$3" "$4" "$6" \
       'bridge()(address)' "${bridge_address}" \
       'sourceChainId()(uint16)' "${expchain_zk}" \
-      'sourceAnchor()(address)' "$5" -- "${@:7}"
+      'sourceAnchor()(address)' "$5" \
+      'statements()(bool)' "${holds_statements}" -- "${@:7}"
     ;;
   hash)
     [[ $# -eq 2 ]] || fail "hash takes a forge artifact"

@@ -112,7 +112,7 @@ cd "${work}"
 
 on() { "${icp}" "$@" --network "${url}" --root-key "${root}" --identity anchoring; }
 canister="$(on canister create --detached --quiet)"
-on canister install "${canister}" --wasm "${wasm}" --args "(principal \"${writer}\")" >/dev/null
+on canister install "${canister}" --wasm "${wasm}" --args "(principal \"${writer}\", false)" >/dev/null
 module="$(sha256sum "${wasm}" | cut -d' ' -f1)"
 
 write() { "${anchor}" write "${url}" "${root}" "${canister}" "${module}" "$@"; }
@@ -126,7 +126,7 @@ said "a canister with a controller is not read" "has a controller"
 expect 2 "nor written to" write anchoring "${id}" 3 "$(head_at ledger 3)"
 said "nor written to" "has a controller"
 expect 1 "the canister is not upgraded" \
-  on canister install "${canister}" --wasm "${wasm}" --mode upgrade --args "(principal \"${writer}\")"
+  on canister install "${canister}" --wasm "${wasm}" --mode upgrade --args "(principal \"${writer}\", false)"
 said "the canister is not upgraded" "an anchor canister is not upgraded"
 
 on canister settings update "${canister}" --remove-controller "${writer}" --force >/dev/null
@@ -143,14 +143,14 @@ expect 2 "nothing is written to a canister with other code" \
 said "nothing is written to a canister with other code" "does not run the code"
 expect 1 "what is not an anchor is refused by the canister itself" \
   on canister call "${canister}" anchor '("not an anchor")'
-said "what is not an anchor is refused by the canister itself" "that is not an anchor or statement line"
+said "what is not an anchor is refused by the canister itself" "that is not a line this list takes"
 
 expect 0 "with no controller the anchors are read" read_into anchors
 cat out.log
 printf '%s\n' "$(line 3 "$(head_at ledger 3)")" "$(line 5 "$(head_at ledger 5)")" >expected
 same "exactly what the anchoring identity wrote, once each and in order" expected anchors
 expect 1 "no one can reinstall it" \
-  on canister install "${canister}" --wasm "${wasm}" --mode reinstall --args "(principal \"${writer}\")"
+  on canister install "${canister}" --wasm "${wasm}" --mode reinstall --args "(principal \"${writer}\", false)"
 
 # Until both chains are read in one place, a copy stands in for the other.
 cp anchors other
@@ -188,7 +188,7 @@ same "no refused read touched the file" <(echo "as it was") kept
 # Grants and revocations, in a canister of their own that only the owner writes.
 owner="$("${icp}" identity principal --identity owner)"
 statements="$(on canister create --detached --quiet)"
-on canister install "${statements}" --wasm "${wasm}" --args "(principal \"${owner}\")" >/dev/null
+on canister install "${statements}" --wasm "${wasm}" --args "(principal \"${owner}\", true)" >/dev/null
 on canister settings update "${statements}" --remove-controller "${writer}" --force >/dev/null
 authority="$(printf '1a%.0s' {1..32})"
 digest="$(printf '2b%.0s' {1..32})"
@@ -220,16 +220,25 @@ expect 0 "the statements are read again" statements_into revoked
 same "the grant and its revocation" <(printf '%s\n' "${grant}" "${revocation}") revoked
 expect 1 "a deploy revoked on ICP alone is refused" admits --solana elsewhere --icp revoked
 
-# A list may hold both kinds, and each reader takes only its own.
-expect 0 "an anchor lands among the statements" \
+expect 0 "granting it again is accepted" state owner grant
+expect 0 "the statements are read once more" statements_into again
+same "and nothing was added" revoked again
+expect 1 "so a revoked deploy stays refused" admits --solana elsewhere --icp again
+
+# A canister takes one kind of line, so the anchoring identity cannot put a grant where a host reads.
+expect 2 "the anchor canister takes no statement" \
+  "${anchor}" --statements write "${url}" "${root}" "${canister}" "${module}" anchoring \
+  grant "${authority}" "${digest}"
+expect 2 "a statements canister takes no anchor" \
   "${anchor}" write "${url}" "${root}" "${statements}" "${module}" owner "${id}" 3 "$(head_at ledger 3)"
-expect 0 "and the statements are still read" statements_into mixed
-same "without it" revoked mixed
-expect 0 "the anchor reader takes it" \
-  "${anchor}" read "${url}" "${root}" "${statements}" "${module}" found
-same "and nothing else" <(line 3 "$(head_at ledger 3)") found
+expect 2 "an anchor canister is not read for statements" \
+  "${anchor}" --statements read "${url}" "${root}" "${canister}" "${module}" kept
+said "an anchor canister is not read for statements" "not a list of statement lines"
+expect 2 "nor a statements canister for anchors" \
+  "${anchor}" read "${url}" "${root}" "${statements}" "${module}" kept
+said "nor a statements canister for anchors" "not a list of anchor lines"
 expect 1 "what is not a statement is refused by the canister itself" \
   "${icp}" canister call "${statements}" anchor "(\"yakuza-grant-v1 ${authority}\")" \
   --network "${url}" --root-key "${root}" --identity owner
 said "what is not a statement is refused by the canister itself" \
-  "that is not an anchor or statement line"
+  "that is not a line this list takes"

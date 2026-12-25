@@ -270,7 +270,7 @@ cargo build --locked --release --target wasm32-unknown-unknown
 icp canister create --detached --network ic
 icp canister install <canister> --network ic \
   --wasm target/wasm32-unknown-unknown/release/yakuza_anchor_canister.wasm \
-  --args '(principal "<anchoring-identity-principal>")'
+  --args '(principal "<anchoring-identity-principal>", false)'  # true for a list of statements
 icp canister settings update <canister> --remove-controller <your-principal> --network ic
 ```
 
@@ -295,8 +295,8 @@ anchor_evm/anchor-evm.sh hash <artifact>
 These are witnesses beside the two required chains. `YakuzaAnchor` (`anchor_evm/src/`) on EXPchain
 testnet keeps the lines that one writer adds; `relay` has it send one of them through zkBridge to a
 `YakuzaWitness` on Sepolia or BSC testnet (`<copy-chain>` is `sepolia` or `bsc-testnet`), which
-takes a line only from zkBridge and only as sent by that contract. Both take only lines in the form
-of an anchor. Neither has an owner, an upgrade or a way to remove a line. `read`'s file goes to `anchor_verify check --expchain` and
+takes a line only from zkBridge and only as sent by that contract. Both take only lines of the one
+kind they were deployed for, anchors or statements. Neither has an owner, an upgrade or a way to remove a line. `read`'s file goes to `anchor_verify check --expchain` and
 `read-copy`'s to `--bridge`; leaving either out changes nothing, and a conflict on either refuses.
 The script needs Foundry's `cast`, jq and, to write, `anchor_verify`. CI installs the Foundry that
 `anchor_evm/tools/package-lock.json` pins by hash, and runs the script against chains
@@ -311,14 +311,15 @@ cast wallet new ~/.yakuza anchoring  # an encrypted key, kept outside the reposi
 # Put its password in ~/.yakuza/password, then: chmod 600 ~/.yakuza/anchoring ~/.yakuza/password
 bridge=0xa8a4547Be2eCe6Dde2Dd91b4A5adFe4A043b21C7     # zkBridge, on all three testnets
 forge create src/YakuzaAnchor.sol:YakuzaAnchor --broadcast --rpc-url <expchain> \
-  --keystore ~/.yakuza/anchoring --password-file ~/.yakuza/password --constructor-args <writer> $bridge
+  --keystore ~/.yakuza/anchoring --password-file ~/.yakuza/password --constructor-args <writer> $bridge false
 forge create src/YakuzaWitness.sol:YakuzaWitness --broadcast --rpc-url <sepolia> \
-  --keystore ~/.yakuza/anchoring --password-file ~/.yakuza/password --constructor-args $bridge 131 <anchor-contract>
+  --keystore ~/.yakuza/anchoring --password-file ~/.yakuza/password --constructor-args $bridge 131 <anchor-contract> false
 ./anchor-evm.sh hash out/YakuzaAnchor.sol/YakuzaAnchor.json     # <code-sha256> for write and read
 ./anchor-evm.sh hash out/YakuzaWitness.sol/YakuzaWitness.json   # and for read-copy
 ```
 
-The chain ids in the constructor and in zkBridge's calls are zkBridge's own (EXPchain testnet 131,
+The last constructor argument says what the list holds: `false` for anchors, `true` for statements
+(see Admission). A contract takes no other kind. The chain ids in the constructor and in zkBridge's calls are zkBridge's own (EXPchain testnet 131,
 Sepolia 119, BSC testnet 103). Polyhedra's [RPC](https://docs.polyhedra.network/expchain/rpc),
 [faucet](https://docs.polyhedra.network/expchain/faucet) and
 [zkBridge](https://docs.polyhedra.network/expchain/zkbridge) pages give the endpoints.
@@ -392,15 +393,18 @@ copy, as they do for anchors.
 - **The owner's key never goes to a host that runs sandboxes** (W3-06), and it is not the anchoring
   key, which does. Whoever holds it can admit anything.
 - Statements need a canister and contracts of their own, deployed as above with the owner as the
-  writer. On Solana the address of the owner's key is what a host is told to read.
+  writer and `true` for statements. A list takes one kind of line, so the anchoring key, which is on
+  a host, cannot put a grant where a host reads.
+- On Solana the address of the owner's key is what a host is told to read. `read` refuses a key that
+  has signed an anchor, since such a key has been on a host. Use a new key for the owner and never
+  anything else.
 - A host has to get the address, the canister, the contracts and the code hashes from somewhere a
   workload cannot change.
 - `read` fails, and leaves the file as it was, if nodes disagree or a statement cannot be read. It
   says nothing about how old a file left from an earlier read is: how long a host may trust one is
   the next part's to bound.
-- A list may hold anchors and statements, and each reader takes only its own.
-- The canister keeps its last 1,000 places for revocations, so a list full of other lines still
-  takes them.
+- The canister counts grants and revocations apart, 100,000 of each, so a full list of grants can
+  still be revoked, every one.
 
 CI writes, reads and checks statements on local chains. **Nothing has been sent to a public
 network:** that needs the owner's yes.

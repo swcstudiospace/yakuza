@@ -144,9 +144,9 @@ bridge="$(deploy "${url_exp}" StandInBridge)"
 [[ "$(deploy "${url_copy}" StandInBridge)" == "${bridge}" ]]
 [[ "$(deploy "${url_behind}" StandInBridge)" == "${bridge}" ]]
 export ZKBRIDGE_ADDRESS="${bridge}"
-contract="$(deploy "${url_exp}" YakuzaAnchor "${writer}" "${bridge}")"
-[[ "$(deploy "${url_behind}" YakuzaAnchor "${writer}" "${bridge}")" == "${contract}" ]]
-witness="$(deploy "${url_copy}" YakuzaWitness "${bridge}" 131 "${contract}")"
+contract="$(deploy "${url_exp}" YakuzaAnchor "${writer}" "${bridge}" false)"
+[[ "$(deploy "${url_behind}" YakuzaAnchor "${writer}" "${bridge}" false)" == "${contract}" ]]
+witness="$(deploy "${url_copy}" YakuzaWitness "${bridge}" 131 "${contract}" false)"
 code="$("${anchor}" hash "${out}/YakuzaAnchor.sol/YakuzaAnchor.json")"
 copy_code="$("${anchor}" hash "${out}/YakuzaWitness.sol/YakuzaWitness.json")"
 zeros="$(printf '0%.0s' {1..64})"
@@ -333,8 +333,8 @@ same "no refused read touched the file" <(echo "as it was") kept
 # Grants and revocations, in contracts of their own that only the owner writes.
 keystore owner 2
 owner="$(cast wallet address --keystore owner --password-file password)"
-statements="$(deploy "${url_exp}" YakuzaAnchor "${owner}" "${bridge}")"
-statements_witness="$(deploy "${url_copy}" YakuzaWitness "${bridge}" 131 "${statements}")"
+statements="$(deploy "${url_exp}" YakuzaAnchor "${owner}" "${bridge}" true)"
+statements_witness="$(deploy "${url_copy}" YakuzaWitness "${bridge}" 131 "${statements}" true)"
 authority="$(printf '1a%.0s' {1..32})"
 digest="$(printf '2b%.0s' {1..32})"
 grant="yakuza-grant-v1 ${authority} ${digest}"
@@ -386,22 +386,37 @@ same "the revocation alone arrived, unchanged" <(echo "${revocation}") copied
 expect 1 "a deploy revoked on the copy alone is refused" \
   admits --solana granted --icp other --bridge copied
 
-# A list may hold both kinds, and each reader takes only its own.
-expect 0 "an anchor lands among the statements" \
-  "${anchor}" write "${url_exp}" owner password "${statements}" "${code}" "${id}" 3 "$(head_at ledger 3)"
+expect 0 "granting it again is accepted" state owner grant
 mine "${url_exp}"
-expect 0 "and the statements are still read" statements_into mixed
-same "without it" revoked mixed
-second exp 18880
-expect 0 "the anchor reader takes it" \
-  "${anchor}" read "${statements}" "${code}" "${owner}" found "${url_exp}" "${url_exp_too}"
-same "and nothing else" <(line 3 "$(head_at ledger 3)") found
+expect 0 "the statements are read once more" statements_into again
+same "and nothing was added" revoked again
+expect 1 "so a revoked deploy stays refused" admits --solana granted --icp other --expchain again
 
-for bad in "yakuza-grant-v2 ${authority} ${digest}" "${grant}0" "yakuza-revoke-v1 ${authority}-${digest}" \
-  "yakuza-grant-v1 ${authority} ${digest^^}" "yakuza-revoke-v1 ${authority}  ${digest:1}" \
-  "yakuza-grant-v1 ${authority}" "yakuza-revoke-v1 ${digest}${authority}0"; do
+# A contract takes one kind of line, so the anchoring account cannot put a grant where a host reads.
+# send_line <keystore> <contract> <line>
+send_line() {
+  cast send "$2" 'anchor(string)' "$3" --rpc-url "${url_exp}" --keystore "$1" --password-file password
+}
+expect 1 "the anchor contract takes no statement" send_line writer "${contract}" "${grant}"
+said "the anchor contract takes no statement" "$(cast sig 'NotALine()')"
+expect 1 "a statements contract takes no anchor" \
+  send_line owner "${statements}" "$(line 3 "$(head_at ledger 3)")"
+said "a statements contract takes no anchor" "$(cast sig 'NotALine()')"
+second exp 18880
+expect 2 "an anchor contract is not read for statements" \
+  "${anchor}" --statements read "${contract}" "${code}" "${writer}" kept "${url_exp}" "${url_exp_too}"
+said "an anchor contract is not read for statements" "statements()(bool) is"
+second exp 18880
+expect 2 "nor a statements contract for anchors" \
+  "${anchor}" read "${statements}" "${code}" "${owner}" kept "${url_exp}" "${url_exp_too}"
+said "nor a statements contract for anchors" "statements()(bool) is"
+
+for bad in "yakuza-grant-v2 ${authority} ${digest}" "${grant}0" \
+  "yakuza-revoke-v1 ${authority}-${digest}" "yakuza-grant-v1 ${authority} ${digest^^}" \
+  "yakuza-revoke-v1 ${authority}  ${digest:1}" "yakuza-grant-v1 ${authority}" \
+  "yakuza-revoke-v1 ${digest}${authority}0" "yakuza-grant-v1 ${id} 3 ${digest}" \
+  "yakuza-anchor-v1 ${authority} ${digest}"; do
   expect 1 "the contract refuses what is not a statement: ${bad:0:24}.. of ${#bad}" \
-    cast send "${statements}" 'anchor(string)' "${bad}" \
-    --rpc-url "${url_exp}" --keystore owner --password-file password
+    send_line owner "${statements}" "${bad}"
   said "the contract refuses what is not a statement" "$(cast sig 'NotALine()')"
 done

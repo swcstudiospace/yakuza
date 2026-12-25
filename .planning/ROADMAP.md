@@ -157,7 +157,8 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   (W3-06). Sending on a public network needs the owner's yes. Written and tested on local chains;
   nothing has been sent to a public network
 - [ ] 10-03: Host: the runtime starts a sandbox only with a fresh admission, and stops one that is
-  revoked, or whose admission has gone stale, within a stated bound
+  revoked, or whose admission has gone stale, within a stated bound. A statements file that a failed
+  read left in place has to age out within that bound
 - [ ] 10-04: Guest: the agent refuses containers without an admission, so a changed runtime cannot
   skip the check
 
