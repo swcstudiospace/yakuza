@@ -355,9 +355,11 @@ a digest of what would run.
 ```sh
 admission_verify line  grant|revoke <authority> <deploy>
 admission_verify check <authority> <deploy> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]
+                       [--max-age <seconds>]
 ```
 
-`check` exits 0 if the files admit the deploy, 1 if not and 2 if it could not check.
+`check` exits 0 if the files admit the deploy, 1 if not and 2 if it could not check. With
+`--max-age`, a file written longer ago, or dated in the future, is one it could not check.
 
 - Solana and ICP both have to grant. An owner who cannot write to one of them cannot admit anything.
 - A revocation on any chain given, EXPchain and zkBridge included, refuses the deploy.
@@ -365,9 +367,8 @@ admission_verify check <authority> <deploy> --solana <file> --icp <file> [--expc
   it. To admit the same thing again the owner uses a new authority.
 - A witness only takes away. It never stands in for a missing grant.
 
-**Nothing enforces this yet.** `admission_verify` reads no chain, so whoever writes the files
-decides the answer: a host has to read the chains itself, with the scripts below. Nothing asks
-before a sandbox starts, so no sandbox is blocked today. That is the next part of roadmap Phase 10.
+`admission_verify` reads no chain, so whoever writes the files decides the answer: a host has to
+read the chains itself, with the scripts below.
 
 ### Writing and reading statements
 
@@ -400,14 +401,74 @@ copy, as they do for anchors.
   anything else.
 - A host has to get the address, the canister, the contracts and the code hashes from somewhere a
   workload cannot change.
-- `read` fails, and leaves the file as it was, if nodes disagree or a statement cannot be read. It
-  says nothing about how old a file left from an earlier read is: how long a host may trust one is
-  the next part's to bound.
+- `read` fails, and leaves the file as it was, if nodes disagree or a statement cannot be read. A
+  file it writes is dated when the read began, so `--max-age` bounds how old what it holds may be.
 - The canister counts grants and revocations apart, 100,000 of each, so a full list of grants can
   still be revoked, every one.
 
 CI writes, reads and checks statements on local chains. **Nothing has been sent to a public
 network:** that needs the owner's yes.
+
+### The gate on the host
+
+A shim built with `make -C src/runtime-rs YAKUZA_ADMISSION=yes` (cargo feature
+`yakuza-admission`) starts a sandbox only while the statements admit it. The default build is
+unchanged upstream Kata. It has been tested with the real checker and no virtual machine: **no
+sandbox has been blocked or stopped on a real host yet.**
+
+A pod says what it would run in the annotation `io.katacontainers.yakuza.deploy`, which the
+runtime's `pod_annotations` in containerd's configuration must include:
+
+```yaml
+metadata:
+  annotations:
+    io.katacontainers.yakuza.deploy: |
+      yakuza-deploy-v1
+      docker.io/library/nginx@sha256:<64 hexadecimal digits>
+```
+
+Each image is written exactly as the pod's containers name it, and pinned by its digest. The deploy
+is the SHA-256 of these lines, each ended by one newline:
+
+```sh
+sha256sum deploy.txt                                # <deploy>
+admission_verify line grant <authority> <deploy>    # what `write` writes
+```
+
+The host needs, all belonging to root and out of reach of any workload. The gate refuses if one of
+these, or any directory above it, belongs to someone else or can be written by its group or by
+others, or if any part of its path is a link. So the reads run as root too:
+
+| Path | Holds |
+|---|---|
+| `/usr/libexec/yakuza/admission_verify` | The checker |
+| `/etc/yakuza/admission/authority` | The authority whose statements count |
+| `/etc/yakuza/admission/witnesses` | Optional: the witnesses that have to answer, `expchain` or `bridge`, one to a line |
+| `/var/lib/yakuza/admission/solana`, `icp` | The files that `--statements read` writes |
+| `/var/lib/yakuza/admission/expchain`, `bridge` | The same, only where a witness is read. A named witness without its file refuses |
+
+Run the reads on a timer, for example every minute, each with its file above as the one to write.
+
+- A sandbox is refused before anything is made for it, and each container before it is created. A
+  container has to run an image that the manifest names, apart from the sandbox's own container,
+  whose image containerd chooses. A caller that does not set containerd's CRI annotations, such as
+  `ctr`, is refused.
+- Every 10 seconds a running sandbox is checked again, and stopped once it is not admitted. A file
+  older than 300 seconds counts for nothing, so a sandbox is stopped within about 5 minutes and 20
+  seconds of a revocation becoming final, plus the time the virtual machine takes to stop. This
+  assumes that the chains' nodes report the revocation.
+- **If the reads stop working for 5 minutes, every sandbox on the host is stopped** and none
+  starts. That is the price of the bound above.
+- A grant covers images, not what a pod does with them: its commands, environment and mounted
+  files are the pod's own. Whoever can create pods can run an admitted image with other commands.
+- The gate trusts the kubelet and containerd to run the image they say they do. It reads the image
+  from the annotation that containerd sets, so whoever can call containerd or the shim directly can
+  name one image and run another: keep those sockets to root. It covers Kata sandboxes only: the
+  cluster has to stop pods choosing another runtime.
+- Whoever can write the files above decides what is admitted, and can keep an old grant looking
+  fresh.
+- A changed shim can skip all of this. Having the guest agent refuse such containers is the next
+  part of roadmap Phase 10.
 
 ## What is proved
 

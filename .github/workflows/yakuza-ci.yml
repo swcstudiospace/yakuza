@@ -233,9 +233,50 @@ jobs:
           src/yakuza/toolchain/test-anchor-evm.sh "$RUNNER_TEMP/anchor/anchor_verify" \
             "$RUNNER_TEMP/anchor/admission_verify"
 
+  # Lints and tests the admission gate that a gated shim (YAKUZA_ADMISSION=yes) puts before every
+  # sandbox, against the checker that the Rattle job built. A fork has no Rattle job, so its run
+  # leaves out the one test that needs the checker.
+  runtime-gate:
+    name: Runtime admission gate
+    needs: rattle
+    if: always() && (needs.rattle.result == 'success' || needs.rattle.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: needs.rattle.result == 'success'
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Lint and test the gated runtime
+        env:
+          RATTLE: ${{ needs.rattle.result }}
+        run: |
+          set -euo pipefail
+          rustup component add clippy
+          cargo clippy --locked -p runtimes --features yakuza-admission --all-targets -- -D warnings
+          ignored=()
+          if [[ "$RATTLE" == success ]]; then
+            chmod +x "$RUNNER_TEMP/anchor/admission_verify"
+            export YAKUZA_ADMISSION_VERIFY="$RUNNER_TEMP/anchor/admission_verify"
+            ignored=(--include-ignored)
+          fi
+          cargo test --locked -p runtimes --features yakuza-admission --lib admission -- "${ignored[@]}"
+
   gate:
     name: Yakuza CI
-    needs: [build-checks, govulncheck, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness]
+    needs:
+      [build-checks, govulncheck, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -251,6 +292,7 @@ jobs:
           ANCHOR: ${{ needs.solana-anchor.result }}
           ICP: ${{ needs.icp-anchor.result }}
           EVM: ${{ needs.evm-witness.result }}
+          RUNTIME: ${{ needs.runtime-gate.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -261,6 +303,7 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           [[ "$BUILD" == success ]] || fail "The build checks did not pass: $BUILD"
           [[ "$VULNS" == success ]] || fail "The vulnerability check did not pass: $VULNS"
+          [[ "$RUNTIME" == success ]] || fail "The runtime admission gate did not pass: $RUNTIME"
           if [[ "$RATTLE" == success ]]; then
             [[ "$PROOF" == success ]] || fail "The Expander proof of the ledger did not pass: $PROOF"
             [[ "$ANCHOR" == success ]] || fail "The Solana anchor test did not pass: $ANCHOR"

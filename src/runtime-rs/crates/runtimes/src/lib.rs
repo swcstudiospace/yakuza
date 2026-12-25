@@ -12,6 +12,8 @@ extern crate slog;
 
 logging::logger_with_subsystem!(sl, "runtimes");
 
+#[cfg(feature = "yakuza-admission")]
+mod admission;
 pub mod manager;
 pub use manager::{CleanupOutcome, RuntimeHandlerManager};
 pub use shim_interface;

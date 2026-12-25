@@ -116,6 +116,8 @@ write_anchor() {
 
 read_anchors() {
   local module="$1" out="$2" start=0 pages=0 answer found rest count status
+  # What is written is dated when the read began, so its age says how old what it holds may be.
+  : >"${work}/began" || fail "could not mark when the read began"
   sealed "${module}"
 
   : >"${work}/lines"
@@ -143,6 +145,7 @@ read_anchors() {
   # Written whole or not at all.
   partial="$(mktemp -- "${out}.XXXXXX")" || fail "could not write ${out}"
   cat -- "${work}/lines" >"${partial}" || fail "could not write ${out}"
+  touch -m -r "${work}/began" -- "${partial}" || fail "could not date ${out}"
   mv -f -- "${partial}" "${out}" || fail "could not write ${out}"
   echo "read $(wc -l <"${out}") ${noun} lines from ${canister}"
 }

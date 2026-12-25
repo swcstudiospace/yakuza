@@ -24,6 +24,7 @@ firecracker = ["runtimes/firecracker"]
 openvmm = ["runtimes/openvmm"]
 qemu = ["runtimes/qemu"]
 remote = ["runtimes/remote"]
+yakuza-admission = ["runtimes/yakuza-admission"]
 
 [dependencies]
 anyhow = { workspace = true }

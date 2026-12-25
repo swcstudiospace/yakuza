@@ -293,6 +293,8 @@ read_nodes() {
     *) fail "EVM_ANCHOR_BLOCK is finalized, safe or latest" ;;
   esac
 
+  # What is written is dated when the read began, so its age says how old what it holds may be.
+  : >"${work}/began" || fail "could not mark when the read began"
   for url in "$@"; do
     ((number += 1))
     chain "${id}"
@@ -312,6 +314,7 @@ read_nodes() {
   # Written whole or not at all.
   partial="$(mktemp -- "${out}.XXXXXX")" || fail "could not write ${out}"
   cat -- "${work}/node-1" >"${partial}" || fail "could not write ${out}"
+  touch -m -r "${work}/began" -- "${partial}" || fail "could not date ${out}"
   mv -fT -- "${partial}" "${out}" || fail "could not write ${out}"
   echo "read $(wc -l <"${out}") ${noun} lines from ${contract}, as ${number} nodes report them"
 }
