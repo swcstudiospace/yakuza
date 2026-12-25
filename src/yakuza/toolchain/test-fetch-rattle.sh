@@ -57,6 +57,18 @@ fetch "${tmp}/origin" || fail "replacing a linked .rattle failed"
 is_pinned "linked .rattle"
 [[ "$(cat "${tmp}/origin/f.txt")" = dirty ]] || fail "the link's target was touched"
 
+# The caller's environment and user attributes reach neither the caller's repository nor .rattle.
+git init -q "${tmp}/caller"
+mkdir -p "${tmp}/template/hooks" "${tmp}/xdg/git"
+cp "${tmp}/hook" "${tmp}/template/hooks/post-checkout"
+printf '* text eol=crlf\n' >"${tmp}/xdg/git/attributes"
+GIT_DIR="${tmp}/caller/.git" GIT_WORK_TREE="${tmp}/caller" GIT_TEMPLATE_DIR="${tmp}/template" \
+	XDG_CONFIG_HOME="${tmp}/xdg" fetch "${tmp}/origin" || fail "a fetch under a hostile environment failed"
+is_pinned "hostile environment"
+[[ ! -e "${tmp}/ran" ]] || fail "a template hook ran"
+[[ -z "$(git -C "${tmp}/caller" for-each-ref)" && ! -e "${tmp}/caller/f.txt" ]] ||
+	fail "the caller's repository was touched"
+
 # A source without the pinned commit fails and leaves nothing behind.
 git init -q "${tmp}/empty"
 if fetch "${tmp}/empty"; then

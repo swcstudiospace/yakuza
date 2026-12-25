@@ -16,12 +16,18 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 commit="$(cat toolchain/RATTLE_COMMIT)"
 # A link is removed as a link, leaving what it points at.
 rm -rf -- .rattle
-# No system or user configuration: its hooks, filters and URL rewrites stay out of the checkout.
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
+# Drop what the caller's environment says about a repository or its configuration: a git hook, for
+# one, sets GIT_DIR, which would turn the commands below on the caller's own repository.
+# shellcheck disable=SC2046 # one variable name per word
+unset $(git rev-parse --local-env-vars)
+# No system or user configuration or attributes: their hooks, filters, line endings and URL
+# rewrites stay out of the checkout.
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1
 trap 'rm -rf -- .rattle' EXIT
-git init -q .rattle
+# An empty template: no hooks or configuration are copied into the new repository.
+git init -q --template= .rattle
 # Asking for the commit by its hash is what pins the content: git checks what it receives.
 git -C .rattle fetch -q --depth 1 "${source}" "${commit}"
-git -C .rattle checkout -q --detach "${commit}"
+git -C .rattle -c core.attributesFile=/dev/null checkout -q --detach "${commit}"
 trap - EXIT
 echo "Rattle ${commit} is at src/yakuza/.rattle"
