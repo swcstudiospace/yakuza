@@ -31,12 +31,11 @@ jobs:
 
   rattle:
     name: Rattle build and proofs
-    # Only the runner pool has the Rattle compiler, and fork pull requests never run there, so for
-    # them this job is skipped, and the gate refuses a fork that changes the security core.
+    # A GitHub-hosted runner, with the compiler taken from a published release. Fork pull requests do
+    # not run it, so the gate refuses a fork that changes the security core.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # Not CI_RUNNER, which picks GitHub-hosted images for the other jobs: only the pool has the
-    # compiler. RATTLE_RUNNER can name another runner whose image holds it.
-    runs-on: ${{ vars.RATTLE_RUNNER || 'ci-pool' }}
+    # RATTLE_RUNNER can name another x86-64 runner.
+    runs-on: ${{ vars.RATTLE_RUNNER || 'ubuntu-24.04' }}
     # A fresh runner also proves Rattle's own libraries.
     timeout-minutes: 60
     permissions:
@@ -61,21 +60,8 @@ jobs:
           install -m0755 "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazel"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: toolchain/fetch-rattle.sh
-      - name: Use the runner image's Rattle compiler
-        run: |
-          set -euo pipefail
-          commit="$(cat toolchain/RATTLE_COMMIT)"
-          # It becomes part of a path, so it must be a commit hash and nothing else.
-          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::toolchain/RATTLE_COMMIT is not a commit hash"
-            exit 1
-          fi
-          compiler="/opt/rattle/$commit/rattle"
-          if [[ ! -x "$compiler" ]]; then
-            echo "::error::No Rattle compiler at $compiler in this runner's image"
-            exit 1
-          fi
-          toolchain/use-rattle.sh "$compiler"
+      - name: Use the published Rattle compiler
+        run: toolchain/use-release-rattle.sh
       - run: toolchain/check-methods.sh
       # Building checks every proof; testing runs the crates' tests and the toolchain's own.
       - run: bazel --bazelrc="$PWD/user.bazelrc" build //...

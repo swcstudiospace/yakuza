@@ -8,8 +8,6 @@ self-hosted-runner:
   # Labels of self-hosted runner that linter should ignore
   labels:
     - amd64-nvidia-a100
-    # Label of the organisation's own runner pool (see yakuza-ci.yml).
-    - ci-pool
     - amd64-nvidia-h100-snp
     - arm64-k8s
     - arm64-nvidia-cpu
