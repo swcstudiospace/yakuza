@@ -39,8 +39,8 @@ use self::image_pull_handler::ImagePullHandler;
 use self::local_handler::LocalHandler;
 use self::multi_layer_erofs::{handle_multi_layer_erofs_group, is_multi_layer_storage};
 use crate::mount::{
-    baremount_with_result, held_parent, hold_confined, is_mounted, refuses_links, remove_mounts,
-    unmount, MountResult,
+    baremount_with_result, held_parent, is_mounted, refuses_links, remove_mounts, unmount,
+    MountResult,
 };
 use crate::sandbox::{Sandbox, StorageState};
 
@@ -488,13 +488,11 @@ fn common_storage_handler(logger: &Logger, storage: &Storage) -> Result<MountGua
 fn detach_tree(path: &Path) -> Result<()> {
     // The hold on the mounted tree ends here, before the tree is detached.
     {
-        let held = hold_confined(path)?;
-        let named = held
-            .as_ref()
-            .map_or_else(|| path.to_path_buf(), Pinned::path);
+        let held = confine::hold_confined(path)?;
+        let named = confine::name_of(held.as_ref(), path);
         nix::mount::mount(
             None::<&str>,
-            &named,
+            &*named,
             None::<&str>,
             MsFlags::MS_PRIVATE | MsFlags::MS_REC,
             None::<&str>,
@@ -581,11 +579,9 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
         }
         pinned_options.push(option.clone());
     }
-    let held_destination = hold_confined(Path::new(&storage.mount_point))?;
-    let destination = held_destination.as_ref().map_or_else(
-        || storage.mount_point.clone(),
-        |h| h.path().display().to_string(),
-    );
+    let mount_point = Path::new(&storage.mount_point);
+    let held_destination = confine::hold_confined(mount_point)?;
+    let destination = confine::name_of(held_destination.as_ref(), mount_point);
 
     for option in &pinned_options {
         if let Some(lowerdirs) = option.strip_prefix("lowerdir=") {
@@ -634,7 +630,7 @@ fn mount_overlay_new_api(storage: &Storage) -> Result<()> {
     if held_destination.is_some() {
         move_flags |= MoveMountFlags::MOVE_MOUNT_T_SYMLINKS;
     }
-    move_mount(mount_fd.as_fd(), "", CWD, destination.as_str(), move_flags)?;
+    move_mount(mount_fd.as_fd(), "", CWD, &*destination, move_flags)?;
     drop(pinned_dirs);
     Ok(())
 }
@@ -769,10 +765,8 @@ pub fn set_ownership(logger: &Logger, storage: &Storage) -> Result<()> {
     let read_only = storage.options.contains(&String::from("ro"));
     let mount_path = Path::new(&storage.mount_point);
     // Held, so that a link swapped in for the mount point is not walked.
-    let held = hold_confined(mount_path)?;
-    let target = held
-        .as_ref()
-        .map_or_else(|| mount_path.to_path_buf(), Pinned::path);
+    let held = confine::hold_confined(mount_path)?;
+    let target = confine::name_of(held.as_ref(), mount_path);
     let metadata = target.metadata().inspect_err(|err| {
         error!(logger, "failed to obtain metadata for mount path";
             "mount-path" => mount_path.to_str(),

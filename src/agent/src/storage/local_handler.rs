@@ -16,7 +16,7 @@ use kata_types::device::DRIVER_LOCAL_TYPE;
 use kata_types::mount::{StorageDevice, KATA_MOUNT_OPTION_FS_GID};
 use nix::unistd::Gid;
 use protocols::agent::Storage;
-use rustjail::confine::{self, Pinned};
+use rustjail::confine;
 use tracing::instrument;
 
 #[derive(Debug)]
@@ -47,9 +47,7 @@ impl StorageHandler for LocalHandler {
             ))?;
             None
         };
-        let target = held
-            .as_ref()
-            .map_or_else(|| mount_point.to_path_buf(), Pinned::path);
+        let target = confine::name_of(held.as_ref(), mount_point);
 
         let opts = parse_options(&storage.options);
 
@@ -57,7 +55,7 @@ impl StorageHandler for LocalHandler {
         if let Some(fsgid) = opts.get(KATA_MOUNT_OPTION_FS_GID) {
             let gid = fsgid.parse::<u32>()?;
 
-            nix::unistd::chown(&target, None, Some(Gid::from_raw(gid)))?;
+            nix::unistd::chown(&*target, None, Some(Gid::from_raw(gid)))?;
             need_set_fsgid = true;
         }
 
