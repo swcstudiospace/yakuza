@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the admission rule promises. This file and the contracts in src/ are the claim; proofs/
+-- only shows that the code meets it.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, false, true, cond, ◌||◌, ◌&&◌, not
+from RattleGenerated.Prelude use List, [], ◌∷◌
+from Rattle.admission.types use Grant, Granted, Id, Kind, Off, Revoke, Revoked, Says, Silent, Statement
+
+abbrev pub same : Id → Id → Bool
+same left right = eqb left.high right.high && eqb left.low right.low
+
+abbrev pub about : Statement → Id → Id → Bool
+about statement authority deploy =
+  same statement.authority authority && same statement.deploy deploy
+
+abbrev pub is-grant : Kind → Bool
+is-grant Grant = true
+is-grant Revoke = false
+
+-- Whether the list holds a grant, or a revocation, of this authority's about this deploy.
+abbrev pub granted : List Statement → Id → Id → Bool
+granted [] _ _ = false
+granted (statement ∷ rest) authority deploy =
+  (about statement authority deploy && is-grant statement.kind) || granted rest authority deploy
+
+abbrev pub revoked : List Statement → Id → Id → Bool
+revoked [] _ _ = false
+revoked (statement ∷ rest) authority deploy =
+  (about statement authority deploy && not (is-grant statement.kind))
+    || revoked rest authority deploy
+
+-- A revocation is final: it wins over every grant, wherever in the list either stands.
+abbrev pub says : List Statement → Id → Id → Says
+says statements authority deploy =
+  cond (revoked statements authority deploy) Revoked
+    (cond (granted statements authority deploy) Granted Silent)
+
+-- A required chain counts only when it grants.
+abbrev pub required : Says → Bool
+required Granted = true
+required Silent = false
+required Revoked = false
+required Off = false
+
+-- A witness never adds: it only refuses when it revokes.
+abbrev pub allows : Says → Bool
+allows Granted = true
+allows Silent = true
+allows Revoked = false
+allows Off = true
+
+-- Admitted means Solana and ICP both grant, and neither EXPchain nor the bridge revokes.
+abbrev pub admitted : Says → Says → Says → Says → Bool
+admitted solana icp expchain bridge =
+  required solana && required icp && allows expchain && allows bridge

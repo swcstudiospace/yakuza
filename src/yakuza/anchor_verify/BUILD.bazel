@@ -6,6 +6,7 @@ rattle_binary(
     visibility = ["//visibility:public"],
     deps = [
         "//anchor",
+        "//chainfile",
         "//ledger",
         "@rattle//library/std",
     ],

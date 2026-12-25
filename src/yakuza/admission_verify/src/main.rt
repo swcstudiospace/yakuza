@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks whether a deploy is admitted, against files of the owner's statements, offline.
+//!
+//! ```text
+//! admission_verify line  grant|revoke <authority> <deploy>
+//! admission_verify check <authority> <deploy> --solana <file> --icp <file>
+//!                        [--expchain <file>] [--bridge <file>]
+//! ```
+//!
+//! `line` prints the line to write on a chain. `check` exits 0 if the files admit the deploy, 1 if
+//! not and 2 if it could not check, so **only 0 admits**. An authority and a deploy are each 32
+//! bytes, written as 64 lowercase hexadecimal digits: the authority is a name the owner chooses,
+//! and the deploy is a digest of what would run.
+//!
+//! A statement line is `yakuza-grant-v1 <authority> <deploy>` or
+//! `yakuza-revoke-v1 <authority> <deploy>`, written exactly one way. A file holds one a line, and
+//! any other line is an error, not something to pass over. One file cannot stand for two chains.
+//! Whoever fills a file has to put in every line that the owner's key wrote on that chain, and
+//! only those: a line left out can hide a revocation, and one from anyone else can grant.
+//!
+//! **It reads no chain.** Whoever writes the files decides the answer, so it means something only
+//! as far as the files can be trusted to hold what the chains hold.
+//!
+//! This file is the I/O around the rule. It is in the Rust dialect, which is checked for memory
+//! safety but has no contract, so only its tests say what it does. The rule is
+//! `admission::admitted`, over what `admission::says` of each chain.
+
+#![dialect(Rust)]
+
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+use std::{env, process};
+
+use admission::{Id, Kind, Says, Statement};
+use chainfile::{bytes32, invalid, open_distinct};
+
+/// The first words of the two statement lines, with the format's version.
+const GRANT: &str = "yakuza-grant-v1";
+const REVOKE: &str = "yakuza-revoke-v1";
+
+/// The longest file of statements read.
+const MAX_STATEMENTS: u64 = 16 << 20;
+
+const USAGE: &str = "usage:
+  admission_verify line  grant|revoke <authority> <deploy>
+  admission_verify check <authority> <deploy> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]";
+
+/// 32 bytes as the rule takes them.
+fn id(text: &str) -> Option<Id> {
+    let bytes = bytes32(text)?;
+    let (high, low) = bytes.split_at(16);
+    Some(Id {
+        high: u128::from_be_bytes(high.try_into().ok()?),
+        low: u128::from_be_bytes(low.try_into().ok()?),
+    })
+}
+
+fn hex(id: &Id) -> String {
+    format!("{:032x}{:032x}", id.high, id.low)
+}
+
+fn line(statement: &Statement) -> String {
+    let tag = match statement.kind {
+        Kind::Grant => GRANT,
+        Kind::Revoke => REVOKE,
+    };
+    format!(
+        "{tag} {} {}",
+        hex(&statement.authority),
+        hex(&statement.deploy)
+    )
+}
+
+/// The statement of one line.
+fn statement(line: &str) -> Option<Statement> {
+    let words: Vec<&str> = line.split(' ').collect();
+    let &[tag, authority, deploy] = words.as_slice() else {
+        return None;
+    };
+    let kind = match tag {
+        GRANT => Kind::Grant,
+        REVOKE => Kind::Revoke,
+        _ => return None,
+    };
+    Some(Statement {
+        authority: id(authority)?,
+        deploy: id(deploy)?,
+        kind,
+    })
+}
+
+/// The statements of a file of lines, or the number, from 1, of the first line that is not one.
+fn statements(text: &[u8]) -> Result<Vec<Statement>, usize> {
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    text.split(|&byte| byte == b'\n')
+        .enumerate()
+        .map(|(index, raw)| {
+            std::str::from_utf8(raw)
+                .ok()
+                .and_then(statement)
+                .ok_or(index + 1)
+        })
+        .collect()
+}
+
+/// The files of statements, by chain. The first two are required.
+#[derive(Default)]
+struct Chains<'a> {
+    solana: Option<&'a Path>,
+    icp: Option<&'a Path>,
+    expchain: Option<&'a Path>,
+    bridge: Option<&'a Path>,
+}
+
+const NAMES: [&str; 4] = ["solana", "icp", "expchain", "bridge"];
+
+/// Reads `--<chain> <file>` pairs: each chain at most once, Solana and ICP always.
+fn chains(arguments: &[OsString]) -> Option<Chains<'_>> {
+    let mut chains = Chains::default();
+    for pair in arguments.chunks(2) {
+        let [flag, file] = pair else {
+            return None;
+        };
+        let slot = match flag.to_str()? {
+            "--solana" => &mut chains.solana,
+            "--icp" => &mut chains.icp,
+            "--expchain" => &mut chains.expchain,
+            "--bridge" => &mut chains.bridge,
+            _ => return None,
+        };
+        if slot.replace(Path::new(file)).is_some() {
+            return None;
+        }
+    }
+    (chains.solana.is_some() && chains.icp.is_some()).then_some(chains)
+}
+
+fn word(says: Says) -> &'static str {
+    match says {
+        Says::Granted => "granted",
+        Says::Silent => "no grant",
+        Says::Revoked => "REVOKED",
+        Says::Off => "not asked",
+    }
+}
+
+/// What each chain's file says about the deploy.
+fn check(authority: &Id, deploy: &Id, files: &Chains) -> io::Result<[Says; 4]> {
+    let opened = open_distinct([files.solana, files.icp, files.expchain, files.bridge])?;
+    let mut found = [Says::Off; 4];
+    for (says, input) in found.iter_mut().zip(opened) {
+        let Some(input) = input else {
+            continue;
+        };
+        let path = input.path();
+        let list = statements(&input.read(MAX_STATEMENTS)?).map_err(|number| {
+            invalid(format!(
+                "{}: line {number} is not a statement line",
+                path.display()
+            ))
+        })?;
+        *says = admission::says(&list, authority, deploy);
+    }
+    Ok(found)
+}
+
+/// Runs a command and returns the status to exit with.
+fn run(arguments: &[OsString]) -> io::Result<u8> {
+    let words: Vec<Option<&str>> = arguments.iter().map(|word| word.to_str()).collect();
+    match words.as_slice() {
+        [
+            Some("line"),
+            Some(kind @ ("grant" | "revoke")),
+            Some(authority),
+            Some(deploy),
+        ] => {
+            let (Some(authority), Some(deploy)) = (id(authority), id(deploy)) else {
+                return Err(invalid(
+                    "an authority and a deploy are 64 lowercase hexadecimal digits",
+                ));
+            };
+            let kind = if *kind == "grant" {
+                Kind::Grant
+            } else {
+                Kind::Revoke
+            };
+            println!(
+                "{}",
+                line(&Statement {
+                    authority,
+                    deploy,
+                    kind
+                })
+            );
+            Ok(0)
+        }
+        [Some("check"), Some(authority), Some(deploy), ..] => {
+            let (Some(authority), Some(deploy)) = (id(authority), id(deploy)) else {
+                return Err(invalid(
+                    "an authority and a deploy are 64 lowercase hexadecimal digits",
+                ));
+            };
+            let files = chains(&arguments[3..]).ok_or_else(|| invalid(USAGE))?;
+            let found = check(&authority, &deploy, &files)?;
+            for (name, says) in NAMES.iter().zip(found) {
+                println!("{name}: {}", word(says));
+            }
+            let [solana, icp, expchain, bridge] = found;
+            if admission::admitted(solana, icp, expchain, bridge) {
+                println!("admitted by these files (no chain was read)");
+                Ok(0)
+            } else {
+                println!("refused");
+                Ok(1)
+            }
+        }
+        _ => Err(invalid(USAGE)),
+    }
+}
+
+fn main() {
+    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    match run(&arguments) {
+        Ok(status) => process::exit(i32::from(status)),
+        Err(error) => {
+            eprintln!("admission_verify: {error}");
+            process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    const OWNER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const DEPLOY: &str = "00000000000000000000000000000000000000000000000000000000000000ab";
+    const OTHER: &str = "000000000000000000000000000000ab00000000000000000000000000000000";
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let directory = env::temp_dir().join(format!("admission-{}-{name}", process::id()));
+            let _ = fs::remove_dir_all(&directory);
+            fs::create_dir(&directory).unwrap();
+            Scratch(directory)
+        }
+
+        fn file(&self, name: &str, text: &str) -> OsString {
+            let path = self.0.join(name);
+            fs::write(&path, text).unwrap();
+            path.into_os_string()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn grant(deploy: &str) -> String {
+        format!("{GRANT} {OWNER} {deploy}\n")
+    }
+
+    fn revoke(deploy: &str) -> String {
+        format!("{REVOKE} {OWNER} {deploy}\n")
+    }
+
+    /// The status of `check` over these files' text, `None` leaving a chain out.
+    fn status(files: [Option<&str>; 4]) -> u8 {
+        let scratch = Scratch::new(&format!("check-{:?}", std::thread::current().id()));
+        let mut arguments: Vec<OsString> = ["check", OWNER, DEPLOY]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        for (name, text) in NAMES.iter().zip(files) {
+            if let Some(text) = text {
+                arguments.push(format!("--{name}").into());
+                arguments.push(scratch.file(name, text));
+            }
+        }
+        run(&arguments).unwrap()
+    }
+
+    #[test]
+    fn both_required_chains_have_to_grant() {
+        let granted = grant(DEPLOY);
+        let g = Some(granted.as_str());
+        assert!(status([g, g, None, None]) == 0);
+        assert!(status([g, g, g, g]) == 0);
+        assert!(status([g, Some(""), None, None]) == 1);
+        assert!(status([Some(""), g, g, g]) == 1);
+        // A grant of another deploy, or by another authority, is none.
+        let other = grant(OTHER);
+        let stranger = format!("{GRANT} {OTHER} {DEPLOY}\n");
+        assert!(status([g, Some(&other), None, None]) == 1);
+        assert!(status([g, Some(&stranger), None, None]) == 1);
+    }
+
+    #[test]
+    fn a_revocation_anywhere_is_final() {
+        let granted = grant(DEPLOY);
+        let g = Some(granted.as_str());
+        for revoked in [
+            format!("{}{}", grant(DEPLOY), revoke(DEPLOY)),
+            format!("{}{}", revoke(DEPLOY), grant(DEPLOY)),
+            format!("{}{}{}", grant(DEPLOY), revoke(DEPLOY), grant(DEPLOY)),
+            revoke(DEPLOY),
+        ] {
+            let r = Some(revoked.as_str());
+            assert!(status([r, g, None, None]) == 1);
+            assert!(status([g, r, None, None]) == 1);
+            assert!(status([g, g, r, None]) == 1);
+            assert!(status([g, g, None, r]) == 1);
+        }
+        // Revoking another deploy changes nothing.
+        let elsewhere = format!("{}{}", grant(DEPLOY), revoke(OTHER));
+        let e = Some(elsewhere.as_str());
+        assert!(status([e, e, e, e]) == 0);
+    }
+
+    #[test]
+    fn a_line_it_does_not_understand_is_an_error() {
+        for bad in [
+            format!("{GRANT} {OWNER}\n"),
+            format!("{GRANT} {OWNER} {DEPLOY} \n"),
+            format!("{GRANT}  {OWNER} {DEPLOY}\n"),
+            format!("yakuza-grant-v2 {OWNER} {DEPLOY}\n"),
+            format!("{GRANT} {OWNER} {}\n", DEPLOY.to_uppercase()),
+            format!("{}\n", grant(DEPLOY)),
+            format!("{GRANT} {OWNER} {DEPLOY}\r\n"),
+        ] {
+            assert!(statements(bad.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn one_file_cannot_stand_for_two_chains() {
+        let scratch = Scratch::new("twice");
+        let file = scratch.file("solana", &grant(DEPLOY));
+        let arguments: Vec<OsString> = [
+            "check".into(),
+            OWNER.into(),
+            DEPLOY.into(),
+            "--solana".into(),
+            file.clone(),
+            "--icp".into(),
+            file,
+        ]
+        .to_vec();
+        assert!(run(&arguments).is_err());
+    }
+
+    #[test]
+    fn a_line_reads_back_as_it_was_written() {
+        for text in [grant(DEPLOY), revoke(OTHER)] {
+            let read = statement(text.trim_end()).unwrap();
+            assert!(line(&read) == text.trim_end());
+        }
+    }
+}
