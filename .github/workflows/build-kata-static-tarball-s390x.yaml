@@ -184,7 +184,7 @@ jobs:
 
   build-asset-rootfs:
     name: build-asset-rootfs
-    runs-on: s390x
+    runs-on: ubuntu-26.04-s390x
     timeout-minutes: 35
     needs: build-asset
     permissions:
