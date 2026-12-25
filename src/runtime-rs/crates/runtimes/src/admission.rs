@@ -14,12 +14,15 @@
 //! The deploy that the owner grants or revokes is the SHA-256 of these lines, each ended by one
 //! newline. The rule is decided by `admission_verify`, over files that a separate reader fetches
 //! from the chains. A file older than [`MAX_AGE`] counts for nothing, so a reader that stops
-//! closes the gate.
+//! closes the gate. The files are trusted as they are, so none of them, nor the directory that
+//! holds it, may be writable by its group or by others.
 
 use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
-    path::PathBuf,
+    io::ErrorKind,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::Arc,
     time::Duration,
@@ -52,6 +55,8 @@ pub(crate) struct Host {
     verifier: PathBuf,
     /// The authority whose statements count, as 64 hexadecimal digits.
     authority: PathBuf,
+    /// The witnesses that have to answer, `expchain` or `bridge`, one to a line. It need not exist.
+    witnesses: PathBuf,
     /// The directory of the files `solana`, `icp` and, if witnessed, `expchain` and `bridge`.
     statements: PathBuf,
 }
@@ -61,6 +66,7 @@ impl Default for Host {
         Host {
             verifier: "/usr/libexec/yakuza/admission_verify".into(),
             authority: "/etc/yakuza/admission/authority".into(),
+            witnesses: "/etc/yakuza/admission/witnesses".into(),
             statements: "/var/lib/yakuza/admission".into(),
         }
     }
@@ -69,6 +75,13 @@ impl Default for Host {
 impl Host {
     /// Succeeds only if the checker says that fresh files admit the deploy.
     async fn admit(&self, deploy: &str) -> Result<()> {
+        kept(&self.verifier).await?;
+        if let Some(directory) = self.authority.parent() {
+            kept(directory).await?;
+        }
+        kept(&self.authority).await?;
+        let witnesses = self.named_witnesses().await?;
+        kept(&self.statements).await?;
         let authority = tokio::fs::read_to_string(&self.authority)
             .await
             .with_context(|| format!("read {}", self.authority.display()))?;
@@ -81,18 +94,17 @@ impl Host {
 
         let mut command = Command::new(&self.verifier);
         command.args(["check", authority, deploy]);
-        for chain in ["solana", "icp"] {
-            command
-                .arg(format!("--{chain}"))
-                .arg(self.statements.join(chain));
-        }
-        // A witness with no file is not asked. One that has a file has to be fresh too.
-        for chain in ["expchain", "bridge"] {
+        for chain in ["solana", "icp", "expchain", "bridge"] {
             let file = self.statements.join(chain);
-            if tokio::fs::try_exists(&file)
-                .await
-                .with_context(|| format!("look for {}", file.display()))?
-            {
+            // A witness is asked if the host names it or if it has a file. One that the host names
+            // and that has no file refuses, so that removing the file does not remove the witness.
+            let asked = matches!(chain, "solana" | "icp")
+                || witnesses.contains(chain)
+                || tokio::fs::try_exists(&file)
+                    .await
+                    .with_context(|| format!("look for {}", file.display()))?;
+            if asked {
+                kept(&file).await?;
                 command.arg(format!("--{chain}")).arg(file);
             }
         }
@@ -110,6 +122,42 @@ impl Host {
         );
         Ok(())
     }
+
+    async fn named_witnesses(&self) -> Result<BTreeSet<String>> {
+        let text = match tokio::fs::read_to_string(&self.witnesses).await {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("read {}", self.witnesses.display()));
+            }
+        };
+        kept(&self.witnesses).await?;
+        text.lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                ensure!(
+                    matches!(line, "expchain" | "bridge"),
+                    "{} names {line:?}, which is not expchain or bridge",
+                    self.witnesses.display()
+                );
+                Ok(line.to_string())
+            })
+            .collect()
+    }
+}
+
+/// Refuses a path that is missing, or that its group or others can write: whoever can write it
+/// has a say in what is admitted.
+async fn kept(path: &Path) -> Result<()> {
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .with_context(|| format!("look at {}", path.display()))?;
+    ensure!(
+        metadata.permissions().mode() & 0o022 == 0,
+        "{} can be written by its group or by others: chmod go-w it",
+        path.display()
+    );
+    Ok(())
 }
 
 /// What the checker printed, on one line.
@@ -246,8 +294,6 @@ where
 mod tests {
     use std::{
         fs,
-        os::unix::fs::PermissionsExt,
-        path::Path,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
@@ -276,24 +322,37 @@ mod tests {
         annotations
     }
 
+    /// Writes a file that only its owner can write, whatever the umask is.
+    fn put(path: impl AsRef<Path>, contents: &str) {
+        fs::write(&path, contents).unwrap();
+        mode(path, 0o600);
+    }
+
+    fn mode(path: impl AsRef<Path>, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     /// A host whose checker is a script: it records its arguments in `asked` and exits with the
     /// status written in `status`.
     fn stand_in(directory: &Path) -> Host {
         let verifier = directory.join("verifier");
-        fs::write(
+        put(
             &verifier,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$*\" >'{0}/asked'\necho stand-in\nread -r status <'{0}/status'\nexit \"$status\"\n",
                 directory.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&verifier, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(directory.join("authority"), format!("{OWNER}\n")).unwrap();
+        );
+        mode(&verifier, 0o700);
+        mode(directory, 0o700);
+        put(directory.join("authority"), &format!("{OWNER}\n"));
+        put(directory.join("solana"), "");
+        put(directory.join("icp"), "");
         answer(directory, 0);
         Host {
             verifier,
             authority: directory.join("authority"),
+            witnesses: directory.join("witnesses"),
             statements: directory.to_path_buf(),
         }
     }
@@ -362,7 +421,7 @@ mod tests {
         );
 
         // A witness is asked once it has a file.
-        fs::write(directory.join("bridge"), "").unwrap();
+        put(directory.join("bridge"), "");
         gate.check().await.unwrap();
         assert!(asked(directory).contains(&format!("--bridge {}/bridge", directory.display())));
         assert!(!asked(directory).contains("--expchain"));
@@ -379,12 +438,64 @@ mod tests {
             &format!("{OWNER} --help"),
         ] {
             let host = stand_in(directory);
-            fs::write(&host.authority, authority).unwrap();
+            put(&host.authority, authority);
             assert!(Gate::open(host, &pod(&manifest())).await.is_err());
         }
         let mut host = stand_in(directory);
         host.verifier = directory.join("missing");
         assert!(Gate::open(host, &pod(&manifest())).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_witness_that_the_host_names_cannot_go_missing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path();
+        let host = stand_in(directory);
+        put(directory.join("witnesses"), "expchain\n");
+        assert!(Gate::open(host, &pod(&manifest())).await.is_err());
+        put(directory.join("expchain"), "");
+        let gate = Gate::open(stand_in(directory), &pod(&manifest()))
+            .await
+            .unwrap();
+        assert!(asked(directory).contains("--expchain"));
+        fs::remove_file(directory.join("expchain")).unwrap();
+        assert!(gate.check().await.is_err());
+        put(directory.join("expchain"), "");
+        put(directory.join("witnesses"), "expchain\nmoon\n");
+        assert!(gate.check().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_others_can_write_is_not_trusted() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path();
+        let gate = Gate::open(stand_in(directory), &pod(&manifest()))
+            .await
+            .unwrap();
+        put(directory.join("witnesses"), "bridge\n");
+        put(directory.join("bridge"), "");
+        for (name, safe) in [
+            ("verifier", 0o700),
+            ("authority", 0o600),
+            ("witnesses", 0o600),
+            ("solana", 0o600),
+            ("icp", 0o600),
+            ("bridge", 0o600),
+            (".", 0o700),
+        ] {
+            let path = directory.join(name);
+            gate.check().await.unwrap();
+            for others in [0o020, 0o002] {
+                mode(&path, safe | others);
+                let refusal = gate.check().await.err().unwrap();
+                assert!(
+                    format!("{refusal:#}").contains("can be written"),
+                    "{}",
+                    name
+                );
+            }
+            mode(&path, safe);
+        }
     }
 
     #[tokio::test]
@@ -457,15 +568,17 @@ mod tests {
                 .expect("YAKUZA_ADMISSION_VERIFY is not set")
                 .into(),
             authority: directory.join("authority"),
+            witnesses: directory.join("witnesses"),
             statements: directory.to_path_buf(),
         };
+        mode(directory, 0o700);
         let id = Deploy::from_manifest(&manifest()).unwrap().id;
         let grant = format!("yakuza-grant-v1 {OWNER} {id}\n");
-        fs::write(directory.join("authority"), OWNER).unwrap();
-        fs::write(directory.join("solana"), &grant).unwrap();
-        fs::write(directory.join("icp"), "").unwrap();
+        put(directory.join("authority"), OWNER);
+        put(directory.join("solana"), &grant);
+        put(directory.join("icp"), "");
         assert!(Gate::open(host(), &pod(&manifest())).await.is_err());
-        fs::write(directory.join("icp"), &grant).unwrap();
+        put(directory.join("icp"), &grant);
         let gate = Gate::open(host(), &pod(&manifest())).await.unwrap();
 
         let old = std::time::SystemTime::now() - MAX_AGE - Duration::from_secs(1);
@@ -475,14 +588,13 @@ mod tests {
             .unwrap();
         icp.set_modified(old).unwrap();
         assert!(gate.check().await.is_err());
-        fs::write(directory.join("icp"), &grant).unwrap();
+        put(directory.join("icp"), &grant);
         gate.check().await.unwrap();
 
-        fs::write(
+        put(
             directory.join("expchain"),
-            format!("yakuza-revoke-v1 {OWNER} {id}\n"),
-        )
-        .unwrap();
+            &format!("yakuza-revoke-v1 {OWNER} {id}\n"),
+        );
         assert!(gate.check().await.is_err());
     }
 }

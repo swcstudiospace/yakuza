@@ -435,14 +435,16 @@ sha256sum deploy.txt                                # <deploy>
 admission_verify line grant <authority> <deploy>    # what `write` writes
 ```
 
-The host needs, all belonging to root and out of reach of any workload:
+The host needs, all belonging to root and out of reach of any workload. The gate refuses if one of
+these, or its directory, can be written by its group or by others:
 
 | Path | Holds |
 |---|---|
 | `/usr/libexec/yakuza/admission_verify` | The checker |
 | `/etc/yakuza/admission/authority` | The authority whose statements count |
+| `/etc/yakuza/admission/witnesses` | Optional: the witnesses that have to answer, `expchain` or `bridge`, one to a line |
 | `/var/lib/yakuza/admission/solana`, `icp` | The files that `--statements read` writes |
-| `/var/lib/yakuza/admission/expchain`, `bridge` | The same, only where a witness is read |
+| `/var/lib/yakuza/admission/expchain`, `bridge` | The same, only where a witness is read. A named witness without its file refuses |
 
 Run the reads on a timer, for example every minute, each with its file above as the one to write.
 
@@ -458,8 +460,12 @@ Run the reads on a timer, for example every minute, each with its file above as 
   starts. That is the price of the bound above.
 - A grant covers images, not what a pod does with them: its commands, environment and mounted
   files are the pod's own. Whoever can create pods can run an admitted image with other commands.
-- The gate trusts the kubelet and containerd to run the image they say they do. It covers Kata
-  sandboxes only: the cluster has to stop pods choosing another runtime.
+- The gate trusts the kubelet and containerd to run the image they say they do. It reads the image
+  from the annotation that containerd sets, so whoever can call containerd or the shim directly can
+  name one image and run another: keep those sockets to root. It covers Kata sandboxes only: the
+  cluster has to stop pods choosing another runtime.
+- Whoever can write the files above decides what is admitted, and can keep an old grant looking
+  fresh.
 - A changed shim can skip all of this. Having the guest agent refuse such containers is the next
   part of roadmap Phase 10.
 
