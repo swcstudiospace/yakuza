@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The files that the offline checkers read: one per chain, each opened once, and no file standing
+//! for two chains.
+//!
+//! This is I/O, in the Rust dialect: checked for memory safety, with no contract, so only the tests
+//! of the programs that use it say what it does.
+
+#![dialect(Rust)]
+
+use std::fs;
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::time::SystemTime;
+
+/// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set.
+const O_NONBLOCK: i32 = 0o4000;
+
+/// An error that says what was wrong with what was read.
+pub fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message.into())
+}
+
+/// 32 bytes written as 64 lowercase hexadecimal digits.
+pub fn bytes32(text: &str) -> Option<[u8; 32]> {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let text = text.as_bytes();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = digit(text[2 * index])? * 16 + digit(text[2 * index + 1])?;
+    }
+    Some(bytes)
+}
+
+/// A regular file, opened without blocking. What is checked about it and what is read from it are
+/// the same open file, so changing what its path names in between changes nothing.
+pub struct Input<'a> {
+    file: fs::File,
+    identity: (u64, u64),
+    path: &'a Path,
+}
+
+impl<'a> Input<'a> {
+    pub fn open(path: &'a Path) -> io::Result<Input<'a>> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(invalid(format!("{} is not a regular file", path.display())));
+        }
+        Ok(Input {
+            identity: (metadata.dev(), metadata.ino()),
+            file,
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &'a Path {
+        self.path
+    }
+
+    /// When the open file was last written to.
+    pub fn modified(&self) -> io::Result<SystemTime> {
+        self.file.metadata()?.modified()
+    }
+
+    /// The whole file, of at most `limit` bytes.
+    pub fn read(self, limit: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(invalid(format!("{} is too long", self.path.display())));
+        }
+        Ok(bytes)
+    }
+}
+
+/// Opens each chain's file, refusing one file given for two chains by any path to it: it would be
+/// one chain counted twice.
+pub fn open_distinct<'a>(files: [Option<&'a Path>; 4]) -> io::Result<[Option<Input<'a>>; 4]> {
+    let mut opened = [None, None, None, None];
+    let mut found = Vec::new();
+    for (slot, path) in opened.iter_mut().zip(files) {
+        let Some(path) = path else {
+            continue;
+        };
+        let input = Input::open(path)?;
+        if found.contains(&input.identity) {
+            return Err(invalid(format!(
+                "{} is given for two chains",
+                path.display()
+            )));
+        }
+        found.push(input.identity);
+        *slot = Some(input);
+    }
+    Ok(opened)
+}

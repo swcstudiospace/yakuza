@@ -69,6 +69,8 @@ use virt_container::{
 #[cfg(feature = "wasm")]
 use wasm_container::WasmContainer;
 
+#[cfg(feature = "yakuza-admission")]
+use crate::admission;
 use crate::{shim_mgmt::server::MgmtServer, tracer::KataTracer};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -98,6 +100,8 @@ struct RuntimeHandlerManagerInner {
     msg_sender: Sender<Message>,
     kata_tracer: Arc<Mutex<KataTracer>>,
     runtime_instance: Option<Arc<RuntimeInstance>>,
+    #[cfg(feature = "yakuza-admission")]
+    admission: Option<Arc<admission::Gate>>,
 }
 
 impl std::fmt::Debug for RuntimeHandlerManagerInner {
@@ -117,7 +121,27 @@ impl RuntimeHandlerManagerInner {
             msg_sender,
             kata_tracer: Arc::new(Mutex::new(tracer)),
             runtime_instance: None,
+            #[cfg(feature = "yakuza-admission")]
+            admission: None,
         })
+    }
+
+    /// Keeps the sandbox's gate, and stops the sandbox once it no longer admits it.
+    #[cfg(feature = "yakuza-admission")]
+    fn guard(&mut self, gate: admission::Gate) {
+        let gate = Arc::new(gate);
+        if let Some(instance) = &self.runtime_instance {
+            let sandbox = instance.sandbox.clone();
+            tokio::spawn(admission::watch(
+                gate.clone(),
+                admission::CHECK_EVERY,
+                move || {
+                    let sandbox = sandbox.clone();
+                    async move { sandbox.stop().await }
+                },
+            ));
+        }
+        self.admission = Some(gate);
     }
 
     #[instrument(skip_all)]
@@ -168,6 +192,11 @@ impl RuntimeHandlerManagerInner {
         // The namespace already exists. Hold it across config loading so a
         // failure here still removes it.
         let created_netns = CreatedNetnsGuard::new(&sandbox_config.network_env);
+        // Before anything is made on the host: a sandbox that is not admitted makes nothing.
+        #[cfg(feature = "yakuza-admission")]
+        let gate = admission::Gate::open(admission::Host::default(), &sandbox_config.annotations)
+            .await
+            .context("yakuza admission")?;
         let (mut config, config_path) =
             load_config_with_path(&sandbox_config.annotations, options).context("load config")?;
         sandbox_config.config_path = Some(config_path);
@@ -334,6 +363,8 @@ impl RuntimeHandlerManagerInner {
             .await
             .context("init runtime handler")?;
         created_netns.disarm();
+        #[cfg(feature = "yakuza-admission")]
+        self.guard(gate);
 
         // Rootless resource ownership now passes to the runtime instance and
         // its normal teardown paths.
@@ -492,6 +523,35 @@ impl RuntimeHandlerManager {
         }
 
         Ok(CleanupOutcome::Done)
+    }
+
+    /// The gate that the sandbox was admitted by. Without one, nothing is admitted.
+    #[cfg(feature = "yakuza-admission")]
+    async fn gate(&self) -> Result<Arc<admission::Gate>> {
+        self.inner
+            .read()
+            .await
+            .admission
+            .clone()
+            .context("the sandbox was not admitted")
+    }
+
+    #[cfg(feature = "yakuza-admission")]
+    async fn admit_container(
+        &self,
+        container_id: &str,
+        annotations: &Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        let gate = self.gate().await?;
+        let sandbox_id = self.inner.read().await.id.clone();
+        let none = HashMap::new();
+        gate.admit_container(
+            &sandbox_id,
+            container_id,
+            annotations.as_ref().unwrap_or(&none),
+        )
+        .await
+        .context("yakuza admission")
     }
 
     async fn get_runtime_instance(&self) -> Result<Arc<RuntimeInstance>> {
@@ -755,6 +815,10 @@ impl RuntimeHandlerManager {
                 .await
                 .context("get runtime instance")?;
 
+            #[cfg(feature = "yakuza-admission")]
+            self.admit_container(&container_config.container_id, spec.annotations())
+                .await?;
+
             let root_span = self.trace_parent().await.unwrap_or_else(Span::none);
             instance
                 .sandbox
@@ -868,6 +932,12 @@ impl RuntimeHandlerManager {
         match req {
             SandboxRequest::CreateSandbox(req) => Err(anyhow!("Unreachable request {:?}", req)),
             SandboxRequest::StartSandbox(_) => {
+                #[cfg(feature = "yakuza-admission")]
+                self.gate()
+                    .await?
+                    .check()
+                    .await
+                    .context("yakuza admission")?;
                 sandbox
                     .start()
                     .await

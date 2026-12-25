@@ -62,12 +62,11 @@ jobs:
 
   rattle:
     name: Rattle build and proofs
-    # Only the runner pool has the Rattle compiler, and fork pull requests never run there, so for
-    # them this job is skipped, and the gate refuses a fork that changes the security core.
+    # A GitHub-hosted runner, with the compiler taken from a published release. Fork pull requests do
+    # not run it, so the gate refuses a fork that changes the security core.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # Not CI_RUNNER, which picks GitHub-hosted images for the other jobs: only the pool has the
-    # compiler. RATTLE_RUNNER can name another runner whose image holds it.
-    runs-on: ${{ vars.RATTLE_RUNNER || 'ci-pool' }}
+    # RATTLE_RUNNER can name another x86-64 runner.
+    runs-on: ${{ vars.RATTLE_RUNNER || 'ubuntu-24.04' }}
     # A fresh runner also proves Rattle's own libraries.
     timeout-minutes: 60
     permissions:
@@ -92,21 +91,8 @@ jobs:
           install -m0755 "$RUNNER_TEMP/bazelisk" "$RUNNER_TEMP/bin/bazel"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: toolchain/fetch-rattle.sh
-      - name: Use the runner image's Rattle compiler
-        run: |
-          set -euo pipefail
-          commit="$(cat toolchain/RATTLE_COMMIT)"
-          # It becomes part of a path, so it must be a commit hash and nothing else.
-          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::toolchain/RATTLE_COMMIT is not a commit hash"
-            exit 1
-          fi
-          compiler="/opt/rattle/$commit/rattle"
-          if [[ ! -x "$compiler" ]]; then
-            echo "::error::No Rattle compiler at $compiler in this runner's image"
-            exit 1
-          fi
-          toolchain/use-rattle.sh "$compiler"
+      - name: Use the published Rattle compiler
+        run: toolchain/use-release-rattle.sh
       - run: toolchain/check-methods.sh
       # Building checks every proof; testing runs the crates' tests and the toolchain's own.
       - run: bazel --bazelrc="$PWD/user.bazelrc" build //...
@@ -125,6 +111,17 @@ jobs:
         with:
           name: yakuza-ledger-proof-x86_64
           path: ${{ runner.temp }}/proof/ledger_proof
+          if-no-files-found: error
+          retention-days: 7
+      - run: |
+          install -D -m0755 bazel-bin/anchor_verify/anchor_verify "$RUNNER_TEMP/anchor/anchor_verify"
+          install -D -m0755 bazel-bin/admission_verify/admission_verify "$RUNNER_TEMP/anchor/admission_verify"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: |
+            ${{ runner.temp }}/anchor/anchor_verify
+            ${{ runner.temp }}/anchor/admission_verify
           if-no-files-found: error
           retention-days: 7
 
@@ -160,9 +157,157 @@ jobs:
           src/yakuza/toolchain/test-ledger-proof.sh "$RUNNER_TEMP/proof/ledger_proof" \
             "$RUNNER_TEMP/expander/target/release/expander-exec"
 
+  # Writes anchors to a Solana chain that lives only on the runner, reads them back and checks a
+  # ledger against them. Nothing is sent to any public chain.
+  solana-anchor:
+    name: Solana anchor on a local chain
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      - name: Install the pinned Solana tools
+        env:
+          AGAVE_VERSION: "4.2.2"
+          AGAVE_SHA256: "5fc8684f7430038105fde953d4308ed56addf627f658daa61709f345448247ee"
+        run: |
+          set -euo pipefail
+          asset="https://github.com/anza-xyz/agave/releases/download/v${AGAVE_VERSION}/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 200000000 -o "$RUNNER_TEMP/agave.tar.bz2" "$asset"
+          echo "${AGAVE_SHA256}  $RUNNER_TEMP/agave.tar.bz2" | sha256sum -c -
+          tar -xjf "$RUNNER_TEMP/agave.tar.bz2" -C "$RUNNER_TEMP"
+      - name: Write, read and check anchors and statements
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify" "$RUNNER_TEMP/anchor/admission_verify"
+          src/yakuza/toolchain/test-anchor-solana.sh "$RUNNER_TEMP/anchor/anchor_verify" \
+            "$RUNNER_TEMP/anchor/admission_verify" "$RUNNER_TEMP/solana-release/bin"
+
+  icp-anchor:
+    name: ICP anchor on a local network
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      # The Rattle compiler does not target WebAssembly, so the canister is ordinary Rust.
+      - name: Check, test and build the canister
+        working-directory: src/yakuza/anchor_icp/canister
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          rustup component add clippy rustfmt
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --release --target wasm32-unknown-unknown
+      - name: Install the pinned icp command line
+        run: npm install --global @icp-sdk/icp-cli@1.11.0
+      - name: Write, read and check anchors and statements
+        env:
+          ICP_LAUNCHER_VERSION: v16.1.0-2026-12-11-03-25
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify" "$RUNNER_TEMP/anchor/admission_verify"
+          src/yakuza/toolchain/test-anchor-icp.sh "$RUNNER_TEMP/anchor/anchor_verify" \
+            "$RUNNER_TEMP/anchor/admission_verify" \
+            src/yakuza/anchor_icp/canister/target/wasm32-unknown-unknown/release/yakuza_anchor_canister.wasm
+
+  evm-witness:
+    name: EXPchain witness on local chains
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      # The binaries themselves, not the launchers that npm links, which exit 0 when the tool fails.
+      # `npm ci` checks each download against the hash in the lock file.
+      - name: Install the pinned Foundry
+        working-directory: src/yakuza/anchor_evm/tools
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          for tool in forge cast anvil; do
+            echo "$PWD/node_modules/@foundry-rs/$tool-linux-amd64/bin" >>"$GITHUB_PATH"
+          done
+      - name: Check the contracts' formatting
+        working-directory: src/yakuza/anchor_evm
+        run: forge fmt --check
+      - name: Write, copy, read and check anchors and statements
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify" "$RUNNER_TEMP/anchor/admission_verify"
+          src/yakuza/toolchain/test-anchor-evm.sh "$RUNNER_TEMP/anchor/anchor_verify" \
+            "$RUNNER_TEMP/anchor/admission_verify"
+
+  # Lints and tests the admission gate that a gated shim (YAKUZA_ADMISSION=yes) puts before every
+  # sandbox, against the checker that the Rattle job built. A fork has no Rattle job, so its run
+  # leaves out the one test that needs the checker.
+  runtime-gate:
+    name: Runtime admission gate
+    needs: rattle
+    if: always() && (needs.rattle.result == 'success' || needs.rattle.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        if: needs.rattle.result == 'success'
+        with:
+          name: yakuza-anchor-verify-x86_64
+          path: ${{ runner.temp }}/anchor
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Lint and test the gated runtime
+        env:
+          RATTLE: ${{ needs.rattle.result }}
+        run: |
+          set -euo pipefail
+          rustup component add clippy
+          cargo clippy --locked -p runtimes --features yakuza-admission --all-targets -- -D warnings
+          ignored=()
+          if [[ "$RATTLE" == success ]]; then
+            chmod +x "$RUNNER_TEMP/anchor/admission_verify"
+            export YAKUZA_ADMISSION_VERIFY="$RUNNER_TEMP/anchor/admission_verify"
+            ignored=(--include-ignored)
+          fi
+          cargo test --locked -p runtimes --features yakuza-admission --lib admission -- "${ignored[@]}"
+
   gate:
     name: Yakuza CI
-    needs: [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof]
+    needs:
+      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -177,6 +322,10 @@ jobs:
           REPO_CHECKS: ${{ needs.repo-checks.result }}
           RATTLE: ${{ needs.rattle.result }}
           PROOF: ${{ needs.ledger-proof.result }}
+          ANCHOR: ${{ needs.solana-anchor.result }}
+          ICP: ${{ needs.icp-anchor.result }}
+          EVM: ${{ needs.evm-witness.result }}
+          RUNTIME: ${{ needs.runtime-gate.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -189,8 +338,12 @@ jobs:
           [[ "$VULNS" == success ]] || fail "The vulnerability check did not pass: $VULNS"
           [[ "$AGENT_GATE" == success ]] || fail "The agent tests with the verdict gate did not pass: $AGENT_GATE"
           [[ "$REPO_CHECKS" == success ]] || fail "The policy coverage and protocol binding checks did not pass: $REPO_CHECKS"
+          [[ "$RUNTIME" == success ]] || fail "The runtime admission gate did not pass: $RUNTIME"
           if [[ "$RATTLE" == success ]]; then
             [[ "$PROOF" == success ]] || fail "The Expander proof of the ledger did not pass: $PROOF"
+            [[ "$ANCHOR" == success ]] || fail "The Solana anchor test did not pass: $ANCHOR"
+            [[ "$ICP" == success ]] || fail "The ICP anchor test did not pass: $ICP"
+            [[ "$EVM" == success ]] || fail "The EXPchain witness test did not pass: $EVM"
             exit 0
           fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.

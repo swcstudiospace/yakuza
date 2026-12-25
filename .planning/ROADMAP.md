@@ -134,10 +134,14 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Plans**: 4
 - [x] 09-01: The anchor line, and a proved rule that both chains match, checked offline
 - [ ] 09-02: Solana devnet: write anchors and read them back by the anchoring key, which stays on
-  the host (W3-06). Sending needs the owner's yes
+  the host (W3-06). Sending needs the owner's yes. Written and tested on a local chain; nothing
+  has been sent to devnet
 - [ ] 09-03: ICP: an anchor canister, tested on a local replica. Deploying it publicly spends
-  cycles and is the owner's decision
-- [ ] 09-04: EXPchain testnet and a zkBridge copy as witnesses. Testnet gas is the owner's to claim
+  cycles and is the owner's decision. Written and tested on a local network; nothing has been
+  deployed publicly
+- [ ] 09-04: EXPchain testnet and a zkBridge copy as witnesses. Testnet gas is the owner's to
+  claim. Written and tested on local chains with a stand-in for zkBridge; nothing has been sent to
+  a testnet
 
 #### Phase 10: Deploy admission and revocation
 **Goal**: The owner controls what runs, and can stop it
@@ -146,7 +150,18 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Success Criteria** (what must be TRUE):
   1. A sandbox without authorisation does not start
   2. Revocation stops a running sandbox within a stated bound
-**Plans**: TBD
+**Plans**: 4
+- [x] 10-01: The grant and revocation lines, and a proved rule that both chains grant and none
+  revokes, checked offline
+- [ ] 10-02: Write and read the statements on the chains, with the owner's key kept off the hosts
+  (W3-06). Sending on a public network needs the owner's yes. Written and tested on local chains;
+  nothing has been sent to a public network
+- [ ] 10-03: Host: the runtime starts a sandbox only with a fresh admission, and stops one that is
+  revoked, or whose admission has gone stale, within a stated bound. A statements file that a failed
+  read left in place has to age out within that bound. Written (`YAKUZA_ADMISSION=yes`) and tested
+  without a virtual machine; not yet tried on a real host
+- [ ] 10-04: Guest: the agent refuses containers without an admission, so a changed runtime cannot
+  skip the check
 
 #### Phase 11: Threshold secret release
 **Goal**: No single verifier can release a workload's secrets

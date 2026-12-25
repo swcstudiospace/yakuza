@@ -6,12 +6,18 @@
 //! anchor_verify line  <ledger-id> <count> <head>
 //! anchor_verify check <ledger-id> <segment> --solana <file> --icp <file>
 //!                     [--expchain <file>] [--bridge <file>]
+//! anchor_verify transaction <address> <id> <file> <message> <signature> <public-key>
 //! ```
 //!
 //! `line` prints the line to write on a chain for a checkpoint. `check` replays the segment, which
 //! holds the ledger's records from the start, and compares it with each file of anchor lines. It
 //! exits 0 if the files' anchors fit the ledger, 1 if not and 2 if it could not check. Ids and
 //! heads are 64 lowercase hexadecimal digits.
+//!
+//! `transaction` serves the step that reads Solana. It takes a transaction's bytes, prints the
+//! anchor memos, last first, and writes the message, the address's signature of it and the
+//! address's public key, for the caller to verify: **it verifies nothing itself.** It exits 0 if
+//! the address is among the signers, 1 if not and 2 if the file is not the transaction `id`.
 //!
 //! **It reads no chain, so fitting is not being anchored.** Whoever writes the files decides the
 //! answer: anyone who holds the ledger can write lines that fit it and leave out the ones that do
@@ -30,12 +36,12 @@
 #![dialect(Rust)]
 
 use std::ffi::OsString;
-use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io;
 use std::path::Path;
-use std::{env, fs, process};
+use std::{env, process};
 
 use anchor::{Seen, Statement};
+use chainfile::{Input, bytes32, invalid, open_distinct};
 
 /// The first word of an anchor line, with the format's version.
 const TAG: &str = "yakuza-anchor-v1";
@@ -46,34 +52,10 @@ const MAX_SEGMENT: u64 = 64 << 20;
 /// The longest file of anchor lines read.
 const MAX_ANCHORS: u64 = 16 << 20;
 
-/// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set.
-const O_NONBLOCK: i32 = 0o4000;
-
 const USAGE: &str = "usage:
   anchor_verify line  <ledger-id> <count> <head>
-  anchor_verify check <ledger-id> <segment> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]";
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, message.into())
-}
-
-/// 32 bytes written as 64 lowercase hexadecimal digits.
-fn bytes32(text: &str) -> Option<[u8; 32]> {
-    let digit = |byte: u8| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    };
-    let text = text.as_bytes();
-    if text.len() != 64 {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = digit(text[2 * index])? * 16 + digit(text[2 * index + 1])?;
-    }
-    Some(bytes)
-}
+  anchor_verify check <ledger-id> <segment> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]
+  anchor_verify transaction <address> <id> <file> <message> <signature> <public-key>";
 
 /// A count in decimal with no sign and no leading zeros.
 fn count(text: &str) -> Option<u64> {
@@ -142,42 +124,6 @@ fn heads(segment: &[u8]) -> Result<Vec<[u8; 32]>, usize> {
     Ok(heads)
 }
 
-/// A regular file, opened without blocking. What is checked about it and what is read from it are
-/// the same open file, so changing what its path names in between changes nothing.
-struct Input<'a> {
-    file: fs::File,
-    identity: (u64, u64),
-    path: &'a Path,
-}
-
-impl<'a> Input<'a> {
-    fn open(path: &'a Path) -> io::Result<Input<'a>> {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK)
-            .open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(invalid(format!("{} is not a regular file", path.display())));
-        }
-        Ok(Input {
-            identity: (metadata.dev(), metadata.ino()),
-            file,
-            path,
-        })
-    }
-
-    /// The whole file, of at most `limit` bytes.
-    fn read(self, limit: u64) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.file.take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(invalid(format!("{} is too long", self.path.display())));
-        }
-        Ok(bytes)
-    }
-}
-
 /// The files of anchors, by chain. The first two are required.
 #[derive(Default, Debug, PartialEq)]
 struct Chains<'a> {
@@ -241,32 +187,10 @@ fn judge(ledger: &[u8; 32], heads: &[[u8; 32]], lists: [Option<&[Statement]>; 4]
     }
 }
 
-/// Opens each chain's file, refusing one file given for two chains by any path to it: it would be
-/// one witness counted twice.
-fn open<'a>(files: &Chains<'a>) -> io::Result<[Option<Input<'a>>; 4]> {
-    let given = [files.solana, files.icp, files.expchain, files.bridge];
-    let mut opened = [None, None, None, None];
-    let mut found = Vec::new();
-    for (slot, path) in opened.iter_mut().zip(given) {
-        let Some(path) = path else {
-            continue;
-        };
-        let input = Input::open(path)?;
-        if found.contains(&input.identity) {
-            return Err(invalid(format!(
-                "{} is given for two chains",
-                path.display()
-            )));
-        }
-        found.push(input.identity);
-        *slot = Some(input);
-    }
-    Ok(opened)
-}
-
 /// The report, or the number of the first record that does not chain.
 fn check(ledger: &[u8; 32], segment: &Path, files: &Chains) -> io::Result<Result<Report, usize>> {
-    let [solana, icp, expchain, bridge] = open(files)?;
+    let [solana, icp, expchain, bridge] =
+        open_distinct([files.solana, files.icp, files.expchain, files.bridge])?;
     let heads = match heads(&Input::open(segment)?.read(MAX_SEGMENT)?) {
         Ok(heads) => heads,
         Err(record) => return Ok(Err(record)),
@@ -275,7 +199,7 @@ fn check(ledger: &[u8; 32], segment: &Path, files: &Chains) -> io::Result<Result
         let Some(input) = input else {
             return Ok(None);
         };
-        let path = input.path;
+        let path = input.path();
         anchors(&input.read(MAX_ANCHORS)?)
             .map(Some)
             .map_err(|number| {
@@ -342,6 +266,7 @@ fn run(arguments: &[OsString]) -> io::Result<u8> {
                 Ok(1)
             }
         }
+        [Some("transaction"), ..] => solana_memo::command(&arguments[1..], &[TAG]),
         _ => Err(invalid(USAGE)),
     }
 }
@@ -359,6 +284,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     const LEDGER: [u8; 32] = [7; 32];
@@ -565,7 +492,8 @@ mod tests {
             expchain: None,
             bridge: None,
         };
-        let [_, second, _, _] = open(&files).unwrap();
+        let [_, second, _, _] =
+            open_distinct([files.solana, files.icp, files.expchain, files.bridge]).unwrap();
         // The second path now names the first file, after both were told apart.
         fs::rename(&solana, &icp).unwrap();
         assert_eq!(second.unwrap().read(MAX_ANCHORS).unwrap(), b"two\n");

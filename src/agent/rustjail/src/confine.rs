@@ -12,6 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use nix::errno::Errno;
 use nix::fcntl::{open, openat, OFlag};
 use nix::sys::stat::{fstat, mkdirat, Mode, SFlag};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -199,6 +200,20 @@ enum Missing {
 /// Pins what is at `path`.
 pub fn existing(path: &Path) -> Result<Pinned> {
     walk(path, Missing::Fail)
+}
+
+/// Holds what is at `path` without following a link to it, when this build refuses links there.
+/// Acting by the hold's name then acts on what is at `path` now, whatever is put under that name
+/// later.
+pub fn hold_confined(path: &Path) -> Result<Option<Pinned>> {
+    (cfg!(feature = "refuse-links") && is_confined(path))
+        .then(|| existing(path))
+        .transpose()
+}
+
+/// The name to give a call that takes a path: the hold's, or `path` itself when nothing is held.
+pub fn name_of<'a>(held: Option<&Pinned>, path: &'a Path) -> Cow<'a, Path> {
+    held.map_or(Cow::Borrowed(path), |held| Cow::Owned(held.path()))
 }
 
 /// Pins the directory at `path`, making it and its parents as needed.

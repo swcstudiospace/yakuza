@@ -16,9 +16,11 @@ use nix::NixPath;
 use oci::{LinuxDevice, Mount, Process, Spec};
 use oci_spec::runtime as oci;
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::mem::MaybeUninit;
 use std::os::unix;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
@@ -323,10 +325,11 @@ pub fn init_rootfs(
                     .to_str()
                     .ok_or_else(|| anyhow::anyhow!("Failed to convert path to string"))?
                     .to_string();
-                let held = hold_confined(&dest)?;
+                let dest = Path::new(&dest);
+                let held = confine::hold_confined(dest)?;
                 mount(
                     None::<&str>,
-                    mount_name(&held, &dest).as_str(),
+                    confine::name_of(held.as_ref(), dest).as_ref(),
                     None::<&str>,
                     pgflags,
                     None::<&str>,
@@ -792,21 +795,24 @@ fn parse_mount(m: &Mount) -> (MsFlags, MsFlags, String) {
     (flags, pgflags, data.join(","))
 }
 
-/// Holds what is at `path` without following a link to it, when this build refuses links there.
-/// Mounting by the hold then acts on what is at `path` now, whatever is put under that name later.
-fn hold_confined(path: &str) -> Result<Option<confine::Pinned>> {
-    let path = Path::new(path);
-    (cfg!(feature = "refuse-links") && confine::is_confined(path))
-        .then(|| confine::existing(path))
-        .transpose()
-}
-
-/// The name to give a mount call: the hold's, or `path` itself when nothing is held.
-fn mount_name(held: &Option<confine::Pinned>, path: &str) -> String {
-    held.as_ref().map_or_else(
-        || path.to_string(),
-        |held| held.path().display().to_string(),
-    )
+/// Sets an extended attribute on what `path` names. A link there is followed, as the name of a hold
+/// is one: `lsetxattr` would label the link under `/proc` instead of what is held.
+fn set_xattr(path: &Path, name: &str, value: &[u8]) -> Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())?;
+    let c_name = CString::new(name)?;
+    // SAFETY: both strings are NUL-terminated and `value` is readable for `value.len()` bytes.
+    let set = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    Errno::result(set)
+        .map(drop)
+        .with_context(|| format!("set {} on {}", name, path.display()))
 }
 
 fn mount_from(
@@ -830,7 +836,7 @@ fn mount_from(
     let is_bind = mount_typ == "bind"
         || (flags.contains(MsFlags::MS_BIND) && !flags.contains(MsFlags::MS_REMOUNT));
     let held_source = if is_bind {
-        hold_confined(&mount_source)?
+        confine::hold_confined(Path::new(&mount_source))?
     } else {
         None
     };
@@ -908,7 +914,9 @@ fn mount_from(
             "cgroup2".to_string()
         } else {
             // Held when the flags ask for a bind under another type.
-            mount_name(&held_source, &mount_source)
+            confine::name_of(held_source.as_ref(), Path::new(&mount_source))
+                .display()
+                .to_string()
         }
     };
 
@@ -949,7 +957,8 @@ fn mount_from(
         }
     }
 
-    let held_dest = hold_confined(&dest)?;
+    let dest_path = Path::new(&dest);
+    let held_dest = confine::hold_confined(dest_path)?;
     // Path-valued options (e.g. overlay lowerdir=/upperdir=/workdir=) are resolved by the
     // kernel by name; pin confined ones so a swapped-in link is not followed.
     let (pinned_data, _pinned_option_dirs) = if cfg!(feature = "refuse-links") {
@@ -959,7 +968,7 @@ fn mount_from(
     };
     mount(
         Some(src.as_str()),
-        mount_name(&held_dest, &dest).as_str(),
+        confine::name_of(held_dest.as_ref(), dest_path).as_ref(),
         Some(mount_typ.as_str()),
         flags,
         Some(pinned_data.as_str()).filter(|s| !s.is_empty()),
@@ -967,11 +976,11 @@ fn mount_from(
     .inspect_err(|e| log_child!(cfd_log, "mount error: {:?}", e))?;
 
     // The earlier hold is on what now lies under the mount, so hold `dest` anew.
-    let held_mount = hold_confined(&dest)?;
-    let mounted = mount_name(&held_mount, &dest);
+    let held_mount = confine::hold_confined(dest_path)?;
+    let mounted = confine::name_of(held_mount.as_ref(), dest_path);
 
     if !label.is_empty() && selinux::is_enabled()? && use_xattr {
-        xattr::set(mounted.as_str(), "security.selinux", label.as_bytes())?;
+        set_xattr(&mounted, "security.selinux", label.as_bytes())?;
     }
 
     if flags.contains(MsFlags::MS_BIND)
@@ -985,8 +994,8 @@ fn mount_from(
         )
     {
         mount(
-            Some(mounted.as_str()),
-            mounted.as_str(),
+            Some(mounted.as_ref()),
+            mounted.as_ref(),
             None::<&str>,
             flags | MsFlags::MS_REMOUNT,
             None::<&str>,
@@ -1297,6 +1306,7 @@ fn check_paths(path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::convert::TryFrom;
     use std::fs::create_dir;
     use std::fs::create_dir_all;
     use std::fs::remove_dir_all;
@@ -2053,6 +2063,30 @@ mod tests {
         assert!(dev_rel_path(&PathBuf::from("dev/foo")).is_none());
         assert!(dev_rel_path(&PathBuf::from("")).is_none());
         assert!(dev_rel_path(&PathBuf::from("/dev")).is_none());
+    }
+
+    #[test]
+    fn set_xattr_on_a_held_name_labels_what_is_held() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().canonicalize().unwrap().join("file");
+        fs::write(&file, "").unwrap();
+        let held = confine::existing(&file).unwrap();
+
+        set_xattr(&held.path(), "user.label", b"value").unwrap();
+
+        let c_file = CString::new(file.as_os_str().as_bytes()).unwrap();
+        let mut read = [0u8; 16];
+        // SAFETY: both strings are NUL-terminated and `read` is writable for its length.
+        let size = unsafe {
+            libc::getxattr(
+                c_file.as_ptr(),
+                b"user.label\0".as_ptr().cast(),
+                read.as_mut_ptr().cast(),
+                read.len(),
+            )
+        };
+        assert_eq!(usize::try_from(size).ok(), Some(b"value".len()));
+        assert_eq!(&read[..b"value".len()], b"value");
     }
 
     #[cfg(feature = "refuse-links")]

@@ -44,7 +44,6 @@ tokio = { features = [
   "time",
 ], workspace = true }
 tokio-vsock.workspace = true
-xattr = "0.2.3"
 zbus = "5"
 
 # Local dependencies

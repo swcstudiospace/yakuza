@@ -1,0 +1,20 @@
+# The contracts of the EXPchain witness and its zkBridge copy.
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+cache_path = "cache"
+libs = []
+solc = "0.8.30"
+# EXPchain does not say which hard forks it has, and nothing here needs a later one.
+evm_version = "paris"
+optimizer = true
+optimizer_runs = 200
+# No metadata in the bytecode, so that anyone who builds the source gets the code that is deployed
+# and can check its hash.
+bytecode_hash = "none"
+cbor_metadata = false
+deny = "warnings"
+
+[fmt]
+line_length = 100

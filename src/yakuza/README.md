@@ -12,6 +12,12 @@ Rattle is a research preview that its authors say is not for production use; see
 | `ledger_proof/` | Proves with Expander that a segment leads from one checkpoint to another. |
 | `anchor/` | Decides whether the anchors read from other chains hold for a ledger. |
 | `anchor_verify/` | Checks a ledger segment against files of anchors, offline. |
+| `anchor_solana/` | Writes anchors to Solana devnet and reads back the ones the anchoring key wrote. |
+| `anchor_icp/` | A canister that keeps anchors on the Internet Computer, and the script that writes and reads them. |
+| `admission/` | Decides whether the owner's grants and revocations admit a deploy. |
+| `admission_verify/` | Checks a deploy against files of those statements, offline. |
+| `chainfile/` | Reads the one file per chain that the two offline checkers take. |
+| `solana_memo/` | Parses a Solana transaction and gives the memos a key signed, for both checkers. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
@@ -196,10 +202,10 @@ anchor_verify check <ledger-id> <segment> --solana <file> --icp <file> [--expcha
 `check` replays the segment from the start of the ledger and reads each file of anchor lines. It
 exits 0 if the files' anchors fit the ledger, 1 if not and 2 if it could not check.
 
-**Fitting is not being anchored.** No chain is read, so whoever writes the files decides the
-answer: a holder of the ledger can write lines that fit a ledger they rewrote and leave out the
-ones that do not. Do not rely on it against the holder until the files come from a step that reads
-the chains and checks who wrote each line.
+**Fitting is not being anchored.** `anchor_verify` reads no chain, so whoever writes the files
+decides the answer: a holder of the ledger can write lines that fit a ledger they rewrote and leave
+out the ones that do not. Rely on it against the holder only for files that you read from the
+chains yourself, which `anchor_solana/` and `anchor_icp/` do.
 
 - Solana and ICP are both required. Each needs an anchor where the ledger now ends, and one file
   cannot be given for two chains.
@@ -208,10 +214,261 @@ the chains and checks who wrote each line.
 - EXPchain and the zkBridge copy are witnesses: leaving one out changes nothing, and a conflict
   on one refuses.
 
-What it does not do yet: **nothing writes to or reads from any chain.** The files have to be
-filled with every line that the ledger's anchoring key wrote on that chain and no others. A line
-left out can hide a conflict, and checking who wrote a line belongs to the step that reads the
-chain. Those steps are the rest of roadmap Phase 9.
+A chain's file has to hold every line that the ledger's anchoring key wrote on it and no others.
+A line left out can hide a conflict.
+
+### Solana
+
+```sh
+anchor_solana/anchor-solana.sh write <rpc-url> <key-file> <ledger-id> <count> <head>
+anchor_solana/anchor-solana.sh read  <anchoring-address> <anchors-file> <rpc-url> <rpc-url>...
+```
+
+An anchor on Solana is the memo of a transaction signed by the anchoring key. `write` sends one,
+with the Solana command line and the key file that it is given, and waits for it to be final.
+`read` goes through every transaction that names the anchoring address. From each it takes the raw
+bytes, checks the anchoring key's signature of them itself (`openssl`), and keeps the anchor memos
+of those that took effect. It asks two nodes or more and refuses unless all report the same
+anchors. It needs curl, jq, openssl 3 and `anchor_verify`, which parses the transactions. Both
+directions refuse any chain but devnet, unless `SOLANA_ANCHOR_CHAIN` names a local one, and always
+refuse mainnet. CI runs both against a chain on the runner (`toolchain/test-anchor-solana.sh`);
+nothing has been sent to devnet yet.
+
+- The key stays on the host, outside every workload, in a file that only its owner can read, and
+  signs nothing else. Whoever holds it can anchor a rewritten ledger, but cannot take back the
+  earlier anchors, which then conflict.
+- A verifier has to know the anchoring address from somewhere the ledger's holder cannot change.
+- **No node can make up an anchor,** because the signature is checked here.
+- **A node can hide one, or report a failed transaction as good.** That takes every node asked, so
+  choose nodes run by different parties, none by the ledger's holder. The script cannot tell that
+  two addresses are one party's.
+- Public nodes drop old transactions in time, and devnet can be reset. A read then fails if one
+  node still has an anchor, and misses it if none does. An anchor on devnet is evidence for
+  testing, not a lasting record.
+
+### Internet Computer
+
+```sh
+anchor_icp/anchor-icp.sh write <url> <root-key> <canister> <module-sha256> <identity> <ledger-id> <count> <head>
+anchor_icp/anchor-icp.sh read  <url> <root-key> <canister> <module-sha256> <anchors-file>
+```
+
+An anchor on ICP is a line in an anchor canister (`anchor_icp/canister/`): a list that the one
+identity named at install adds to and anyone reads, with no way to change or remove a line. It is
+ordinary Rust, since the Rattle compiler does not target WebAssembly. Both of its methods are
+update calls, so the subnet signs every answer, and `read` checks the signature against the
+network's root key. `write` and `read` both refuse a canister that has a controller or runs other
+code than the hash given, because a controller could reinstall it and start the list again. They need the
+`icp` command line and jq. CI runs both against a local network (`toolchain/test-anchor-icp.sh`);
+no canister has been deployed publicly.
+
+To deploy one, which spends cycles:
+
+```sh
+cd anchor_icp/canister
+cargo build --locked --release --target wasm32-unknown-unknown
+icp canister create --detached --network ic
+icp canister install <canister> --network ic \
+  --wasm target/wasm32-unknown-unknown/release/yakuza_anchor_canister.wasm \
+  --args '(principal "<anchoring-identity-principal>", false)'  # true for a list of statements
+icp canister settings update <canister> --remove-controller <your-principal> --network ic
+```
+
+- Anchors are written only after the last command. It cannot be undone: after it nobody can change or delete the canister through its
+  settings. Keep the wasm you deployed, since readers need its SHA-256.
+- The canister pays for every call, and anyone can read it, so keep it topped up with cycles
+  (anyone can top it up). One that runs out is in time removed with its list, and reads then fail.
+- A reader must get the canister id, the module hash and the root key from somewhere the ledger's
+  holder cannot change. `read` trusts the subnet that runs the canister and the network's
+  governance, which can change any canister. No single node or gateway can forge an answer.
+
+### EXPchain and zkBridge
+
+```sh
+anchor_evm/anchor-evm.sh write <rpc-url> <keystore> <password-file> <contract> <code-sha256> <ledger-id> <count> <head>
+anchor_evm/anchor-evm.sh relay <rpc-url> <keystore> <password-file> <contract> <code-sha256> <copy-chain> <witness> <ledger-id> <count> <head>
+anchor_evm/anchor-evm.sh read      <contract> <code-sha256> <writer> <anchors-file> <rpc-url> <rpc-url>...
+anchor_evm/anchor-evm.sh read-copy <copy-chain> <witness> <code-sha256> <contract> <anchors-file> <rpc-url> <rpc-url>...
+anchor_evm/anchor-evm.sh hash <artifact>
+```
+
+These are witnesses beside the two required chains. `YakuzaAnchor` (`anchor_evm/src/`) on EXPchain
+testnet keeps the lines that one writer adds; `relay` has it send one of them through zkBridge to a
+`YakuzaWitness` on Sepolia or BSC testnet (`<copy-chain>` is `sepolia` or `bsc-testnet`), which
+takes a line only from zkBridge and only as sent by that contract. Both take only lines of the one
+kind they were deployed for, anchors or statements. Neither has an owner, an upgrade or a way to remove a line. `read`'s file goes to `anchor_verify check --expchain` and
+`read-copy`'s to `--bridge`; leaving either out changes nothing, and a conflict on either refuses.
+The script needs Foundry's `cast`, jq and, to write, `anchor_verify`. CI installs the Foundry that
+`anchor_evm/tools/package-lock.json` pins by hash, and runs the script against chains
+on the runner with a stand-in for zkBridge (`toolchain/test-anchor-evm.sh`). **Nothing has been
+deployed or sent to any testnet, so neither EXPchain nor the real zkBridge has been tried.**
+
+To deploy, which spends testnet gas that the owner claims from the faucet:
+
+```sh
+cd anchor_evm
+cast wallet new ~/.yakuza anchoring  # an encrypted key, kept outside the repository
+# Put its password in ~/.yakuza/password, then: chmod 600 ~/.yakuza/anchoring ~/.yakuza/password
+bridge=0xa8a4547Be2eCe6Dde2Dd91b4A5adFe4A043b21C7     # zkBridge, on all three testnets
+forge create src/YakuzaAnchor.sol:YakuzaAnchor --broadcast --rpc-url <expchain> \
+  --keystore ~/.yakuza/anchoring --password-file ~/.yakuza/password --constructor-args <writer> $bridge false
+forge create src/YakuzaWitness.sol:YakuzaWitness --broadcast --rpc-url <sepolia> \
+  --keystore ~/.yakuza/anchoring --password-file ~/.yakuza/password --constructor-args $bridge 131 <anchor-contract> false
+./anchor-evm.sh hash out/YakuzaAnchor.sol/YakuzaAnchor.json     # <code-sha256> for write and read
+./anchor-evm.sh hash out/YakuzaWitness.sol/YakuzaWitness.json   # and for read-copy
+```
+
+The last constructor argument says what the list holds: `false` for anchors, `true` for statements
+(see Admission). A contract takes no other kind. The chain ids in the constructor and in zkBridge's calls are zkBridge's own (EXPchain testnet 131,
+Sepolia 119, BSC testnet 103). Polyhedra's [RPC](https://docs.polyhedra.network/expchain/rpc),
+[faucet](https://docs.polyhedra.network/expchain/faucet) and
+[zkBridge](https://docs.polyhedra.network/expchain/zkbridge) pages give the endpoints.
+
+- A reader gets the addresses, the writer and the code hashes from somewhere the ledger's holder
+  cannot change. The code hash is that of the source here, so build it yourself.
+- An answer from an EVM node carries no proof, so two nodes or more must agree. One honest node is
+  enough to stop another from hiding or adding a line. The script refuses the same host twice and
+  URLs that hide their host, and cannot tell that two hosts are one server: take the addresses from
+  nobody who holds the ledger.
+- zkBridge is a hosted service behind a contract that its operator can upgrade. It could deliver
+  late, not at all, or something that was never sent. That is why its copy is only a witness. A
+  false line in the copy makes `check --bridge` refuse the ledger for as long as it is given: the
+  file from `read` shows whether the line was ever written on EXPchain.
+- A testnet can be reset, so these anchors are evidence for testing, not a lasting record.
+
+On local networks every chain of roadmap Phase 9 is now written and read. On public ones nothing is
+anchored until the owner deploys and sends.
+
+## Admission
+
+The owner says what may run, and can take that back, with statements written on the chains. Each is
+one line:
+
+```text
+yakuza-grant-v1 <authority> <deploy>
+yakuza-revoke-v1 <authority> <deploy>
+```
+
+Both ids are 32 bytes in hexadecimal. The authority is a name the owner chooses, and the deploy is
+a digest of what would run.
+
+```sh
+admission_verify line  grant|revoke <authority> <deploy>
+admission_verify check <authority> <deploy> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]
+                       [--max-age <seconds>]
+```
+
+`check` exits 0 if the files admit the deploy, 1 if not and 2 if it could not check. With
+`--max-age`, a file written longer ago, or dated in the future, is one it could not check.
+
+- Solana and ICP both have to grant. An owner who cannot write to one of them cannot admit anything.
+- A revocation on any chain given, EXPchain and zkBridge included, refuses the deploy.
+- A revocation is final: the order of lines is ignored, so a later or replayed grant does not undo
+  it. To admit the same thing again the owner uses a new authority.
+- A witness only takes away. It never stands in for a missing grant.
+
+`admission_verify` reads no chain, so whoever writes the files decides the answer: a host has to
+read the chains itself, with the scripts below.
+
+### Writing and reading statements
+
+The three anchor scripts carry statements when given `--statements` first. `write` then takes
+`grant|revoke <authority> <deploy>` where it takes a ledger id, a count and a head, and `read`
+writes the file that `check` takes. Set `ADMISSION_VERIFY` to the `admission_verify` binary.
+
+```sh
+# On the owner's own machine, with the owner's key.
+anchor_solana/anchor-solana.sh --statements write <rpc-url> <owner-key-file> grant|revoke <authority> <deploy>
+anchor_icp/anchor-icp.sh --statements write <url> <root-key> <canister> <module-sha256> <owner-identity> grant|revoke <authority> <deploy>
+anchor_evm/anchor-evm.sh --statements write <rpc-url> <owner-keystore> <password-file> <contract> <code-sha256> grant|revoke <authority> <deploy>
+
+# On a host, which holds no key.
+anchor_solana/anchor-solana.sh --statements read <owner-address> <solana-file> <rpc-url> <rpc-url>...
+anchor_icp/anchor-icp.sh --statements read <url> <root-key> <canister> <module-sha256> <icp-file>
+anchor_evm/anchor-evm.sh --statements read <contract> <code-sha256> <owner-address> <expchain-file> <rpc-url> <rpc-url>...
+```
+
+`anchor-evm.sh --statements relay` and `read-copy` send a statement through zkBridge and read the
+copy, as they do for anchors.
+
+- **The owner's key never goes to a host that runs sandboxes** (W3-06), and it is not the anchoring
+  key, which does. Whoever holds it can admit anything.
+- Statements need a canister and contracts of their own, deployed as above with the owner as the
+  writer and `true` for statements. A list takes one kind of line, so the anchoring key, which is on
+  a host, cannot put a grant where a host reads.
+- On Solana the address of the owner's key is what a host is told to read. `read` refuses a key that
+  has signed an anchor, since such a key has been on a host. Use a new key for the owner and never
+  anything else.
+- A host has to get the address, the canister, the contracts and the code hashes from somewhere a
+  workload cannot change.
+- `read` fails, and leaves the file as it was, if nodes disagree or a statement cannot be read. A
+  file it writes is dated when the read began, so `--max-age` bounds how old what it holds may be.
+- The canister counts grants and revocations apart, 100,000 of each, so a full list of grants can
+  still be revoked, every one.
+
+CI writes, reads and checks statements on local chains. **Nothing has been sent to a public
+network:** that needs the owner's yes.
+
+### The gate on the host
+
+A shim built with `make -C src/runtime-rs YAKUZA_ADMISSION=yes` (cargo feature
+`yakuza-admission`) starts a sandbox only while the statements admit it. The default build is
+unchanged upstream Kata. It has been tested with the real checker and no virtual machine: **no
+sandbox has been blocked or stopped on a real host yet.**
+
+A pod says what it would run in the annotation `io.katacontainers.yakuza.deploy`, which the
+runtime's `pod_annotations` in containerd's configuration must include:
+
+```yaml
+metadata:
+  annotations:
+    io.katacontainers.yakuza.deploy: |
+      yakuza-deploy-v1
+      docker.io/library/nginx@sha256:<64 hexadecimal digits>
+```
+
+Each image is written exactly as the pod's containers name it, and pinned by its digest. The deploy
+is the SHA-256 of these lines, each ended by one newline:
+
+```sh
+sha256sum deploy.txt                                # <deploy>
+admission_verify line grant <authority> <deploy>    # what `write` writes
+```
+
+The host needs, all belonging to root and out of reach of any workload. The gate refuses if one of
+these, or any directory above it, belongs to someone else or can be written by its group or by
+others, or if any part of its path is a link. So the reads run as root too:
+
+| Path | Holds |
+|---|---|
+| `/usr/libexec/yakuza/admission_verify` | The checker |
+| `/etc/yakuza/admission/authority` | The authority whose statements count |
+| `/etc/yakuza/admission/witnesses` | Optional: the witnesses that have to answer, `expchain` or `bridge`, one to a line |
+| `/var/lib/yakuza/admission/solana`, `icp` | The files that `--statements read` writes |
+| `/var/lib/yakuza/admission/expchain`, `bridge` | The same, only where a witness is read. A named witness without its file refuses |
+
+Run the reads on a timer, for example every minute, each with its file above as the one to write.
+
+- A sandbox is refused before anything is made for it, and each container before it is created. A
+  container has to run an image that the manifest names, apart from the sandbox's own container,
+  whose image containerd chooses. A caller that does not set containerd's CRI annotations, such as
+  `ctr`, is refused.
+- Every 10 seconds a running sandbox is checked again, and stopped once it is not admitted. A file
+  older than 300 seconds counts for nothing, so a sandbox is stopped within about 5 minutes and 20
+  seconds of a revocation becoming final, plus the time the virtual machine takes to stop. This
+  assumes that the chains' nodes report the revocation.
+- **If the reads stop working for 5 minutes, every sandbox on the host is stopped** and none
+  starts. That is the price of the bound above.
+- A grant covers images, not what a pod does with them: its commands, environment and mounted
+  files are the pod's own. Whoever can create pods can run an admitted image with other commands.
+- The gate trusts the kubelet and containerd to run the image they say they do. It reads the image
+  from the annotation that containerd sets, so whoever can call containerd or the shim directly can
+  name one image and run another: keep those sockets to root. It covers Kata sandboxes only: the
+  cluster has to stop pods choosing another runtime.
+- Whoever can write the files above decides what is admitted, and can keep an old grant looking
+  fresh.
+- A changed shim can skip all of this. Having the guest agent refuse such containers is the next
+  part of roadmap Phase 10.
 
 ## What is proved
 
@@ -230,7 +487,14 @@ described above, and that its digest is SHA-256, is what its tests say, not what
 `anchor/` is proved never to panic and to terminate, and `anchored` to compute the rule in
 `anchor/specs/Lib.antt`: both required chains match and no witness conflicts. How `seen` reads a
 chain's anchors against the ledger is what the tests say. `anchor_verify/` is I/O in the Rust
-dialect, with tests only.
+dialect, with tests only, as is `solana_memo/`, the parser of Solana transactions. `anchor_solana/` is a shell
+script with tests only, as is `anchor_icp/`, whose canister is ordinary Rust with unit tests.
+`anchor_evm/` is Solidity and a shell script with tests only.
+
+`admission/` is proved never to panic and to terminate, and `says` and `admitted` to compute the
+rules in `admission/specs/Lib.antt`: any revocation wins, both required chains have to grant, and a
+witness can only refuse. `admission_verify/` and `chainfile/` are I/O in the Rust dialect, with
+tests only.
 
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.
