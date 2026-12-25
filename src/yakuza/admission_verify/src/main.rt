@@ -135,12 +135,13 @@ struct Chains<'a> {
 
 const NAMES: [&str; 4] = ["solana", "icp", "expchain", "bridge"];
 
-/// A number of seconds, written in decimal digits.
+/// A number of seconds above zero, written in decimal digits.
 fn seconds(text: &str) -> Option<Duration> {
     let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     digits
         .then(|| text.parse().ok())
         .flatten()
+        .filter(|&seconds| seconds > 0)
         .map(Duration::from_secs)
 }
 
@@ -413,6 +414,7 @@ mod tests {
     fn the_age_limit_is_given_once_as_digits() {
         for bad in [
             vec!["--max-age", ""],
+            vec!["--max-age", "0"],
             vec!["--max-age", "+5"],
             vec!["--max-age", "-1"],
             vec!["--max-age", "5s"],

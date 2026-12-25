@@ -14,14 +14,14 @@
 //! The deploy that the owner grants or revokes is the SHA-256 of these lines, each ended by one
 //! newline. The rule is decided by `admission_verify`, over files that a separate reader fetches
 //! from the chains. A file older than [`MAX_AGE`] counts for nothing, so a reader that stops
-//! closes the gate. The files are trusted as they are, so none of them, nor the directory that
-//! holds it, may be writable by its group or by others.
+//! closes the gate. The files are trusted as they are, so each of them, and every directory above
+//! it, has to be one that only root or the shim's own user can write.
 
 use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
     io::ErrorKind,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::Arc,
@@ -30,6 +30,7 @@ use std::{
 
 use anyhow::{anyhow, ensure, Context, Result};
 use kata_types::annotations::cri_containerd;
+use nix::unistd::geteuid;
 use sha2::{Digest, Sha256};
 use tokio::{process::Command, time};
 
@@ -76,12 +77,8 @@ impl Host {
     /// Succeeds only if the checker says that fresh files admit the deploy.
     async fn admit(&self, deploy: &str) -> Result<()> {
         kept(&self.verifier).await?;
-        if let Some(directory) = self.authority.parent() {
-            kept(directory).await?;
-        }
         kept(&self.authority).await?;
         let witnesses = self.named_witnesses().await?;
-        kept(&self.statements).await?;
         let authority = tokio::fs::read_to_string(&self.authority)
             .await
             .with_context(|| format!("read {}", self.authority.display()))?;
@@ -100,9 +97,7 @@ impl Host {
             // and that has no file refuses, so that removing the file does not remove the witness.
             let asked = matches!(chain, "solana" | "icp")
                 || witnesses.contains(chain)
-                || tokio::fs::try_exists(&file)
-                    .await
-                    .with_context(|| format!("look for {}", file.display()))?;
+                || there(&file).await?;
             if asked {
                 kept(&file).await?;
                 command.arg(format!("--{chain}")).arg(file);
@@ -124,15 +119,14 @@ impl Host {
     }
 
     async fn named_witnesses(&self) -> Result<BTreeSet<String>> {
-        let text = match tokio::fs::read_to_string(&self.witnesses).await {
-            Ok(text) => text,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
-            Err(e) => {
-                return Err(e).with_context(|| format!("read {}", self.witnesses.display()));
-            }
-        };
+        if !there(&self.witnesses).await? {
+            return Ok(BTreeSet::new());
+        }
         kept(&self.witnesses).await?;
-        text.lines()
+        let text = tokio::fs::read_to_string(&self.witnesses)
+            .await
+            .with_context(|| format!("read {}", self.witnesses.display()))?;
+        text.split('\n')
             .filter(|line| !line.is_empty())
             .map(|line| {
                 ensure!(
@@ -146,17 +140,43 @@ impl Host {
     }
 }
 
-/// Refuses a path that is missing, or that its group or others can write: whoever can write it
-/// has a say in what is admitted.
+/// Whether there is anything at a path, a link that leads nowhere included.
+async fn there(path: &Path) -> Result<bool> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("look for {}", path.display())),
+    }
+}
+
+/// Refuses a path that anyone but root and the shim's own user could have written or could swap
+/// for another: it, and every directory above it, has to belong to one of the two and be closed to
+/// writes by its group and by others. A directory above it may be open if it is sticky, as `/tmp`
+/// is, since only an entry's owner can replace it there. No part of the path may be a link. Nobody
+/// else can then change what is read after it has been looked at.
 async fn kept(path: &Path) -> Result<()> {
-    let metadata = tokio::fs::metadata(path)
-        .await
-        .with_context(|| format!("look at {}", path.display()))?;
-    ensure!(
-        metadata.permissions().mode() & 0o022 == 0,
-        "{} can be written by its group or by others: chmod go-w it",
-        path.display()
-    );
+    let own = geteuid().as_raw();
+    for (above, part) in path.ancestors().enumerate() {
+        let metadata = tokio::fs::symlink_metadata(part)
+            .await
+            .with_context(|| format!("look at {}", part.display()))?;
+        ensure!(
+            !metadata.file_type().is_symlink(),
+            "{} is a link",
+            part.display()
+        );
+        ensure!(
+            metadata.uid() == 0 || metadata.uid() == own,
+            "{} belongs to another user",
+            part.display()
+        );
+        let sticky = above > 0 && metadata.mode() & 0o1000 != 0;
+        ensure!(
+            metadata.mode() & 0o022 == 0 || sticky,
+            "{} can be written by its group or by others: chmod go-w it",
+            part.display()
+        );
+    }
     Ok(())
 }
 
@@ -178,7 +198,7 @@ fn is_id(text: &str) -> bool {
 /// Whether a line is `<name>@sha256:<digest>`: an image that can be only one thing.
 fn is_pinned(line: &str) -> bool {
     line.split_once("@sha256:").is_some_and(|(name, digest)| {
-        !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic()) && is_id(digest)
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() && b != b'@') && is_id(digest)
     })
 }
 
@@ -294,6 +314,7 @@ where
 mod tests {
     use std::{
         fs,
+        os::unix::fs::{symlink, PermissionsExt},
         sync::atomic::{AtomicUsize, Ordering},
     };
 
@@ -388,6 +409,7 @@ mod tests {
             format!("{HEADER}\nnginx@sha256:{}\n", "2".repeat(63)),
             format!("{HEADER}\nnginx@sha256:{}\n", "A".repeat(64)),
             format!("{HEADER}\n@sha256:{digest}\n"),
+            format!("{HEADER}\nnginx@latest@sha256:{digest}\n"),
             format!("{HEADER}\n {NGINX}\n"),
             format!("{HEADER}\n{NGINX}\r\n"),
             format!("{HEADER}\n\n{NGINX}\n"),
@@ -499,6 +521,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn neither_a_link_nor_an_open_directory_above_is_trusted() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path();
+        let statements = directory.join("statements");
+        fs::create_dir(&statements).unwrap();
+        mode(&statements, 0o700);
+        put(statements.join("solana"), "");
+        put(statements.join("icp"), "");
+        let host = || Host {
+            statements: statements.clone(),
+            ..stand_in(directory)
+        };
+        let gate = Gate::open(host(), &pod(&manifest())).await.unwrap();
+
+        mode(directory, 0o702);
+        assert!(gate.check().await.is_err());
+        mode(directory, 0o700);
+        gate.check().await.unwrap();
+
+        // A witness that is a link to nowhere is not taken for one that is not there.
+        symlink(directory.join("nowhere"), statements.join("bridge")).unwrap();
+        let refusal = gate.check().await.err().unwrap();
+        assert!(format!("{refusal:#}").contains("is a link"));
+        fs::remove_file(statements.join("bridge")).unwrap();
+
+        fs::rename(statements.join("solana"), directory.join("elsewhere")).unwrap();
+        symlink(directory.join("elsewhere"), statements.join("solana")).unwrap();
+        let refusal = gate.check().await.err().unwrap();
+        assert!(format!("{refusal:#}").contains("is a link"));
+    }
+
+    #[tokio::test]
     async fn a_container_runs_only_an_image_the_deploy_names() {
         let scratch = tempfile::tempdir().unwrap();
         let gate = Gate::open(stand_in(scratch.path()), &pod(&manifest()))
@@ -563,10 +617,13 @@ mod tests {
     async fn the_real_checker_admits_revokes_and_ages() {
         let scratch = tempfile::tempdir().unwrap();
         let directory = scratch.path();
+        // A copy, so that it is kept as the gate asks wherever the build left it.
+        let built = std::env::var_os("YAKUZA_ADMISSION_VERIFY")
+            .expect("YAKUZA_ADMISSION_VERIFY is not set");
+        fs::copy(built, directory.join("admission_verify")).unwrap();
+        mode(directory.join("admission_verify"), 0o700);
         let host = || Host {
-            verifier: std::env::var_os("YAKUZA_ADMISSION_VERIFY")
-                .expect("YAKUZA_ADMISSION_VERIFY is not set")
-                .into(),
+            verifier: directory.join("admission_verify"),
             authority: directory.join("authority"),
             witnesses: directory.join("witnesses"),
             statements: directory.to_path_buf(),

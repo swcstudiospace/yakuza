@@ -436,7 +436,8 @@ admission_verify line grant <authority> <deploy>    # what `write` writes
 ```
 
 The host needs, all belonging to root and out of reach of any workload. The gate refuses if one of
-these, or its directory, can be written by its group or by others:
+these, or any directory above it, belongs to someone else or can be written by its group or by
+others, or if any part of its path is a link. So the reads run as root too:
 
 | Path | Holds |
 |---|---|

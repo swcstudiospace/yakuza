@@ -1025,6 +1025,9 @@ EXTRA_RUSTFEATURES :=
 YAKUZA_ADMISSION ?= no
 ifeq ($(YAKUZA_ADMISSION),yes)
     EXTRA_RUSTFEATURES += yakuza-admission
+else ifneq ($(YAKUZA_ADMISSION),no)
+    # A misspelled yes must not build a shim without the gate.
+    $(error YAKUZA_ADMISSION must be yes or no, not '$(YAKUZA_ADMISSION)')
 endif
 
 # if use dragonball hypervisor, add the feature to build dragonball in runtime
