@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::SystemTime;
 
 /// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set.
 const O_NONBLOCK: i32 = 0o4000;
@@ -66,6 +67,11 @@ impl<'a> Input<'a> {
 
     pub fn path(&self) -> &'a Path {
         self.path
+    }
+
+    /// When the open file was last written to.
+    pub fn modified(&self) -> io::Result<SystemTime> {
+        self.file.metadata()?.modified()
     }
 
     /// The whole file, of at most `limit` bytes.

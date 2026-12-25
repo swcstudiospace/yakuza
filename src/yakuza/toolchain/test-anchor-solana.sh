@@ -84,7 +84,7 @@ line() {
 
 # A node that answers from the file it is given.
 cat >node.py <<'PY'
-import http.server, json, sys
+import http.server, json, sys, time
 
 class Node(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
@@ -92,6 +92,7 @@ class Node(http.server.BaseHTTPRequestHandler):
         answers = json.load(open(sys.argv[1]))
         method, params = asked["method"], asked["params"]
         if method == "getGenesisHash":
+            time.sleep(answers.get("delay", 0))
             answer = {"result": answers["genesis"]}
         elif method == "getSignaturesForAddress":
             before = params[1].get("before", "")
@@ -249,6 +250,8 @@ elif case in ("statements", "unreadable-statement", "anchoring-owner"):
         transaction(4, revocation, program=UNKNOWN if case == "unreadable-statement" else NEWER),
     ]
     first, second = node(held), node(held)
+elif case == "slow":
+    first["delay"] = second["delay"] = 2
 elif case == "two-lines":
     two = transaction(6, line(7) + "\n" + line(8))
     first, second = node(good + [two]), node(good + [two])
@@ -290,6 +293,15 @@ same "without its statements" <(line 1 "$(printf 'cd%.0s' {1..32})") anchors
 history unreadable-statement
 expect 2 "a revocation that cannot be read is not dropped" \
   "${anchor}" --statements read "${key}" kept "${nodes[@]}"
+# A host trusts a file for only so long, counted from when its read began, not from when a slow read
+# ended. Both nodes of this case answer 2 seconds late.
+history slow
+before="$(date +%s)"
+expect 0 "a slow read is written" "${anchor}" read "${key}" dated "${nodes[@]}"
+dated="$(stat -c %Y dated)"
+((dated >= before && $(date +%s) - dated >= 3)) ||
+  { echo "FAIL: the file is not dated when its read began" >&2; exit 1; }
+echo "ok: the file is dated when its read began"
 history another-chain
 expect 0 "a named local chain is read" \
   env SOLANA_ANCHOR_CHAIN=4uhcVJyU9pJkvQyS88uRDiswHXSCkY3z "${anchor}" read "${key}" anchors "${nodes[@]}"
