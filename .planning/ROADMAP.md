@@ -23,7 +23,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 - [ ] **Phase 4: Threat model**
 - [ ] **Phase 5: Verdict service**
 - [ ] **Phase 6: Deny-by-default agent policy**
-- [ ] **Phase 7: Tamper-evident ledger**
+- [x] **Phase 7: Tamper-evident ledger**
 - [ ] **Phase 8: Signed, measured guest images**
 - [ ] **Phase 9: Two-chain anchoring**
 - [ ] **Phase 10: Deploy admission and revocation**
