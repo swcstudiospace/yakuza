@@ -6,6 +6,7 @@
 //! admission_verify line  grant|revoke <authority> <deploy>
 //! admission_verify check <authority> <deploy> --solana <file> --icp <file>
 //!                        [--expchain <file>] [--bridge <file>]
+//! admission_verify transaction <address> <id> <file> <message> <signature> <public-key>
 //! ```
 //!
 //! `line` prints the line to write on a chain. `check` exits 0 if the files admit the deploy, 1 if
@@ -21,6 +22,11 @@
 //!
 //! **It reads no chain.** Whoever writes the files decides the answer, so it means something only
 //! as far as the files can be trusted to hold what the chains hold.
+//!
+//! `transaction` serves the step that reads Solana, as `anchor_verify transaction` does for
+//! anchors: it prints the statement memos of a transaction that names the address as a signer, and
+//! exits 0, 1 if the address is not a signer and 2 if the file is not the transaction `id`. It
+//! does not verify the signature, which the caller has to.
 //!
 //! This file is the I/O around the rule. It is in the Rust dialect, which is checked for memory
 //! safety but has no contract, so only its tests say what it does. The rule is
@@ -45,7 +51,8 @@ const MAX_STATEMENTS: u64 = 16 << 20;
 
 const USAGE: &str = "usage:
   admission_verify line  grant|revoke <authority> <deploy>
-  admission_verify check <authority> <deploy> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]";
+  admission_verify check <authority> <deploy> --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]
+  admission_verify transaction <address> <id> <file> <message> <signature> <public-key>";
 
 /// 32 bytes as the rule takes them.
 fn id(text: &str) -> Option<Id> {
@@ -219,6 +226,7 @@ fn run(arguments: &[OsString]) -> io::Result<u8> {
                 Ok(1)
             }
         }
+        [Some("transaction"), ..] => solana_memo::command(&arguments[1..], &[GRANT, REVOKE]),
         _ => Err(invalid(USAGE)),
     }
 }

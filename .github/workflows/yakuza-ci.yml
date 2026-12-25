@@ -82,11 +82,13 @@ jobs:
           path: ${{ runner.temp }}/proof/ledger_proof
           if-no-files-found: error
           retention-days: 7
-      - run: install -D -m0755 bazel-bin/anchor_verify/anchor_verify "$RUNNER_TEMP/anchor/anchor_verify"
+      - run: |
+          install -D -m0755 bazel-bin/anchor_verify/anchor_verify "$RUNNER_TEMP/anchor/anchor_verify"
+          install -D -m0755 bazel-bin/admission_verify/admission_verify "$RUNNER_TEMP/anchor/admission_verify"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: yakuza-anchor-verify-x86_64
-          path: ${{ runner.temp }}/anchor/anchor_verify
+          path: ${{ runner.temp }}/anchor
           if-no-files-found: error
           retention-days: 7
 
@@ -149,12 +151,12 @@ jobs:
           curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 --max-filesize 200000000 -o "$RUNNER_TEMP/agave.tar.bz2" "$asset"
           echo "${AGAVE_SHA256}  $RUNNER_TEMP/agave.tar.bz2" | sha256sum -c -
           tar -xjf "$RUNNER_TEMP/agave.tar.bz2" -C "$RUNNER_TEMP"
-      - name: Write, read and check anchors
+      - name: Write, read and check anchors and statements
         run: |
           set -euo pipefail
-          chmod +x "$RUNNER_TEMP/anchor/anchor_verify"
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify" "$RUNNER_TEMP/anchor/admission_verify"
           src/yakuza/toolchain/test-anchor-solana.sh "$RUNNER_TEMP/anchor/anchor_verify" \
-            "$RUNNER_TEMP/solana-release/bin"
+            "$RUNNER_TEMP/anchor/admission_verify" "$RUNNER_TEMP/solana-release/bin"
 
   icp-anchor:
     name: ICP anchor on a local network
@@ -184,13 +186,14 @@ jobs:
           cargo build --locked --release --target wasm32-unknown-unknown
       - name: Install the pinned icp command line
         run: npm install --global @icp-sdk/icp-cli@1.11.0
-      - name: Write, read and check anchors
+      - name: Write, read and check anchors and statements
         env:
           ICP_LAUNCHER_VERSION: v16.1.0-2026-12-11-03-25
         run: |
           set -euo pipefail
-          chmod +x "$RUNNER_TEMP/anchor/anchor_verify"
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify" "$RUNNER_TEMP/anchor/admission_verify"
           src/yakuza/toolchain/test-anchor-icp.sh "$RUNNER_TEMP/anchor/anchor_verify" \
+            "$RUNNER_TEMP/anchor/admission_verify" \
             src/yakuza/anchor_icp/canister/target/wasm32-unknown-unknown/release/yakuza_anchor_canister.wasm
 
   evm-witness:
@@ -221,11 +224,12 @@ jobs:
       - name: Check the contracts' formatting
         working-directory: src/yakuza/anchor_evm
         run: forge fmt --check
-      - name: Write, copy, read and check anchors
+      - name: Write, copy, read and check anchors and statements
         run: |
           set -euo pipefail
-          chmod +x "$RUNNER_TEMP/anchor/anchor_verify"
-          src/yakuza/toolchain/test-anchor-evm.sh "$RUNNER_TEMP/anchor/anchor_verify"
+          chmod +x "$RUNNER_TEMP/anchor/anchor_verify" "$RUNNER_TEMP/anchor/admission_verify"
+          src/yakuza/toolchain/test-anchor-evm.sh "$RUNNER_TEMP/anchor/anchor_verify" \
+            "$RUNNER_TEMP/anchor/admission_verify"
 
   gate:
     name: Yakuza CI

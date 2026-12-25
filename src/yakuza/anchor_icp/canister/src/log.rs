@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The list of anchors, apart from the canister that holds it.
+//! The list of lines, apart from the canister that holds it.
 
 use std::collections::BTreeMap;
 
-/// The first word of an anchor line, with the format's version.
+/// The first word of each kind of line, with the format's version.
 const TAG: &str = "yakuza-anchor-v1";
+const GRANT: &str = "yakuza-grant-v1";
+const REVOKE: &str = "yakuza-revoke-v1";
 
-/// The longest anchor line: the tag, two digests, a count of twenty digits and the spaces.
+/// The longest line, an anchor's: the tag, two digests, a count of twenty digits and the spaces.
 const LONGEST: usize = TAG.len() + 64 + 20 + 64 + 3;
 
-/// The most anchors kept, which holds a full list under 20 MB.
+/// The most lines kept, which holds a full list under 20 MB.
 const MOST: usize = 100_000;
+
+/// The places at the end of the list that only a revocation can take, so that a list full of other
+/// lines still takes revocations.
+const KEPT_FOR_REVOCATIONS: usize = 1000;
 
 /// The most lines in one answer, well inside the limit on a reply.
 pub const PAGE: usize = 1000;
@@ -19,15 +25,15 @@ pub const PAGE: usize = 1000;
 /// Why a line was not kept.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
-    NotAnchor,
+    NotALine,
     Full,
 }
 
 impl Refusal {
     pub fn reason(&self) -> &'static str {
         match self {
-            Refusal::NotAnchor => "that is not an anchor line",
-            Refusal::Full => "the list of anchors is full",
+            Refusal::NotALine => "that is not an anchor or statement line",
+            Refusal::Full => "the list is full",
         }
     }
 }
@@ -46,18 +52,30 @@ fn is_count(word: &str) -> bool {
         .is_ok_and(|count| count.to_string() == word)
 }
 
-/// Whether a line is `yakuza-anchor-v1 <ledger-id> <count> <head>`, written the one way that
-/// `anchor_verify` reads.
-fn is_anchor(line: &str) -> bool {
+/// Whether a line is `yakuza-anchor-v1 <ledger-id> <count> <head>`,
+/// `yakuza-grant-v1 <authority> <deploy>` or `yakuza-revoke-v1 <authority> <deploy>`, written the
+/// one way that `anchor_verify` and `admission_verify` read.
+fn is_line(line: &str) -> bool {
     if line.len() > LONGEST {
         return false;
     }
     let words: Vec<&str> = line.split(' ').collect();
-    matches!(words.as_slice(), [tag, ledger, count, head]
-        if *tag == TAG && is_digest(ledger) && is_count(count) && is_digest(head))
+    match words.as_slice() {
+        [tag, ledger, count, head] => {
+            *tag == TAG && is_digest(ledger) && is_count(count) && is_digest(head)
+        }
+        [tag, authority, deploy] => {
+            (*tag == GRANT || *tag == REVOKE) && is_digest(authority) && is_digest(deploy)
+        }
+        _ => false,
+    }
 }
 
-/// Anchor lines in the order they were first written. Nothing is changed or taken out.
+fn is_revocation(line: &str) -> bool {
+    line.split(' ').next() == Some(REVOKE)
+}
+
+/// Lines in the order they were first written. Nothing is changed or taken out.
 #[derive(Default)]
 pub struct Log {
     lines: Vec<String>,
@@ -68,13 +86,18 @@ impl Log {
     /// Keeps a line and says where it stands. A line that is already there stays where it was, so
     /// that writing again after a lost reply adds nothing.
     pub fn add(&mut self, line: String) -> Result<u64, Refusal> {
-        if !is_anchor(&line) {
-            return Err(Refusal::NotAnchor);
+        if !is_line(&line) {
+            return Err(Refusal::NotALine);
         }
         if let Some(&place) = self.places.get(&line) {
             return Ok(place);
         }
-        if self.lines.len() >= MOST {
+        let room = if is_revocation(&line) {
+            MOST
+        } else {
+            MOST - KEPT_FOR_REVOCATIONS
+        };
+        if self.lines.len() >= room {
             return Err(Refusal::Full);
         }
         let place = self.lines.len() as u64;
@@ -118,8 +141,24 @@ mod tests {
         assert_eq!(log.page(0).len(), 2);
     }
 
+    fn statement(tag: &str, deploy: u64) -> String {
+        format!("{tag} {} {deploy:064x}", "ab".repeat(32))
+    }
+
     #[test]
-    fn only_an_anchor_line_is_kept() {
+    fn statements_are_kept_beside_anchors() {
+        let mut log = Log::default();
+        assert_eq!(log.add(statement(GRANT, 1)), Ok(0));
+        assert_eq!(log.add(statement(REVOKE, 1)), Ok(1));
+        assert_eq!(log.add(line(1)), Ok(2));
+        assert_eq!(
+            log.page(0),
+            [statement(GRANT, 1), statement(REVOKE, 1), line(1)]
+        );
+    }
+
+    #[test]
+    fn only_a_line_in_a_known_form_is_kept() {
         let digest = "ab".repeat(32);
         let mut log = Log::default();
         for bad in [
@@ -134,8 +173,15 @@ mod tests {
             format!("{TAG}  {digest} 1 {digest}"),
             format!("{} extra", line(1)),
             format!("{}\n{}", line(1), line(2)),
+            format!("yakuza-grant-v2 {digest} {digest}"),
+            format!("{GRANT} {digest}"),
+            format!("{GRANT} {digest} {digest} {digest}"),
+            format!("{REVOKE} {digest} {}", "AB".repeat(32)),
+            format!("{REVOKE} {digest} {}", &digest[1..]),
+            format!("{TAG} {digest} {digest}"),
+            format!("{GRANT} {digest} 1 {digest}"),
         ] {
-            assert_eq!(log.add(bad.clone()), Err(Refusal::NotAnchor), "{bad:?}");
+            assert_eq!(log.add(bad.clone()), Err(Refusal::NotALine), "{bad:?}");
         }
         assert!(log.page(0).is_empty());
     }
@@ -147,19 +193,32 @@ mod tests {
         assert_eq!(Log::default().add(longest.clone()), Ok(0));
         assert_eq!(
             Log::default().add(format!("{longest}a")),
-            Err(Refusal::NotAnchor)
+            Err(Refusal::NotALine)
         );
     }
 
     #[test]
     fn answers_are_paged_and_the_list_has_an_end() {
         let mut log = Log::default();
-        for count in 0..MOST as u64 {
+        let most_of_others = (MOST - KEPT_FOR_REVOCATIONS) as u64;
+        for count in 0..most_of_others {
             log.add(line(count)).unwrap();
         }
-        assert_eq!(log.add(line(MOST as u64)), Err(Refusal::Full));
+        assert_eq!(log.add(line(most_of_others)), Err(Refusal::Full));
+        assert_eq!(log.add(statement(GRANT, 0)), Err(Refusal::Full));
         assert_eq!(log.add(line(0)), Ok(0));
+        // What is left takes revocations, up to the end of the list.
+        for deploy in 0..KEPT_FOR_REVOCATIONS as u64 {
+            log.add(statement(REVOKE, deploy)).unwrap();
+        }
+        assert_eq!(
+            log.add(statement(REVOKE, KEPT_FOR_REVOCATIONS as u64)),
+            Err(Refusal::Full)
+        );
         assert_eq!(log.page(0).len(), PAGE);
-        assert_eq!(log.page(MOST as u64 - 1), [line(MOST as u64 - 1)]);
+        assert_eq!(
+            log.page(MOST as u64 - 1),
+            [statement(REVOKE, KEPT_FOR_REVOCATIONS as u64 - 1)]
+        );
     }
 }

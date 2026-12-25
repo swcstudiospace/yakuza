@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity 0.8.30;
 
-/// @notice Anchor lines that can be added to and never changed or removed. Only a line in the form
-/// `yakuza-anchor-v1 <ledger-id> <count> <head>` gets in, so nothing added by mistake can spoil the
-/// list for its readers. Adding a line that is already held does nothing, so a write or a delivery
-/// can be repeated safely.
+/// @notice Lines that can be added to and never changed or removed. Only a line in one of the forms
+/// `yakuza-anchor-v1 <ledger-id> <count> <head>`, `yakuza-grant-v1 <authority> <deploy>` and
+/// `yakuza-revoke-v1 <authority> <deploy>` gets in, so nothing added by mistake can spoil the list
+/// for its readers. Adding a line that is already held does nothing, so a write or a delivery can be
+/// repeated safely.
 abstract contract AnchorList {
     /// @notice The most lines that one call of `page` returns.
     uint256 public constant PAGE = 500;
@@ -38,7 +39,7 @@ abstract contract AnchorList {
     }
 
     function add(string calldata line) internal {
-        if (!isAnchorLine(bytes(line))) revert NotALine();
+        if (!isAnchorLine(bytes(line)) && !isStatementLine(bytes(line))) revert NotALine();
         if (holds(line)) return;
         held[keccak256(bytes(line))] = true;
         lines.push(line);
@@ -60,6 +61,21 @@ abstract contract AnchorList {
             if (number[i] < "0" || number[i] > "9") return false;
         }
         return true;
+    }
+
+    /// `yakuza-grant-v1 ` or `yakuza-revoke-v1 `, 64 lowercase hexadecimal digits, a space and 64
+    /// more.
+    function isStatementLine(bytes calldata line) private pure returns (bool) {
+        // Where the authority starts: after the tag and its space.
+        uint256 start;
+        if (line.length == 145 && bytes16(line[:16]) == bytes16("yakuza-grant-v1 ")) {
+            start = 16;
+        } else if (line.length == 146 && bytes17(line[:17]) == bytes17("yakuza-revoke-v1 ")) {
+            start = 17;
+        } else {
+            return false;
+        }
+        return line[start + 64] == " " && isHex(line[start:start + 64]) && isHex(line[start + 65:]);
     }
 
     function isHex(bytes calldata digits) private pure returns (bool) {

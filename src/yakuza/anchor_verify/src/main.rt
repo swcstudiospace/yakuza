@@ -35,12 +35,10 @@
 
 #![dialect(Rust)]
 
-mod transaction;
-
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
-use std::{env, fs, process};
+use std::{env, process};
 
 use anchor::{Seen, Statement};
 use chainfile::{Input, bytes32, invalid, open_distinct};
@@ -53,14 +51,6 @@ const MAX_SEGMENT: u64 = 64 << 20;
 
 /// The longest file of anchor lines read.
 const MAX_ANCHORS: u64 = 16 << 20;
-
-/// The longest transaction read, far above what Solana carries.
-const MAX_TRANSACTION: u64 = 64 << 10;
-
-/// What makes an ed25519 key of 32 bytes a DER public key (RFC 8410).
-const ED25519_DER: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
 
 const USAGE: &str = "usage:
   anchor_verify line  <ledger-id> <count> <head>
@@ -235,31 +225,6 @@ fn check(ledger: &[u8; 32], segment: &Path, files: &Chains) -> io::Result<Result
     )))
 }
 
-/// What `transaction` was asked: the key, the transaction's id, its file and three to write.
-fn signed(words: &[Option<&str>], files: &[OsString]) -> io::Result<u8> {
-    let [Some(address), Some(id)] = words else {
-        return Err(invalid(USAGE));
-    };
-    let [file, message, signature, public] = files else {
-        return Err(invalid(USAGE));
-    };
-    let key = transaction::base58::<32>(address).ok_or_else(|| invalid("not an address"))?;
-    let id = transaction::base58::<64>(id).ok_or_else(|| invalid("not a transaction id"))?;
-    let bytes = Input::open(Path::new(file))?.read(MAX_TRANSACTION)?;
-    let signed = match transaction::read(&bytes, &id, &key, TAG) {
-        Ok(signed) => signed,
-        Err(transaction::Refusal::NotSigned) => return Ok(1),
-        Err(refusal) => return Err(invalid(format!("the transaction is refused: {refusal:?}"))),
-    };
-    fs::write(message, signed.message)?;
-    fs::write(signature, signed.signature)?;
-    fs::write(public, [ED25519_DER.as_slice(), &key].concat())?;
-    for memo in signed.memos.iter().rev() {
-        println!("{memo}");
-    }
-    Ok(0)
-}
-
 /// Runs a command and returns the status to exit with.
 fn run(arguments: &[OsString]) -> io::Result<u8> {
     let words: Vec<Option<&str>> = arguments.iter().map(|word| word.to_str()).collect();
@@ -301,9 +266,7 @@ fn run(arguments: &[OsString]) -> io::Result<u8> {
                 Ok(1)
             }
         }
-        [Some("transaction"), address, id, ..] if arguments.len() == 7 => {
-            signed(&[*address, *id], &arguments[3..])
-        }
+        [Some("transaction"), ..] => solana_memo::command(&arguments[1..], &[TAG]),
         _ => Err(invalid(USAGE)),
     }
 }
@@ -321,6 +284,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     const LEDGER: [u8; 32] = [7; 32];

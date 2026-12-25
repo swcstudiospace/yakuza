@@ -8,6 +8,7 @@ rattle_binary(
         "//anchor",
         "//chainfile",
         "//ledger",
+        "//solana_memo",
         "@rattle//library/std",
     ],
 )

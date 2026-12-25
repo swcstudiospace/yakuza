@@ -11,12 +11,13 @@ Rattle is a research preview that its authors say is not for production use; see
 | `ledger_verify/` | Checks a ledger segment against a checkpoint, offline. |
 | `ledger_proof/` | Proves with Expander that a segment leads from one checkpoint to another. |
 | `anchor/` | Decides whether the anchors read from other chains hold for a ledger. |
-| `anchor_verify/` | Checks a ledger segment against files of anchors, offline; parses Solana transactions. |
+| `anchor_verify/` | Checks a ledger segment against files of anchors, offline. |
 | `anchor_solana/` | Writes anchors to Solana devnet and reads back the ones the anchoring key wrote. |
 | `anchor_icp/` | A canister that keeps anchors on the Internet Computer, and the script that writes and reads them. |
 | `admission/` | Decides whether the owner's grants and revocations admit a deploy. |
 | `admission_verify/` | Checks a deploy against files of those statements, offline. |
 | `chainfile/` | Reads the one file per chain that the two offline checkers take. |
+| `solana_memo/` | Parses a Solana transaction and gives the memos a key signed, for both checkers. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
@@ -363,9 +364,46 @@ admission_verify check <authority> <deploy> --solana <file> --icp <file> [--expc
   it. To admit the same thing again the owner uses a new authority.
 - A witness only takes away. It never stands in for a missing grant.
 
-**This is only the rule.** `admission_verify` reads no chain, so whoever writes the files decides
-the answer. Nothing writes these statements to a chain yet, and nothing asks before a sandbox
-starts: no sandbox is blocked by this today. Those are the next parts of roadmap Phase 10.
+**Nothing enforces this yet.** `admission_verify` reads no chain, so whoever writes the files
+decides the answer: a host has to read the chains itself, with the scripts below. Nothing asks
+before a sandbox starts, so no sandbox is blocked today. That is the next part of roadmap Phase 10.
+
+### Writing and reading statements
+
+The three anchor scripts carry statements when given `--statements` first. `write` then takes
+`grant|revoke <authority> <deploy>` where it takes a ledger id, a count and a head, and `read`
+writes the file that `check` takes. Set `ADMISSION_VERIFY` to the `admission_verify` binary.
+
+```sh
+# On the owner's own machine, with the owner's key.
+anchor_solana/anchor-solana.sh --statements write <rpc-url> <owner-key-file> grant|revoke <authority> <deploy>
+anchor_icp/anchor-icp.sh --statements write <url> <root-key> <canister> <module-sha256> <owner-identity> grant|revoke <authority> <deploy>
+anchor_evm/anchor-evm.sh --statements write <rpc-url> <owner-keystore> <password-file> <contract> <code-sha256> grant|revoke <authority> <deploy>
+
+# On a host, which holds no key.
+anchor_solana/anchor-solana.sh --statements read <owner-address> <solana-file> <rpc-url> <rpc-url>...
+anchor_icp/anchor-icp.sh --statements read <url> <root-key> <canister> <module-sha256> <icp-file>
+anchor_evm/anchor-evm.sh --statements read <contract> <code-sha256> <owner-address> <expchain-file> <rpc-url> <rpc-url>...
+```
+
+`anchor-evm.sh --statements relay` and `read-copy` send a statement through zkBridge and read the
+copy, as they do for anchors.
+
+- **The owner's key never goes to a host that runs sandboxes** (W3-06), and it is not the anchoring
+  key, which does. Whoever holds it can admit anything.
+- Statements need a canister and contracts of their own, deployed as above with the owner as the
+  writer. On Solana the address of the owner's key is what a host is told to read.
+- A host has to get the address, the canister, the contracts and the code hashes from somewhere a
+  workload cannot change.
+- `read` fails, and leaves the file as it was, if nodes disagree or a statement cannot be read. It
+  says nothing about how old a file left from an earlier read is: how long a host may trust one is
+  the next part's to bound.
+- A list may hold anchors and statements, and each reader takes only its own.
+- The canister keeps its last 1,000 places for revocations, so a list full of other lines still
+  takes them.
+
+CI writes, reads and checks statements on local chains. **Nothing has been sent to a public
+network:** that needs the owner's yes.
 
 ## What is proved
 
@@ -384,7 +422,7 @@ described above, and that its digest is SHA-256, is what its tests say, not what
 `anchor/` is proved never to panic and to terminate, and `anchored` to compute the rule in
 `anchor/specs/Lib.antt`: both required chains match and no witness conflicts. How `seen` reads a
 chain's anchors against the ledger is what the tests say. `anchor_verify/` is I/O in the Rust
-dialect, with tests only, as is its parser of Solana transactions. `anchor_solana/` is a shell
+dialect, with tests only, as is `solana_memo/`, the parser of Solana transactions. `anchor_solana/` is a shell
 script with tests only, as is `anchor_icp/`, whose canister is ordinary Rust with unit tests.
 `anchor_evm/` is Solidity and a shell script with tests only.
 

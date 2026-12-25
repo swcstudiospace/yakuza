@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
-# Checks the anchor canister and anchor-icp.sh against a network on this machine: PocketIC, which
+# Checks the anchor canister and anchor-icp.sh, with anchors and with statements, against a network on this machine: PocketIC, which
 # icp-cli runs. It has its own identities and settings, and touches none of the user's.
 #
-# Usage: test-anchor-icp.sh <anchor_verify> <canister wasm>
+# Usage: test-anchor-icp.sh <anchor_verify> <admission_verify> <canister wasm>
 #
 # Needs icp (ICP_BIN names it otherwise), jq and python3. ICP_LAUNCHER_VERSION pins the network
 # launcher that icp-cli downloads and runs.
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: $0 <anchor_verify> <canister-wasm>" >&2
+if [[ $# -ne 3 ]]; then
+  echo "usage: $0 <anchor_verify> <admission_verify> <canister-wasm>" >&2
   exit 2
 fi
 ANCHOR_VERIFY="$(realpath "$1")"
 export ANCHOR_VERIFY
-wasm="$(realpath "$2")"
+ADMISSION_VERIFY="$(realpath "$2")"
+export ADMISSION_VERIFY
+wasm="$(realpath "$3")"
 anchor="$(realpath "$(dirname "$0")/../anchor_icp/anchor-icp.sh")"
 icp="$(command -v "${ICP_BIN:-icp}")" || { echo "icp is not installed" >&2; exit 2; }
 export ICP_BIN="${icp}"
@@ -89,7 +91,7 @@ line() {
 
 "${icp}" settings telemetry false >/dev/null
 "${icp}" settings update-check false >/dev/null 2>&1 || true
-for name in anchoring stranger; do
+for name in anchoring stranger owner; do
   # The seed phrase it prints is of a key that lives only as long as this test.
   "${icp}" identity new "${name}" --storage plaintext >/dev/null 2>&1
 done
@@ -141,7 +143,7 @@ expect 2 "nothing is written to a canister with other code" \
 said "nothing is written to a canister with other code" "does not run the code"
 expect 1 "what is not an anchor is refused by the canister itself" \
   on canister call "${canister}" anchor '("not an anchor")'
-said "what is not an anchor is refused by the canister itself" "that is not an anchor line"
+said "what is not an anchor is refused by the canister itself" "that is not an anchor or statement line"
 
 expect 0 "with no controller the anchors are read" read_into anchors
 cat out.log
@@ -182,3 +184,52 @@ expect 2 "a URL that only starts like this machine" \
 expect 2 "what is not a canister id is refused" \
   "${anchor}" read "${url}" "${root}" "--help" "${module}" kept
 same "no refused read touched the file" <(echo "as it was") kept
+
+# Grants and revocations, in a canister of their own that only the owner writes.
+owner="$("${icp}" identity principal --identity owner)"
+statements="$(on canister create --detached --quiet)"
+on canister install "${statements}" --wasm "${wasm}" --args "(principal \"${owner}\")" >/dev/null
+on canister settings update "${statements}" --remove-controller "${writer}" --force >/dev/null
+authority="$(printf '1a%.0s' {1..32})"
+digest="$(printf '2b%.0s' {1..32})"
+grant="yakuza-grant-v1 ${authority} ${digest}"
+revocation="yakuza-revoke-v1 ${authority} ${digest}"
+
+# state <identity> <grant|revoke>
+state() {
+  "${anchor}" --statements write "${url}" "${root}" "${statements}" "${module}" "$1" \
+    "$2" "${authority}" "${digest}"
+}
+statements_into() {
+  "${anchor}" --statements read "${url}" "${root}" "${statements}" "${module}" "$1"
+}
+admits() {
+  "${ADMISSION_VERIFY}" check "${authority}" "${digest}" "$@"
+}
+
+expect 0 "the owner grants a deploy" state owner grant
+expect 2 "the anchoring identity states nothing" state anchoring revoke
+said "the anchoring identity states nothing" "could not confirm that the statement was written"
+expect 0 "the statements are read" statements_into granted
+same "exactly the grant" <(echo "${grant}") granted
+# Until both chains are read in one place, a copy stands in for the other.
+cp granted elsewhere
+expect 0 "the deploy is admitted" admits --solana elsewhere --icp granted
+expect 0 "the owner revokes it" state owner revoke
+expect 0 "the statements are read again" statements_into revoked
+same "the grant and its revocation" <(printf '%s\n' "${grant}" "${revocation}") revoked
+expect 1 "a deploy revoked on ICP alone is refused" admits --solana elsewhere --icp revoked
+
+# A list may hold both kinds, and each reader takes only its own.
+expect 0 "an anchor lands among the statements" \
+  "${anchor}" write "${url}" "${root}" "${statements}" "${module}" owner "${id}" 3 "$(head_at ledger 3)"
+expect 0 "and the statements are still read" statements_into mixed
+same "without it" revoked mixed
+expect 0 "the anchor reader takes it" \
+  "${anchor}" read "${url}" "${root}" "${statements}" "${module}" found
+same "and nothing else" <(line 3 "$(head_at ledger 3)") found
+expect 1 "what is not a statement is refused by the canister itself" \
+  "${icp}" canister call "${statements}" anchor "(\"yakuza-grant-v1 ${authority}\")" \
+  --network "${url}" --root-key "${root}" --identity owner
+said "what is not a statement is refused by the canister itself" \
+  "that is not an anchor or statement line"

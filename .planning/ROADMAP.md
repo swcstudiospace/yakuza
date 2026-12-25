@@ -151,10 +151,11 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   1. A sandbox without authorisation does not start
   2. Revocation stops a running sandbox within a stated bound
 **Plans**: 4
-- [ ] 10-01: The grant and revocation lines, and a proved rule that both chains grant and none
+- [x] 10-01: The grant and revocation lines, and a proved rule that both chains grant and none
   revokes, checked offline
 - [ ] 10-02: Write and read the statements on the chains, with the owner's key kept off the hosts
-  (W3-06). Sending on a public network needs the owner's yes
+  (W3-06). Sending on a public network needs the owner's yes. Written and tested on local chains;
+  nothing has been sent to a public network
 - [ ] 10-03: Host: the runtime starts a sandbox only with a fresh admission, and stops one that is
   revoked, or whose admission has gone stale, within a stated bound
 - [ ] 10-04: Guest: the agent refuses containers without an admission, so a changed runtime cannot

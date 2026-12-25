@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! An anchor canister: a ledger's anchors on the Internet Computer.
+//! An anchor canister: a ledger's anchors, or an owner's grants and revocations of deploys, on the
+//! Internet Computer.
 //!
-//! One identity, named when the canister is installed, adds anchor lines. Anyone reads them all.
+//! One identity, named when the canister is installed, adds lines. Anyone reads them all.
 //! Both are update calls, so the subnet signs what it answers and a reader checks that signature
 //! against the network's root key: no single node can make an anchor up or leave one out.
 //!
@@ -28,7 +29,7 @@ thread_local! {
 #[init]
 fn init(writer: Principal) {
     if writer == Principal::anonymous() {
-        trap("the writer cannot be anonymous: anyone could write anchors");
+        trap("the writer cannot be anonymous: anyone could write lines");
     }
     WRITER.set(writer);
 }
@@ -52,17 +53,18 @@ fn inspect() {
     }
 }
 
-/// Adds an anchor line and answers its place in the list.
+/// Adds a line and answers its place in the list. The name is kept from when the list held only
+/// anchors: it is part of the interface.
 #[update]
 fn anchor(line: String) -> u64 {
     if msg_caller() != WRITER.get() {
-        trap("only the anchoring identity writes anchors");
+        trap("only the writer adds lines");
     }
     LOG.with_borrow_mut(|log| log.add(line))
         .unwrap_or_else(|refusal| trap(refusal.reason()))
 }
 
-/// The anchor lines from place `start` on, a page at a time. An update call, not a query: a query
+/// The lines from place `start` on, a page at a time. An update call, not a query: a query
 /// would be one node's word.
 #[update]
 fn anchors(start: u64) -> Vec<String> {
