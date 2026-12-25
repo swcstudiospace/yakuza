@@ -1,0 +1,8 @@
+# The tests are in //admission_verify: a test of a proved crate has to be proved too.
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "admission",
+    visibility = ["//visibility:public"],
+    deps = ["@rattle//library/std"],
+)

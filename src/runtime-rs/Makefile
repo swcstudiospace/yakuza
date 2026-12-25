@@ -1021,6 +1021,15 @@ COMMIT_MSG = $(if $(COMMIT),$(COMMIT),unknown)
 
 EXTRA_RUSTFEATURES :=
 
+##VAR YAKUZA_ADMISSION=yes|no define if the shim starts a sandbox only while the owner's statements admit it
+YAKUZA_ADMISSION ?= no
+ifeq ($(YAKUZA_ADMISSION),yes)
+    EXTRA_RUSTFEATURES += yakuza-admission
+else ifneq ($(YAKUZA_ADMISSION),no)
+    # A misspelled yes must not build a shim without the gate.
+    $(error YAKUZA_ADMISSION must be yes or no, not '$(YAKUZA_ADMISSION)')
+endif
+
 # if use dragonball hypervisor, add the feature to build dragonball in runtime
 ifeq ($(USE_BUILTIN_DB),true)
     EXTRA_RUSTFEATURES += dragonball
@@ -1039,7 +1048,7 @@ ifneq ($(EXTRA_RUSTFEATURES),)
 endif
 
 ifneq ($(strip $(RUNTIME_RS_BACKENDS)),)
-    override EXTRA_RUSTFEATURES := --no-default-features --features $(subst $(space),$(comma),$(strip $(SELECTED_BACKENDS)))
+    override EXTRA_RUSTFEATURES := --no-default-features --features $(subst $(space),$(comma),$(strip $(SELECTED_BACKENDS) $(if $(filter yes,$(YAKUZA_ADMISSION)),yakuza-admission)))
 endif
 
 TARGET_PATH = $(or $(CARGO_TARGET_DIR),../../target)/$(TRIPLE)/$(BUILD_TYPE)/$(TARGET)

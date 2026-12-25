@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The circuit and the inputs for a whole segment, written in the two file formats that
+//! Expander's `expander-exec` reads. The formats are written here from their description, so
+//! nothing of Expander is linked.
+//!
+//! The inputs are the state at the start, then the inputs of each record in turn. The public
+//! inputs are the two checkpoints, which the first and the last state have to equal.
+
+#![dialect(Rust)]
+
+use crate::circuit::Gates;
+use crate::record::{self, STATE};
+
+/// The public inputs: the state at the start and the state at the end.
+pub const PUBLIC: usize = 2 * STATE;
+
+/// How many copies of the inputs Expander works on at once over GF(2).
+const LANES: usize = 8;
+
+/// `CIRCUIT6`, the version of the circuit format.
+const VERSION: u64 = 3_914_834_606_642_317_635;
+
+/// The field's modulus, 2, as 32 bytes.
+const MODULUS: [u8; 32] = {
+    let mut bytes = [0; 32];
+    bytes[0] = 2;
+    bytes
+};
+
+/// The tag of a coefficient that is written out.
+const CONSTANT: u8 = 1;
+
+/// The tag of a coefficient that is a public input.
+const PUBLIC_INPUT: u8 = 3;
+
+/// The shape of the circuit for a number of records.
+pub struct Shape {
+    pub records: usize,
+    /// The gates of one record.
+    pub block: Gates,
+    /// How many inputs separate one record's from the next's.
+    pub stride: usize,
+}
+
+impl Shape {
+    pub fn new(records: usize) -> Shape {
+        let (block, stride) = record::template();
+        Shape {
+            records,
+            block,
+            stride,
+        }
+    }
+
+    /// The private inputs that the records use.
+    pub fn used(&self) -> usize {
+        STATE + self.records * self.stride
+    }
+
+    /// The base-2 logarithm of the number of private inputs, which is a power of two.
+    pub fn log_inputs(&self) -> u32 {
+        self.used().next_power_of_two().trailing_zeros()
+    }
+
+    fn record_outputs(&self) -> usize {
+        self.records * self.block.count as usize
+    }
+
+    /// The circuit file.
+    pub fn circuit(&self) -> Vec<u8> {
+        let inputs = 1usize << self.log_inputs();
+        let outputs = self.record_outputs() + PUBLIC;
+        let mut out = Vec::new();
+        number(&mut out, VERSION);
+        out.extend_from_slice(&MODULUS);
+        number(&mut out, PUBLIC as u64);
+        number(&mut out, outputs as u64);
+        number(&mut out, outputs as u64);
+
+        number(&mut out, 2);
+        // Segment 0: one record, on the inputs from the state before it to the state after it.
+        number(&mut out, (self.stride + STATE).next_power_of_two() as u64);
+        number(&mut out, u64::from(self.block.count).next_power_of_two());
+        number(&mut out, 0);
+        number(&mut out, self.block.mul.len() as u64);
+        for &[left, right, to] in &self.block.mul {
+            gate(&mut out, &[left as usize, right as usize, to as usize]);
+        }
+        number(&mut out, self.block.add.len() as u64);
+        for &[from, to] in &self.block.add {
+            gate(&mut out, &[from as usize, to as usize]);
+        }
+        number(&mut out, self.block.one.len() as u64);
+        for &to in &self.block.one {
+            gate(&mut out, &[to as usize]);
+        }
+        number(&mut out, 0);
+
+        // Segment 1: the whole circuit, which is a copy of segment 0 for each record, and the
+        // constraints that tie the first and last states to the public inputs.
+        number(&mut out, inputs as u64);
+        number(&mut out, outputs.next_power_of_two() as u64);
+        number(&mut out, 1);
+        number(&mut out, 0);
+        number(&mut out, self.records as u64);
+        for record in 0..self.records {
+            number(&mut out, (record * self.stride) as u64);
+            number(&mut out, (record * self.block.count as usize) as u64);
+        }
+        number(&mut out, 0);
+        let ends = [0, self.records * self.stride];
+        number(&mut out, PUBLIC as u64);
+        for (end, &first) in ends.iter().enumerate() {
+            for bit in 0..STATE {
+                gate(
+                    &mut out,
+                    &[first + bit, self.record_outputs() + end * STATE + bit],
+                );
+            }
+        }
+        number(&mut out, PUBLIC as u64);
+        for index in 0..PUBLIC {
+            number(&mut out, (self.record_outputs() + index) as u64);
+            out.push(PUBLIC_INPUT);
+            number(&mut out, index as u64);
+        }
+        number(&mut out, 0);
+
+        // One layer: segment 1.
+        number(&mut out, 1);
+        number(&mut out, 1);
+        out
+    }
+
+    /// The witness file: the private inputs, zeros where `private` ends, and the public inputs.
+    ///
+    /// Whoever only verifies has no private inputs and passes none.
+    pub fn witness(
+        &self,
+        private: &[bool],
+        from: &ledger::Checkpoint,
+        to: &ledger::Checkpoint,
+    ) -> Vec<u8> {
+        let inputs = 1usize << self.log_inputs();
+        let mut lane: Vec<u8> = private.iter().map(|&bit| u8::from(bit)).collect();
+        lane.resize(inputs, 0);
+        for at in [from, to] {
+            lane.extend(record::state(at).iter().map(|&bit| u8::from(bit)));
+        }
+        let mut out = Vec::with_capacity(56 + LANES * lane.len());
+        number(&mut out, LANES as u64);
+        number(&mut out, inputs as u64);
+        number(&mut out, PUBLIC as u64);
+        out.extend_from_slice(&MODULUS);
+        for _ in 0..LANES {
+            out.extend_from_slice(&lane);
+        }
+        out
+    }
+}
+
+fn number(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// A gate with a coefficient of one: its inputs, its output, then the coefficient.
+fn gate(out: &mut Vec<u8>, ids: &[usize]) {
+    for &id in ids {
+        number(out, id as u64);
+    }
+    out.extend_from_slice(&[CONSTANT, 1]);
+}
+
+/// The private inputs for a segment of whole records that is said to start at `from`.
+///
+/// The assignment meets every constraint only if the segment holds.
+pub fn assignment(shape: &Shape, from: &ledger::Checkpoint, segment: &[u8]) -> Vec<bool> {
+    let mut before = record::state(from);
+    let mut inputs = Vec::with_capacity(shape.used());
+    inputs.extend_from_slice(&before);
+    for chunk in segment.chunks_exact(ledger::RECORD) {
+        let mut record = [0; ledger::RECORD];
+        record.copy_from_slice(chunk);
+        let values = record::build(&before, &record).values;
+        inputs.extend_from_slice(&values[STATE..]);
+        before.copy_from_slice(&values[values.len() - STATE..]);
+    }
+    inputs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A segment of `records` records from `from`, and where it ends.
+    fn segment(from: ledger::Checkpoint, records: u16) -> (Vec<u8>, ledger::Checkpoint) {
+        let (mut bytes, mut at) = (Vec::new(), from);
+        for number in 0..records {
+            let record = ledger::write(&at, 0x1234 + number, (number % 2) as u8).unwrap();
+            bytes.extend_from_slice(&record);
+            at = ledger::advance(&at, &record).unwrap();
+        }
+        (bytes, at)
+    }
+
+    /// Reads the numbers of a circuit file.
+    struct File<'a>(&'a [u8]);
+
+    impl<'a> File<'a> {
+        fn bytes(&mut self, count: usize) -> &'a [u8] {
+            let (taken, rest) = self.0.split_at(count);
+            self.0 = rest;
+            taken
+        }
+
+        fn number(&mut self) -> usize {
+            u64::from_le_bytes(self.bytes(8).try_into().unwrap()) as usize
+        }
+
+        /// A list of gates with `inputs` inputs: their inputs, output and public input, if any.
+        fn gates(&mut self, inputs: usize) -> Vec<(Vec<usize>, usize, Option<usize>)> {
+            (0..self.number())
+                .map(|_| {
+                    let ids = (0..inputs).map(|_| self.number()).collect();
+                    let to = self.number();
+                    let public = match self.bytes(1)[0] {
+                        CONSTANT => {
+                            assert_eq!(self.bytes(1), [1]);
+                            None
+                        }
+                        tag => {
+                            assert_eq!(tag, PUBLIC_INPUT);
+                            Some(self.number())
+                        }
+                    };
+                    (ids, to, public)
+                })
+                .collect()
+        }
+    }
+
+    struct Part {
+        inputs: usize,
+        outputs: usize,
+        copies: Vec<(usize, usize, usize)>,
+        mul: Vec<(Vec<usize>, usize, Option<usize>)>,
+        add: Vec<(Vec<usize>, usize, Option<usize>)>,
+        one: Vec<(Vec<usize>, usize, Option<usize>)>,
+    }
+
+    /// How many outputs of the circuit file are not zero, worked out from the file alone, so that
+    /// this reads the format apart from the code that writes it.
+    fn unmet(circuit: &[u8], witness: &[u8]) -> usize {
+        let mut file = File(circuit);
+        assert_eq!(file.number() as u64, VERSION);
+        assert_eq!(file.bytes(32), MODULUS);
+        let public = file.number();
+        let outputs = file.number();
+        assert_eq!(file.number(), outputs);
+        let parts: Vec<Part> = (0..file.number())
+            .map(|_| {
+                let inputs = file.number();
+                let outputs = file.number();
+                assert!(inputs.is_power_of_two() && outputs.is_power_of_two());
+                let mut copies = Vec::new();
+                for _ in 0..file.number() {
+                    let part = file.number();
+                    for _ in 0..file.number() {
+                        copies.push((part, file.number(), file.number()));
+                    }
+                }
+                let part = Part {
+                    inputs,
+                    outputs,
+                    copies,
+                    mul: file.gates(2),
+                    add: file.gates(1),
+                    one: file.gates(0),
+                };
+                assert_eq!(file.number(), 0);
+                part
+            })
+            .collect();
+        assert_eq!([file.number(), file.number()], [1, 1]);
+        assert!(file.0.is_empty());
+
+        let mut values = File(witness);
+        assert_eq!(values.number(), LANES);
+        let private = values.number();
+        assert_eq!(values.number(), public);
+        assert_eq!(values.bytes(32), MODULUS);
+        let lane = private + public;
+        let all = values.bytes(LANES * lane);
+        assert!(values.0.is_empty());
+        assert!(all.chunks(lane).all(|copy| copy == &all[..lane]));
+        let (inputs, public) = all[..lane].split_at(private);
+
+        let root = &parts[1];
+        assert_eq!(root.inputs, private);
+        assert!(root.outputs >= outputs);
+        let mut out = vec![0u8; root.outputs];
+        let mut copies = root.copies.clone();
+        copies.push((1, 0, 0));
+        for (part, first_input, first_output) in copies {
+            let part = &parts[part];
+            let input = |id: usize| inputs[first_input + id];
+            for (ids, to, _) in &part.mul {
+                out[first_output + to] ^= input(ids[0]) & input(ids[1]);
+            }
+            for (ids, to, _) in &part.add {
+                out[first_output + to] ^= input(ids[0]);
+            }
+            for (_, to, index) in &part.one {
+                out[first_output + to] ^= index.map_or(1, |index| public[index]);
+            }
+        }
+        out.iter().filter(|&&bit| bit != 0).count()
+    }
+
+    fn check(from: &ledger::Checkpoint, segment: &[u8], to: &ledger::Checkpoint) -> usize {
+        let shape = Shape::new(segment.len() / ledger::RECORD);
+        let private = assignment(&shape, from, segment);
+        unmet(&shape.circuit(), &shape.witness(&private, from, to))
+    }
+
+    fn later() -> ledger::Checkpoint {
+        ledger::Checkpoint {
+            count: 0x0102_0304_ffff_fffe,
+            head: std::array::from_fn(|i| 0xa0 ^ i as u8),
+        }
+    }
+
+    #[test]
+    fn a_segment_that_holds_meets_every_constraint() {
+        for (from, records) in [(ledger::start(), 1), (ledger::start(), 3), (later(), 4)] {
+            let (bytes, to) = segment(from, records);
+            assert!(ledger::holds(from, &bytes, &to));
+            assert_eq!(check(&from, &bytes, &to), 0, "{records} records");
+        }
+    }
+
+    #[test]
+    fn any_changed_byte_fails_a_constraint() {
+        let (bytes, to) = segment(ledger::start(), 2);
+        let shape = Shape::new(2);
+        let circuit = shape.circuit();
+        for index in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[index] ^= 1 << (index % 8);
+            let private = assignment(&shape, &ledger::start(), &changed);
+            let witness = shape.witness(&private, &ledger::start(), &to);
+            assert!(unmet(&circuit, &witness) > 0, "byte {index}");
+        }
+    }
+
+    #[test]
+    fn other_checkpoints_fail_a_constraint() {
+        let (bytes, to) = segment(later(), 2);
+        let mut head = to.head;
+        head[17] ^= 4;
+        for (from, end) in [
+            (
+                later(),
+                ledger::Checkpoint {
+                    count: to.count,
+                    head,
+                },
+            ),
+            (
+                later(),
+                ledger::Checkpoint {
+                    count: to.count + 1,
+                    head: to.head,
+                },
+            ),
+            (
+                ledger::Checkpoint {
+                    count: later().count + 1,
+                    head: later().head,
+                },
+                to,
+            ),
+            (
+                ledger::Checkpoint {
+                    count: later().count,
+                    head,
+                },
+                to,
+            ),
+        ] {
+            assert!(check(&from, &bytes, &end) > 0);
+        }
+    }
+
+    #[test]
+    fn records_out_of_order_fail_a_constraint() {
+        let (bytes, to) = segment(ledger::start(), 2);
+        let (first, second) = bytes.split_at(ledger::RECORD);
+        let swapped = [second, first].concat();
+        assert!(check(&ledger::start(), &swapped, &to) > 0);
+    }
+
+    /// Every value in between is fixed by the ones before it, so a prover has nothing to choose.
+    #[test]
+    fn no_value_in_between_is_free() {
+        let (bytes, to) = segment(ledger::start(), 1);
+        let shape = Shape::new(1);
+        let circuit = shape.circuit();
+        let private = assignment(&shape, &ledger::start(), &bytes);
+        // A sample, with every bit of the two states among them.
+        let states = (0..STATE).chain(shape.used() - STATE..shape.used());
+        for index in states.chain((STATE..shape.used() - STATE).step_by(61)) {
+            let mut changed = private.clone();
+            changed[index] ^= true;
+            let witness = shape.witness(&changed, &ledger::start(), &to);
+            assert!(unmet(&circuit, &witness) > 0, "input {index}");
+        }
+    }
+
+    #[test]
+    fn a_count_cannot_wrap() {
+        let full = ledger::Checkpoint {
+            count: u64::MAX,
+            head: [0; 32],
+        };
+        let mut record = [0; ledger::RECORD];
+        record[..8].fill(0xff);
+        // The head the record really has, with a count that has gone round to zero.
+        let digest = record::build(&record::state(&full), &record).values;
+        let end = &digest[digest.len() - STATE..];
+        let mut head = [0; 32];
+        for (i, &bit) in end[..record::COUNT].iter().enumerate() {
+            head[i / 32 * 4 + 3 - i % 32 / 8] |= u8::from(bit) << (i % 8);
+        }
+        let round = ledger::Checkpoint { count: 0, head };
+        assert_eq!(check(&full, &record, &round), 1);
+    }
+
+    #[test]
+    fn the_gates_do_not_depend_on_the_values() {
+        let (block, stride) = record::template();
+        let builder = record::build(&record::state(&later()), &[0x5a; ledger::RECORD]);
+        assert!(builder.gates == block);
+        assert_eq!(builder.values.len(), stride + STATE);
+    }
+}

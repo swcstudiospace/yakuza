@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whether a deploy may run: what the owner has said about it on other chains.
+//!
+//! The owner grants a deploy, and may later revoke it. A statement names the authority that made
+//! it, so that one owner's statements don't answer for another's, and the deploy, by a digest of
+//! what would run. **A revocation is final:** no grant, earlier or later, undoes it, so the order
+//! in which statements are read does not matter. To run the same thing again, deploy it under a
+//! new digest.
+//!
+//! A deploy is admitted only if both required chains grant it and no chain revokes it. A witness
+//! can only take away. Everything else is a refusal: a chain that says nothing, or was not asked,
+//! does not grant. `specs/Lib.antt` states the rule and the contracts below prove that this code
+//! computes it and never panics.
+
+#![targets("x86_64-linux")]
+#![total]
+
+/// 32 bytes, as two numbers, most significant first: an authority or a deploy.
+#[derive(Clone, Copy)]
+pub struct Id {
+    pub high: u128,
+    pub low: u128,
+}
+
+/// What a statement does.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Grant,
+    Revoke,
+}
+
+/// What an authority said about a deploy.
+#[derive(Clone, Copy)]
+pub struct Statement {
+    pub authority: Id,
+    pub deploy: Id,
+    pub kind: Kind,
+}
+
+/// What a chain says about a deploy.
+#[derive(Clone, Copy)]
+pub enum Says {
+    /// It holds a grant and no revocation.
+    Granted,
+    /// It holds neither.
+    Silent,
+    /// It holds a revocation.
+    Revoked,
+    /// The chain was not asked.
+    Off,
+}
+
+fn same(left: &Id, right: &Id) -> bool
+    ensures { result ≡ specs.same left.now right.now }
+{
+    left.high == right.high && left.low == right.low
+}
+
+/// Whether a statement is this authority's, about this deploy.
+fn about(statement: &Statement, authority: &Id, deploy: &Id) -> bool
+    ensures { result ≡ specs.about statement.now authority.now deploy.now }
+{
+    same(&statement.authority, authority) && same(&statement.deploy, deploy)
+}
+
+fn grants(kind: Kind) -> bool
+    ensures { result ≡ specs.is-grant kind }
+{
+    match kind {
+        Kind::Grant => true,
+        Kind::Revoke => false,
+    }
+}
+
+/// What a chain's statements say about one deploy of one authority.
+///
+/// Statements of other authorities and about other deploys are passed over. Which statements are
+/// the chain's is the caller's to say: only those written by the authority's key may be given,
+/// and all of them, because one left out can hide a revocation.
+pub fn says(statements: &[Statement], authority: &Id, deploy: &Id) -> Says
+    ensures { result ≡ specs.says statements.now authority.now deploy.now }
+{
+    let mut granted = false;
+    let mut revoked = false;
+    for statement in statements {
+        let ours = about(statement, authority, deploy);
+        let grant = grants(statement.kind);
+        granted = granted || (ours && grant);
+        revoked = revoked || (ours && !grant);
+    }
+    if revoked {
+        Says::Revoked
+    } else if granted {
+        Says::Granted
+    } else {
+        Says::Silent
+    }
+}
+
+/// Whether a required chain is satisfied.
+pub fn required(chain: Says) -> bool
+    ensures { result ≡ specs.required chain }
+{
+    match chain {
+        Says::Granted => true,
+        Says::Silent => false,
+        Says::Revoked => false,
+        Says::Off => false,
+    }
+}
+
+/// Whether a witness lets the deploy pass.
+pub fn allows(witness: Says) -> bool
+    ensures { result ≡ specs.allows witness }
+{
+    match witness {
+        Says::Granted => true,
+        Says::Silent => true,
+        Says::Revoked => false,
+        Says::Off => true,
+    }
+}
+
+/// Whether a deploy may run: both required chains grant it, and no witness revokes it.
+pub fn admitted(solana: Says, icp: Says, expchain: Says, bridge: Says) -> bool
+    ensures { result ≡ specs.admitted solana icp expchain bridge }
+{
+    required(solana) && required(icp) && allows(expchain) && allows(bridge)
+}

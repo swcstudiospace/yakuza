@@ -70,13 +70,6 @@ pub(crate) fn refuses_links(path: &Path) -> bool {
     cfg!(feature = "yakuza-verdict") && confine::is_confined(path)
 }
 
-/// Holds what is at `path` without following a link to it, when links are refused there.
-pub(crate) fn hold_confined(path: &Path) -> Result<Option<Pinned>> {
-    refuses_links(path)
-        .then(|| confine::existing(path))
-        .transpose()
-}
-
 /// Names `path` through a hold on its directory where links are refused, so that nothing on the way
 /// to it is followed. `make` creates the directory first. The name lasts as long as the hold.
 pub(crate) fn held_parent(path: &Path, make: bool) -> Result<(Option<Pinned>, PathBuf)> {
@@ -165,17 +158,17 @@ pub(crate) fn baremount_with_result(
 
     // Hold what is there and mount by the hold, so that no link the host left or swaps in is
     // followed on the way.
-    let held_destination = hold_confined(destination)?;
+    let held_destination = confine::hold_confined(destination)?;
     // A source that is a path is read by name, whether it is bound or holds a file system.
     let reads_source = !flags.contains(MsFlags::MS_REMOUNT)
         && (flags.contains(MsFlags::MS_BIND) || source.is_absolute());
     let held_source = if reads_source {
-        hold_confined(source)?
+        confine::hold_confined(source)?
     } else {
         None
     };
-    let source_name = held_source.as_ref().map(Pinned::path);
-    let destination_name = held_destination.as_ref().map(Pinned::path);
+    let source_name = confine::name_of(held_source.as_ref(), source);
+    let destination_name = confine::name_of(held_destination.as_ref(), destination);
     // Overlay dirs (lowerdir=/upperdir=/workdir=) travel in the options string and the kernel
     // would resolve them by name; pin confined ones and hand mount(2) the holds instead.
     let (pinned_options, _pinned_option_dirs) = if cfg!(feature = "yakuza-verdict") {
@@ -185,8 +178,8 @@ pub(crate) fn baremount_with_result(
     };
 
     nix::mount::mount(
-        Some(source_name.as_deref().unwrap_or(source)),
-        destination_name.as_deref().unwrap_or(destination),
+        Some(source_name.as_ref()),
+        destination_name.as_ref(),
         Some(fs_type),
         flags,
         Some(pinned_options.as_str()),
