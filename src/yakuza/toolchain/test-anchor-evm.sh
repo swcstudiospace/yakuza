@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
-# Checks the witness contracts and anchor-evm.sh on chains on this machine: anvil stands in for
+# Checks the witness contracts and anchor-evm.sh, with anchors and with statements, on chains on
+# this machine: anvil stands in for
 # EXPchain testnet and for Sepolia, with their chain ids, and StandInBridge for zkBridge. What the
 # stand-in cannot show is whether the real zkBridge delivers.
 #
-# Usage: test-anchor-evm.sh <anchor_verify>
+# Usage: test-anchor-evm.sh <anchor_verify> <admission_verify>
 #
 # Needs Foundry (forge, cast and anvil), jq and python3. FORGE_SOLC names a solc to build with,
 # where forge cannot download one.
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "usage: $0 <anchor_verify>" >&2
+if [[ $# -ne 2 ]]; then
+  echo "usage: $0 <anchor_verify> <admission_verify>" >&2
   exit 2
 fi
 ANCHOR_VERIFY="$(realpath "$1")"
 export ANCHOR_VERIFY
+ADMISSION_VERIFY="$(realpath "$2")"
+export ADMISSION_VERIFY
 here="$(realpath "$(dirname "$0")/../anchor_evm")"
 anchor="${here}/anchor-evm.sh"
 for tool in forge cast anvil; do
@@ -141,9 +144,9 @@ bridge="$(deploy "${url_exp}" StandInBridge)"
 [[ "$(deploy "${url_copy}" StandInBridge)" == "${bridge}" ]]
 [[ "$(deploy "${url_behind}" StandInBridge)" == "${bridge}" ]]
 export ZKBRIDGE_ADDRESS="${bridge}"
-contract="$(deploy "${url_exp}" YakuzaAnchor "${writer}" "${bridge}")"
-[[ "$(deploy "${url_behind}" YakuzaAnchor "${writer}" "${bridge}")" == "${contract}" ]]
-witness="$(deploy "${url_copy}" YakuzaWitness "${bridge}" 131 "${contract}")"
+contract="$(deploy "${url_exp}" YakuzaAnchor "${writer}" "${bridge}" false)"
+[[ "$(deploy "${url_behind}" YakuzaAnchor "${writer}" "${bridge}" false)" == "${contract}" ]]
+witness="$(deploy "${url_copy}" YakuzaWitness "${bridge}" 131 "${contract}" false)"
 code="$("${anchor}" hash "${out}/YakuzaAnchor.sol/YakuzaAnchor.json")"
 copy_code="$("${anchor}" hash "${out}/YakuzaWitness.sol/YakuzaWitness.json")"
 zeros="$(printf '0%.0s' {1..64})"
@@ -326,3 +329,94 @@ expect 2 "plain HTTP to another machine is refused" \
 expect 2 "what is not an address is refused" \
   "${anchor}" read --help "${code}" "${writer}" kept "${url_exp}" "${url_exp_too}"
 same "no refused read touched the file" <(echo "as it was") kept
+
+# Grants and revocations, in contracts of their own that only the owner writes.
+keystore owner 2
+owner="$(cast wallet address --keystore owner --password-file password)"
+statements="$(deploy "${url_exp}" YakuzaAnchor "${owner}" "${bridge}" true)"
+statements_witness="$(deploy "${url_copy}" YakuzaWitness "${bridge}" 131 "${statements}" true)"
+authority="$(printf '1a%.0s' {1..32})"
+digest="$(printf '2b%.0s' {1..32})"
+grant="yakuza-grant-v1 ${authority} ${digest}"
+revocation="yakuza-revoke-v1 ${authority} ${digest}"
+
+# state <keystore> <grant|revoke>
+state() {
+  "${anchor}" --statements write "${url_exp}" "$1" password "${statements}" "${code}" \
+    "$2" "${authority}" "${digest}"
+}
+statements_into() {
+  second exp 18880
+  "${anchor}" --statements read "${statements}" "${code}" "${owner}" "$1" "${url_exp}" "${url_exp_too}"
+}
+admits() {
+  "${ADMISSION_VERIFY}" check "${authority}" "${digest}" "$@"
+}
+
+expect 0 "the owner grants a deploy" state owner grant
+expect 2 "the anchoring account states nothing" state writer revoke
+said "the anchoring account states nothing" "could not confirm that the statement was written"
+mine "${url_exp}"
+expect 0 "the statements are read" statements_into granted
+same "exactly the grant" <(echo "${grant}") granted
+# Until the required chains are read here, copies stand in for them.
+cp granted other
+expect 0 "the deploy is admitted" admits --solana granted --icp other
+
+expect 0 "the owner revokes it" state owner revoke
+mine "${url_exp}"
+expect 0 "the statements are read again" statements_into revoked
+same "the grant and its revocation" <(printf '%s\n' "${grant}" "${revocation}") revoked
+expect 1 "a deploy revoked on EXPchain alone is refused" \
+  admits --solana granted --icp other --expchain revoked
+
+expect 0 "the revocation is sent to the bridge" \
+  "${anchor}" --statements relay "${url_exp}" owner password "${statements}" "${code}" sepolia \
+  "${statements_witness}" revoke "${authority}" "${digest}"
+expect 0 "the bridge delivers it" \
+  cast send "${bridge}" 'deliver(address,uint16,address,bytes)' "${statements_witness}" 131 \
+  "${statements}" "$(cast from-utf8 "${revocation}")" \
+  --rpc-url "${url_copy}" --keystore writer --password-file password
+mine "${url_copy}"
+second copy 11155111
+expect 0 "the copy of the statements is read" \
+  "${anchor}" --statements read-copy sepolia "${statements_witness}" "${copy_code}" "${statements}" \
+  copied "${url_copy}" "${url_copy_too}"
+same "the revocation alone arrived, unchanged" <(echo "${revocation}") copied
+expect 1 "a deploy revoked on the copy alone is refused" \
+  admits --solana granted --icp other --bridge copied
+
+expect 0 "granting it again is accepted" state owner grant
+mine "${url_exp}"
+expect 0 "the statements are read once more" statements_into again
+same "and nothing was added" revoked again
+expect 1 "so a revoked deploy stays refused" admits --solana granted --icp other --expchain again
+
+# A contract takes one kind of line, so the anchoring account cannot put a grant where a host reads.
+# send_line <keystore> <contract> <line>
+send_line() {
+  cast send "$2" 'anchor(string)' "$3" --rpc-url "${url_exp}" --keystore "$1" --password-file password
+}
+expect 1 "the anchor contract takes no statement" send_line writer "${contract}" "${grant}"
+said "the anchor contract takes no statement" "$(cast sig 'NotALine()')"
+expect 1 "a statements contract takes no anchor" \
+  send_line owner "${statements}" "$(line 3 "$(head_at ledger 3)")"
+said "a statements contract takes no anchor" "$(cast sig 'NotALine()')"
+second exp 18880
+expect 2 "an anchor contract is not read for statements" \
+  "${anchor}" --statements read "${contract}" "${code}" "${writer}" kept "${url_exp}" "${url_exp_too}"
+said "an anchor contract is not read for statements" "statements()(bool) is"
+second exp 18880
+expect 2 "nor a statements contract for anchors" \
+  "${anchor}" read "${statements}" "${code}" "${owner}" kept "${url_exp}" "${url_exp_too}"
+said "nor a statements contract for anchors" "statements()(bool) is"
+
+for bad in "yakuza-grant-v2 ${authority} ${digest}" "${grant}0" \
+  "yakuza-revoke-v1 ${authority}-${digest}" "yakuza-grant-v1 ${authority} ${digest^^}" \
+  "yakuza-revoke-v1 ${authority}  ${digest:1}" "yakuza-grant-v1 ${authority}" \
+  "yakuza-revoke-v1 ${digest}${authority}0" "yakuza-grant-v1 ${id} 3 ${digest}" \
+  "yakuza-anchor-v1 ${authority} ${digest}"; do
+  expect 1 "the contract refuses what is not a statement: ${bad:0:24}.. of ${#bad}" \
+    send_line owner "${statements}" "${bad}"
+  said "the contract refuses what is not a statement" "$(cast sig 'NotALine()')"
+done

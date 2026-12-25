@@ -1,5 +1,6 @@
-// The anchor canister. The argument to install it is the principal that writes anchors.
-service : (principal) -> {
+// The anchor canister. The arguments to install it are the principal that writes its lines, and
+// whether it holds statements (true) or anchors (false).
+service : (principal, bool) -> {
   anchor : (text) -> (nat64);
   anchors : (nat64) -> (vec text);
 }

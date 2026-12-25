@@ -1,12 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Reads one Solana transaction as it travels: whether a key is among its signers, the bytes that
-//! were signed, that key's signature, and the anchor memos it carries.
+//! were signed, that key's signature, and the memos it carries that start with one of the words
+//! asked for.
 //!
 //! **Nothing here verifies the signature.** The caller has to, over exactly the message bytes
 //! returned; only then are the memos the key's own.
+//!
+//! This is I/O and parsing in the Rust dialect: checked for memory safety, with no contract, so
+//! only the tests say what it does.
 
 #![dialect(Rust)]
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use chainfile::{Input, invalid};
+
+/// The longest transaction read, far above what Solana carries.
+const MAX_TRANSACTION: u64 = 64 << 10;
+
+/// What makes an ed25519 key of 32 bytes a DER public key (RFC 8410).
+const ED25519_DER: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
 
 /// The memo programs, by the address each is deployed at.
 pub const MEMO_PROGRAMS: [&str; 3] = [
@@ -91,7 +111,7 @@ pub enum Refusal {
     Another,
     /// The key is not among its signers.
     NotSigned,
-    /// An anchor memo holds more than one line.
+    /// A memo that was asked for holds more than one line.
     TwoLines,
 }
 
@@ -101,7 +121,7 @@ pub enum Refusal {
 pub struct Signed<'a> {
     pub message: &'a [u8],
     pub signature: &'a [u8],
-    /// The memos that start with the tag, in the order of their instructions.
+    /// The memos that start with one of the tags, in the order of their instructions.
     pub memos: Vec<&'a str>,
 }
 
@@ -177,7 +197,7 @@ pub fn read<'a>(
     bytes: &'a [u8],
     id: &[u8; 64],
     signer: &[u8; 32],
-    tag: &str,
+    tags: &[&str],
 ) -> Result<Signed<'a>, Refusal> {
     let parsed = parse(bytes).ok_or(Refusal::Malformed)?;
     if parsed.signatures.first() != Some(&id.as_slice()) {
@@ -198,9 +218,10 @@ pub fn read<'a>(
         if !is_memo {
             continue;
         }
-        let tagged = data
-            .strip_prefix(tag.as_bytes())
-            .is_some_and(|rest| rest.starts_with(b" "));
+        let tagged = tags.iter().any(|tag| {
+            data.strip_prefix(tag.as_bytes())
+                .is_some_and(|rest| rest.starts_with(b" "))
+        });
         if !tagged {
             continue;
         }
@@ -215,6 +236,54 @@ pub fn read<'a>(
         signature: parsed.signatures[at],
         memos,
     })
+}
+
+/// Writes a file of the caller's own in place of whatever the path names, so that a link left
+/// there is replaced, not followed.
+fn write_new(path: &OsStr, bytes: &[u8]) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(bytes)
+}
+
+/// The `transaction` command of the offline checkers: `<address> <id> <file> <message>
+/// <signature> <public-key>`. For a transaction in `file` that names the address as a signer,
+/// writes what was signed, the signature and the key for the caller to verify, prints the memos,
+/// last first, and gives 0. Gives 1 if the address is not a signer.
+pub fn command(arguments: &[OsString], tags: &[&str]) -> io::Result<u8> {
+    let [address, id, file, message, signature, public] = arguments else {
+        return Err(invalid(
+            "transaction takes an address, a transaction id, its file and three files to write",
+        ));
+    };
+    let key = address
+        .to_str()
+        .and_then(base58::<32>)
+        .ok_or_else(|| invalid("not an address"))?;
+    let id = id
+        .to_str()
+        .and_then(base58::<64>)
+        .ok_or_else(|| invalid("not a transaction id"))?;
+    let bytes = Input::open(Path::new(file))?.read(MAX_TRANSACTION)?;
+    let signed = match read(&bytes, &id, &key, tags) {
+        Ok(signed) => signed,
+        Err(Refusal::NotSigned) => return Ok(1),
+        Err(refusal) => return Err(invalid(format!("the transaction is refused: {refusal:?}"))),
+    };
+    write_new(message, signed.message)?;
+    write_new(signature, signed.signature)?;
+    write_new(public, &[ED25519_DER.as_slice(), &key].concat())?;
+    for memo in signed.memos.iter().rev() {
+        println!("{memo}");
+    }
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -265,7 +334,7 @@ mod tests {
         for versioned in [false, true] {
             let data: &[&[u8]] = &[b"tag one", b"a note", b"tag two"];
             let bytes = wire(versioned, &[OTHER, KEY], memo_program(), data);
-            let signed = read(&bytes, &ID, &KEY, TAG).unwrap();
+            let signed = read(&bytes, &ID, &KEY, &[TAG]).unwrap();
             assert_eq!(signed.memos, ["tag one", "tag two"]);
             assert_eq!(signed.signature, [2; 64]);
             assert_eq!(signed.message, &bytes[1 + 2 * 64..]);
@@ -273,35 +342,88 @@ mod tests {
     }
 
     #[test]
+    fn each_tag_asked_for_is_read_and_no_other() {
+        let data: &[&[u8]] = &[b"tag one", b"other two", b"tagged three", b"third four"];
+        let bytes = wire(false, &[KEY], memo_program(), data);
+        let signed = read(&bytes, &ID, &KEY, &[TAG, "third"]).unwrap();
+        assert_eq!(signed.memos, ["tag one", "third four"]);
+    }
+
+    #[test]
     fn a_key_that_did_not_sign_gets_nothing() {
         let bytes = wire(false, &[OTHER], memo_program(), &[b"tag one"]);
-        assert_eq!(read(&bytes, &ID, &KEY, TAG), Err(Refusal::NotSigned));
+        assert_eq!(read(&bytes, &ID, &KEY, &[TAG]), Err(Refusal::NotSigned));
     }
 
     #[test]
     fn another_program_is_no_memo() {
         let bytes = wire(false, &[KEY], OTHER, &[b"tag one"]);
-        assert!(read(&bytes, &ID, &KEY, TAG).unwrap().memos.is_empty());
+        assert!(read(&bytes, &ID, &KEY, &[TAG]).unwrap().memos.is_empty());
     }
 
     #[test]
     fn what_is_not_the_transaction_asked_for_is_refused() {
         let bytes = wire(false, &[KEY], memo_program(), &[b"tag one"]);
-        assert_eq!(read(&bytes, &[9; 64], &KEY, TAG), Err(Refusal::Another));
+        assert_eq!(read(&bytes, &[9; 64], &KEY, &[TAG]), Err(Refusal::Another));
         for end in 0..bytes.len() {
-            assert_eq!(read(&bytes[..end], &ID, &KEY, TAG), Err(Refusal::Malformed));
+            assert_eq!(
+                read(&bytes[..end], &ID, &KEY, &[TAG]),
+                Err(Refusal::Malformed)
+            );
         }
         let mut longer = bytes.clone();
         longer.push(0);
-        assert_eq!(read(&longer, &ID, &KEY, TAG), Err(Refusal::Malformed));
+        assert_eq!(read(&longer, &ID, &KEY, &[TAG]), Err(Refusal::Malformed));
     }
 
     #[test]
-    fn an_anchor_memo_is_one_line() {
+    fn a_tagged_memo_is_one_line() {
         for datum in [b"tag one\ntag two".as_slice(), b"tag one\r"] {
             let bytes = wire(false, &[KEY], memo_program(), &[datum]);
-            assert_eq!(read(&bytes, &ID, &KEY, TAG), Err(Refusal::TwoLines));
+            assert_eq!(read(&bytes, &ID, &KEY, &[TAG]), Err(Refusal::TwoLines));
         }
+    }
+
+    #[test]
+    fn only_a_key_that_did_not_sign_gives_one() {
+        let directory = std::env::temp_dir().join(format!("solana-memo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        let file = |name: &str| directory.join(name).into_os_string();
+        let zeros = OsString::from("1".repeat(32));
+        let id = OsString::from("1".repeat(64));
+        let run = |bytes: &[u8]| {
+            fs::write(directory.join("transaction"), bytes).unwrap();
+            let arguments = [
+                zeros.clone(),
+                id.clone(),
+                file("transaction"),
+                file("message"),
+                file("signature"),
+                file("public"),
+            ];
+            command(&arguments, &[TAG])
+        };
+        // Not a transaction at all, or not the one asked for: an error, never 1.
+        assert!(run(b"junk").is_err());
+        assert!(run(&wire(false, &[KEY], memo_program(), &[b"tag one"])).is_err());
+        assert!(command(&[OsString::from("short")], &[TAG]).is_err());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn what_is_written_replaces_a_link_and_leaves_its_target() {
+        let directory = std::env::temp_dir().join(format!("solana-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir(&directory).unwrap();
+        let (target, link) = (directory.join("target"), directory.join("link"));
+        fs::write(&target, b"kept").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_new(link.as_os_str(), b"new").unwrap();
+        write_new(link.as_os_str(), b"newer").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"kept");
+        assert_eq!(fs::read(&link).unwrap(), b"newer");
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

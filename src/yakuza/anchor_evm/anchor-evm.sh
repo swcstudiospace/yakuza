@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
 # Writes a ledger's anchors to the anchor contract on EXPchain testnet, has zkBridge copy them to a
-# second testnet, and reads both back.
+# second testnet, and reads both back. With --statements it does the same for the grants and
+# revocations that admit deploys.
 #
 #   anchor-evm.sh write <rpc-url> <keystore> <password-file> <contract> <code-sha256> <ledger-id> <count> <head>
 #   anchor-evm.sh relay <rpc-url> <keystore> <password-file> <contract> <code-sha256> <copy-chain> <witness> <ledger-id> <count> <head>
 #   anchor-evm.sh read      <contract> <code-sha256> <writer> <anchors-file> <rpc-url> <rpc-url>...
 #   anchor-evm.sh read-copy <copy-chain> <witness> <code-sha256> <contract> <anchors-file> <rpc-url> <rpc-url>...
 #   anchor-evm.sh hash <artifact>
+#
+# With --statements first, `write` and `relay` take `grant|revoke <authority> <deploy>` where they
+# take a ledger id, a count and a head, and `read` and `read-copy` write the files that
+# `admission_verify check --expchain` and `--bridge` take. ADMISSION_VERIFY names admission_verify.
+# Statements need contracts of their own, deployed to hold statements and with the owner's account
+# as writer: a contract takes one kind of line only. The owner's key never goes to a host that runs
+# sandboxes: write from the owner's own machine, and give hosts only what reading takes. Below,
+# "anchor" stands for either.
 #
 # <contract> is the YakuzaAnchor on EXPchain and <witness> the YakuzaWitness that holds its copy.
 # <copy-chain> is sepolia or bsc-testnet. <keystore> is an encrypted key file that `cast wallet`
@@ -39,6 +48,7 @@ max_fee="${ZKBRIDGE_MAX_FEE_WEI:-10000000000000000}"
 block_tag="${EVM_ANCHOR_BLOCK:-finalized}"
 cast="${CAST_BIN:-cast}"
 anchor_line='^yakuza-anchor-v1 [0-9a-f]{64} (0|[1-9][0-9]*) [0-9a-f]{64}$'
+statement_line='^yakuza-(grant|revoke)-v1 [0-9a-f]{64} [0-9a-f]{64}$'
 # Nothing from the caller's environment may choose a key, a node or a setting of cast's.
 unset "${!ETH_@}" "${!FOUNDRY_@}" "${!CAST_@}"
 # cast is run from another directory, so a path to it cannot stay relative.
@@ -52,6 +62,15 @@ fail() {
   echo "anchor-evm: $*" >&2
   exit 2
 }
+
+# What is read and written, and the tool that knows its lines.
+wanted="${anchor_line}" holds_statements=false noun=anchor a_line="an anchor"
+verifier="${ANCHOR_VERIFY:-}" verifier_name=ANCHOR_VERIFY
+if [[ "${1:-}" == --statements ]]; then
+  shift
+  wanted="${statement_line}" holds_statements=true noun=statement a_line="a statement"
+  verifier="${ADMISSION_VERIFY:-}" verifier_name=ADMISSION_VERIFY
+fi
 
 # copy_chain <name>: sets the ids of the chain that holds the copy.
 copy_chain() {
@@ -141,8 +160,9 @@ own_file() {
 
 anchor_line_of() {
   local line
-  [[ -n "${ANCHOR_VERIFY:-}" && -x "${ANCHOR_VERIFY}" ]] || fail "set ANCHOR_VERIFY to the anchor_verify binary"
-  line="$("${ANCHOR_VERIFY}" line "$1" "$2" "$3")" || fail "that is not an anchor"
+  [[ -n "${verifier}" && -x "${verifier}" ]] ||
+    fail "set ${verifier_name} to the ${verifier_name,,} binary"
+  line="$("${verifier}" line "$1" "$2" "$3")" || fail "that is not ${a_line}"
   printf '%s\n' "${line}"
 }
 
@@ -179,8 +199,8 @@ write_anchor() {
   line="$(anchor_line_of "$6" "$7" "$8")" || exit 2
   prepare_send "$1" "${keystore}" "${password}" "${contract}" "$5"
   send "${keystore}" "${password}" "${contract}" 'anchor(string)' "${line}" ||
-    fail "could not confirm that the anchor was written: writing it again adds nothing"
-  holds "${contract}" "${line}" || fail "the contract does not hold the anchor that was sent"
+    fail "could not confirm that the ${noun} was written: check that the key is the contract's writer and read the list; writing it again adds nothing"
+  holds "${contract}" "${line}" || fail "the contract does not hold the ${noun} that was sent"
   echo "written to ${contract}: ${line}"
 }
 
@@ -195,7 +215,7 @@ relay_anchor() {
   line="$(anchor_line_of "$8" "$9" "${10}")" || exit 2
   prepare_send "$1" "${keystore}" "${password}" "${contract}" "$5"
   setting "${contract}" 'bridge()(address)' "${bridge_address}"
-  holds "${contract}" "${line}" || fail "that anchor has not been written, so there is nothing to copy"
+  holds "${contract}" "${line}" || fail "that ${noun} has not been written, so there is nothing to copy"
   fee="$(one "${bridge_address}" 'estimateFee(uint16)(uint256)' "${copy_zk}")" ||
     fail "could not ask zkBridge its fee"
   [[ "${fee}" =~ ^(0|[1-9][0-9]*)$ ]] || fail "zkBridge's fee is not a number: ${fee}"
@@ -231,19 +251,19 @@ node_of() {
 # lines <contract> <file>: every line that the node reports at ${block}.
 lines() {
   local contract="$1" file="$2" count start=0 pages=0 reply found held
-  count="$(one "${contract}" 'count()(uint256)')" || fail "could not count the anchors"
-  [[ "${count}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || fail "the number of anchors is not believable: ${count}"
+  count="$(one "${contract}" 'count()(uint256)')" || fail "could not count the ${noun}s"
+  [[ "${count}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || fail "the number of lines is not believable: ${count}"
   : >"${file}"
   while ((start < count)); do
     ((pages += 1))
     ((pages <= 1000)) || fail "the contract's list is too long"
-    reply="$(call "${contract}" 'page(uint256)(string[])' "${start}")" || fail "could not read the anchors"
-    found="$(jq -ser --arg line "${anchor_line}" '
+    reply="$(call "${contract}" 'page(uint256)(string[])' "${start}")" || fail "could not read the ${noun}s"
+    found="$(jq -ser --arg line "${wanted}" '
       if length == 1 and (.[0] | type) == "array" and (.[0] | length) == 1
          and (.[0][0] | type) == "array" and (.[0][0] | length) > 0
          and all(.[0][0][]; type == "string" and (contains("\n") | not) and test($line))
-      then .[0][0][] else error("not anchor lines") end' <<<"${reply}")" ||
-      fail "the answer is not a list of anchor lines"
+      then .[0][0][] else error("not the lines asked for") end' <<<"${reply}")" ||
+      fail "the answer is not a list of ${noun} lines"
     printf '%s\n' "${found}" >>"${file}" || fail "could not take the answer in"
     held="$(wc -l <<<"${found}")" || fail "could not take the answer in"
     ((start += held))
@@ -286,14 +306,14 @@ read_nodes() {
     lines "${contract}" "${work}/node-${number}"
     LC_ALL=C sort -u "${work}/node-${number}" >"${work}/set-${number}" || fail "could not compare"
     cmp -s "${work}/set-1" "${work}/set-${number}" ||
-      fail "the nodes do not report the same anchors: one of them is behind, hides some or adds some"
+      fail "the nodes do not report the same ${noun}s: one of them is behind, hides some or adds some"
   done
 
   # Written whole or not at all.
   partial="$(mktemp -- "${out}.XXXXXX")" || fail "could not write ${out}"
   cat -- "${work}/node-1" >"${partial}" || fail "could not write ${out}"
   mv -fT -- "${partial}" "${out}" || fail "could not write ${out}"
-  echo "read $(wc -l <"${out}") anchor lines from ${contract}, as ${number} nodes report them"
+  echo "read $(wc -l <"${out}") ${noun} lines from ${contract}, as ${number} nodes report them"
 }
 
 artifact_hash() {
@@ -308,7 +328,7 @@ trap 'rm -rf -- "${work}"; [[ -z "${partial}" ]] || rm -f -- "${partial}"' EXIT
 
 case "${1:-}" in
   write)
-    [[ $# -eq 9 ]] || fail "write takes a URL, a keystore, its password file, a contract, its code hash, a ledger id, a count and a head"
+    [[ $# -eq 9 ]] || fail "write takes a URL, a keystore, its password file, a contract, its code hash, a ledger id, count and head (or grant|revoke, authority and deploy)"
     write_anchor "${@:2}"
     ;;
   relay)
@@ -320,7 +340,9 @@ case "${1:-}" in
     address "$2" "the anchor contract"
     code_hash "$3"
     address "$4" "the writer"
-    read_nodes "${expchain_id}" "$2" "$3" "$5" 'writer()(address)' "$4" -- "${@:6}"
+    read_nodes "${expchain_id}" "$2" "$3" "$5" \
+      'writer()(address)' "$4" \
+      'statements()(bool)' "${holds_statements}" -- "${@:6}"
     ;;
   read-copy)
     [[ $# -ge 8 ]] || fail "read-copy takes the copy's chain, a witness, its code hash, the anchor contract, a file for the anchors and two nodes or more"
@@ -332,11 +354,12 @@ case "${1:-}" in
     read_nodes "${copy_id}" "$3" "$4" "$6" \
       'bridge()(address)' "${bridge_address}" \
       'sourceChainId()(uint16)' "${expchain_zk}" \
-      'sourceAnchor()(address)' "$5" -- "${@:7}"
+      'sourceAnchor()(address)' "$5" \
+      'statements()(bool)' "${holds_statements}" -- "${@:7}"
     ;;
   hash)
     [[ $# -eq 2 ]] || fail "hash takes a forge artifact"
     artifact_hash "$2"
     ;;
-  *) fail "usage: anchor-evm.sh write|relay|read|read-copy|hash ..." ;;
+  *) fail "usage: anchor-evm.sh [--statements] write|relay|read|read-copy|hash ..." ;;
 esac

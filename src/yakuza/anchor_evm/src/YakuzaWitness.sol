@@ -18,7 +18,9 @@ contract YakuzaWitness is AnchorList, IZKBridgeReceiver {
     error NotTheAnchor();
     error BadSetting();
 
-    constructor(address bridge_, uint16 sourceChainId_, address sourceAnchor_) {
+    constructor(address bridge_, uint16 sourceChainId_, address sourceAnchor_, bool statements_)
+        AnchorList(statements_)
+    {
         if (bridge_.code.length == 0 || sourceChainId_ == 0 || sourceAnchor_ == address(0)) {
             revert BadSetting();
         }

@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Writes a ledger's anchors to Solana, and reads back the ones the anchoring key wrote.
+# Writes a ledger's anchors to Solana, and reads back the ones the anchoring key wrote. With
+# --statements it does the same for the grants and revocations that admit deploys.
 #
 #   anchor-solana.sh write <rpc-url> <key-file> <ledger-id> <count> <head>
 #   anchor-solana.sh read  <anchoring-address> <anchors-file> <rpc-url> <rpc-url>...
+#   anchor-solana.sh --statements write <rpc-url> <key-file> grant|revoke <authority> <deploy>
+#   anchor-solana.sh --statements read  <owner-address> <statements-file> <rpc-url> <rpc-url>...
 #
 # An anchor is the memo of a transaction that the anchoring key signed. ANCHOR_VERIFY names the
-# anchor_verify binary. `write` also needs the solana command line, which SOLANA names if it is not
+# anchor_verify binary. A statement is the memo of a transaction that the owner's key signed,
+# ADMISSION_VERIFY names the admission_verify binary, and `read` writes the file that
+# `admission_verify check --solana` takes. Below, "anchor" stands for either. `write` also needs the solana command line, which SOLANA names if it is not
 # `solana`. `read` also needs curl, jq and openssl 3, and writes the file that
 # `anchor_verify check --solana` takes. It exits 0 if done and 2 if it could not: `read` then
 # leaves the file as it was.
@@ -13,7 +18,10 @@
 # The chain is Solana devnet. SOLANA_ANCHOR_CHAIN names another by the first 32 characters of its
 # genesis hash, for a local chain. Mainnet is always refused.
 #
-# The key stays on the host, where no workload can reach it, and signs nothing else.
+# The anchoring key stays on the host, where no workload can reach it, and signs nothing else. The
+# owner's key is another one and never goes to a host that runs sandboxes: write statements from
+# the owner's own machine, and give hosts only the address, which is all that reading takes. A key
+# that has signed an anchor is on such a host, so `read` refuses its statements.
 #
 # What reading trusts. No node can make up an anchor: each is taken from a transaction whose
 # signature by the anchoring key is verified here. A node can hide one, or call a transaction
@@ -26,11 +34,23 @@ umask 077
 # The first 32 characters of each genesis hash, as CAIP-2 names Solana's chains.
 devnet=EtWTRABZaYq6iMfeYKouRu166VU2xqa1
 mainnet=5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp
-tag=yakuza-anchor-v1
-
 fail() {
   echo "anchor-solana: $*" >&2
   exit 2
+}
+
+# What is read and written, the tool that knows its lines, and what marks its memos.
+a_line="an anchor" noun=anchor verifier="${ANCHOR_VERIFY:-}" verifier_name=ANCHOR_VERIFY
+marks='yakuza-anchor-v1 '
+if [[ "${1:-}" == --statements ]]; then
+  shift
+  a_line="a statement" noun=statement verifier="${ADMISSION_VERIFY:-}" verifier_name=ADMISSION_VERIFY
+  marks='yakuza-(anchor|grant|revoke)-v1 '
+fi
+
+need_verifier() {
+  [[ -n "${verifier}" && -x "${verifier}" ]] ||
+    fail "set ${verifier_name} to the ${verifier_name,,} binary"
 }
 
 base58() {
@@ -78,12 +98,12 @@ effective='
 
 write_anchor() {
   local keyfile="$1" solana="${SOLANA:-solana}" line mode address
-  [[ -n "${ANCHOR_VERIFY:-}" && -x "${ANCHOR_VERIFY}" ]] || fail "set ANCHOR_VERIFY to the anchor_verify binary"
+  need_verifier
   [[ -f "${keyfile}" && ! -L "${keyfile}" && -O "${keyfile}" ]] ||
     fail "the key file must be a regular file of your own"
   mode="$(stat -c %a -- "${keyfile}")" || fail "could not look at the key file"
   (((8#${mode} & 8#077) == 0)) || fail "others can reach the key file: chmod 600 it"
-  line="$("${ANCHOR_VERIFY}" line "$2" "$3" "$4")" || fail "that is not an anchor"
+  line="$("${verifier}" line "$2" "$3" "$4")" || fail "that is not ${a_line}"
   chain
 
   # A configuration file that is not there, so that nothing of the user's own settings is used.
@@ -94,7 +114,7 @@ write_anchor() {
     --fee-payer "${keyfile}" --commitment finalized --allow-unfunded-recipient \
     --with-memo "${line}" >"${work}/sent" 2>&1; then
     tail -n 5 "${work}/sent" >&2
-    fail "could not confirm that the anchor was written: read it back before writing it again"
+    fail "could not confirm that the ${noun} was written: read it back before writing it again"
   fi
   echo "written by ${address}: ${line}"
 }
@@ -111,7 +131,7 @@ anchors() {
   [[ -n "${encoded}" ]] || return 0
   base64 -d <<<"${encoded}" >"${work}/transaction" || fail "${signature} is not base64"
 
-  "${ANCHOR_VERIFY}" transaction "${key}" "${signature}" "${work}/transaction" \
+  "${verifier}" transaction "${key}" "${signature}" "${work}/transaction" \
     "${work}/message" "${work}/signature" "${work}/public" >"${work}/memos" || status=$?
   case "${status}" in
     0) ;;
@@ -120,9 +140,13 @@ anchors() {
   esac
   openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "${work}/public" \
     -in "${work}/message" -sigfile "${work}/signature" >/dev/null 2>&1 ||
-    fail "the anchoring key did not sign ${signature}, whatever the node says"
+    fail "the key did not sign ${signature}, whatever the node says"
   [[ "${marked}" == false || -s "${work}/memos" ]] ||
-    fail "an anchor memo that cannot be read in ${signature}"
+    fail "${a_line} memo that cannot be read in ${signature}"
+  # admission_verify prints the key's anchors too, so that they are seen here.
+  if [[ "${noun}" == statement ]] && grep -q '^yakuza-anchor-v1 ' "${work}/memos"; then
+    fail "the key has signed an anchor, so it is no owner's key: ${signature}"
+  fi
   cat -- "${work}/memos"
 }
 
@@ -138,9 +162,9 @@ history() {
       '[$address, {limit: 1000, commitment: "finalized"}
         + (if $before == null then {} else {before: $before} end)]')")" ||
       fail "could not list the address's transactions"
-    signatures="$(jq -r --arg tag "${tag}" 'if (.result | type) != "array" then error("not a list")
+    signatures="$(jq -r --arg marks "${marks}" 'if (.result | type) != "array" then error("not a list")
       else .result[] | select(.err == null)
-        | "\(.signature) \((.memo // "") | contains($tag + " "))" end' <<<"${page}")" ||
+        | "\(.signature) \((.memo // "") | test($marks))" end' <<<"${page}")" ||
       fail "the list of transactions is not one"
     [[ "$(jq '.result | length' <<<"${page}")" != 0 ]] || break
     while read -r signature marked; do
@@ -167,8 +191,8 @@ node_of() {
 read_anchors() {
   local key="$1" out="$2" node number=0 seen=" "
   shift 2
-  [[ -n "${ANCHOR_VERIFY:-}" && -x "${ANCHOR_VERIFY}" ]] || fail "set ANCHOR_VERIFY to the anchor_verify binary"
-  base58 "${key}" 32 44 || fail "the anchoring address is not one"
+  need_verifier
+  base58 "${key}" 32 44 || fail "the key's address is not one"
   for node in "$@"; do
     endpoint "${node}"
     [[ "${seen}" != *" $(node_of "${node}") "* ]] || fail "${node} is a node already named"
@@ -181,14 +205,14 @@ read_anchors() {
     history "${key}" "${work}/node-${number}"
     LC_ALL=C sort -u "${work}/node-${number}" >"${work}/set-${number}" || fail "could not compare"
     cmp -s "${work}/set-1" "${work}/set-${number}" ||
-      fail "the nodes do not report the same anchors: one of them hides some or adds some"
+      fail "the nodes do not report the same ${noun}s: one of them hides some or adds some"
   done
 
   # Written whole or not at all.
   partial="$(mktemp -- "${out}.XXXXXX")" || fail "could not write ${out}"
   tac -- "${work}/node-1" >"${partial}" || fail "could not write ${out}"
   mv -f -- "${partial}" "${out}" || fail "could not write ${out}"
-  echo "read $(wc -l <"${out}") anchor lines written by ${key}, as ${number} nodes report them"
+  echo "read $(wc -l <"${out}") ${noun} lines written by ${key}, as ${number} nodes report them"
 }
 
 work="$(mktemp -d)" || fail "could not make a directory to work in"
@@ -197,13 +221,13 @@ trap 'rm -rf -- "${work}"; [[ -z "${partial}" ]] || rm -f -- "${partial}"' EXIT
 
 case "${1:-}" in
   write)
-    [[ $# -eq 6 ]] || fail "write takes a URL, a key file, a ledger id, a count and a head"
+    [[ $# -eq 6 ]] || fail "write takes a URL, a key file, and a ledger id, count and head, or grant|revoke, authority and deploy"
     endpoint "$2"
     write_anchor "${@:3}"
     ;;
   read)
-    [[ $# -ge 5 ]] || fail "read takes the anchoring address, a file for the anchors and two nodes or more"
+    [[ $# -ge 5 ]] || fail "read takes the key's address, a file for the ${noun}s and two nodes or more"
     read_anchors "${@:2}"
     ;;
-  *) fail "usage: anchor-solana.sh write|read <rpc-url> ..." ;;
+  *) fail "usage: anchor-solana.sh [--statements] write|read ..." ;;
 esac

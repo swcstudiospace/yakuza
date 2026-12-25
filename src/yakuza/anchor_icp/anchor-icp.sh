@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 # Writes a ledger's anchors to an anchor canister on the Internet Computer, and reads them back.
+# With --statements it does the same for the grants and revocations that admit deploys.
 #
 #   anchor-icp.sh write <url> <root-key> <canister> <module-sha256> <identity> <ledger-id> <count> <head>
 #   anchor-icp.sh read  <url> <root-key> <canister> <module-sha256> <anchors-file>
+#   anchor-icp.sh --statements write <url> <root-key> <canister> <module-sha256> <identity> grant|revoke <authority> <deploy>
+#   anchor-icp.sh --statements read  <url> <root-key> <canister> <module-sha256> <statements-file>
+#
+# Statements need a canister of their own, installed to hold statements and with the owner's
+# identity as its writer: a canister takes one kind of line only. The owner's identity never goes
+# to a host that runs sandboxes: write from the owner's own machine, and give hosts only what
+# reading takes. ADMISSION_VERIFY names admission_verify, and `read` writes the file that
+# `admission_verify check --icp` takes. Below, "anchor" stands for either.
 #
 # <url> is a gateway to the network. <root-key> is that network's: `mainnet`, or its 266
 # hexadecimal digits, or `fetch`, which takes the gateway's word for the key and is only for a
@@ -26,6 +35,7 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || exit 2
 did="${here}/canister/yakuza_anchor.did"
 icp="${ICP_BIN:-icp}"
 anchor_line='yakuza-anchor-v1 [0-9a-f]{64} (0|[1-9][0-9]*) [0-9a-f]{64}'
+statement_line='yakuza-(grant|revoke)-v1 [0-9a-f]{64} [0-9a-f]{64}'
 # The network is always named here, so neither of these may name another.
 unset ICP_ENVIRONMENT ICP_NETWORK
 
@@ -33,6 +43,15 @@ fail() {
   echo "anchor-icp: $*" >&2
   exit 2
 }
+
+# What is read and written, and the tool that knows its lines.
+wanted="${anchor_line}" noun=anchor a_line="an anchor"
+verifier="${ANCHOR_VERIFY:-}" verifier_name=ANCHOR_VERIFY
+if [[ "${1:-}" == --statements ]]; then
+  shift
+  wanted="${statement_line}" noun=statement a_line="a statement"
+  verifier="${ADMISSION_VERIFY:-}" verifier_name=ADMISSION_VERIFY
+fi
 
 # network <url> <root-key>: refuses a URL that could be read on the way, and a root key that is
 # taken from anywhere but the caller unless the network is this machine's own.
@@ -82,14 +101,15 @@ sealed() {
 
 write_anchor() {
   local module="$1" identity="$2" line answer
-  [[ -n "${ANCHOR_VERIFY:-}" && -x "${ANCHOR_VERIFY}" ]] || fail "set ANCHOR_VERIFY to the anchor_verify binary"
+  [[ -n "${verifier}" && -x "${verifier}" ]] ||
+    fail "set ${verifier_name} to the ${verifier_name,,} binary"
   [[ "${identity}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "${identity}" != anonymous ]] ||
-    fail "name the icp identity that writes anchors"
-  line="$("${ANCHOR_VERIFY}" line "$3" "$4" "$5")" || fail "that is not an anchor"
+    fail "name the icp identity that writes ${noun}s"
+  line="$("${verifier}" line "$3" "$4" "$5")" || fail "that is not ${a_line}"
   # An anchor in a list that can be emptied is no anchor.
   sealed "${module}"
   answer="$(call "${identity}" anchor "(\"${line}\")")" ||
-    fail "could not confirm that the anchor was written: writing it again adds nothing"
+    fail "could not confirm that the ${noun} was written: writing it again adds nothing"
   [[ "${answer}" =~ ^\([0-9_]+\ :\ nat64\)$ ]] || fail "the canister's answer is not a place: ${answer}"
   echo "written to ${canister}: ${line}"
 }
@@ -102,16 +122,19 @@ read_anchors() {
   while :; do
     ((pages += 1))
     ((pages <= 1000)) || fail "the canister's list has no end"
-    answer="$(call anonymous anchors "(${start} : nat64)")" || fail "could not read the anchors"
-    # Nothing but anchor lines in a vector: anything else is not the canister's interface.
-    rest="$(sed -E "s/\"${anchor_line}\";?//g; s/vec|[(){},[:space:]]//g" <<<"${answer}")" ||
+    answer="$(call anonymous anchors "(${start} : nat64)")" || fail "could not read the ${noun}s"
+    # A vector of strings and nothing else, and every string, whole, a line of the kind asked for.
+    rest="$(sed -E 's/"([^"\\]|\\.)*";?//g; s/vec|[(){},[:space:]]//g' <<<"${answer}")" ||
       fail "could not take the answer in"
-    [[ -z "${rest//$'\n'/}" ]] || fail "the answer is not a list of anchor lines"
+    [[ -z "${rest//$'\n'/}" ]] || fail "the answer is not a list of ${noun} lines"
     status=0
-    found="$(grep -oE "\"${anchor_line}\"" <<<"${answer}")" || status=$?
+    found="$(grep -oE '"([^"\\]|\\.)*"' <<<"${answer}")" || status=$?
     # 1 is a page with no lines, the end of the list. Anything above it is a failure.
     ((status != 1)) || break
     ((status == 0)) || fail "could not take the answer in"
+    status=0
+    grep -qvxE "\"${wanted}\"" <<<"${found}" || status=$?
+    ((status == 1)) || fail "the answer is not a list of ${noun} lines"
     tr -d '"' <<<"${found}" >>"${work}/lines" || fail "could not take the answer in"
     count="$(wc -l <<<"${found}")" || fail "could not take the answer in"
     ((start += count))
@@ -121,7 +144,7 @@ read_anchors() {
   partial="$(mktemp -- "${out}.XXXXXX")" || fail "could not write ${out}"
   cat -- "${work}/lines" >"${partial}" || fail "could not write ${out}"
   mv -f -- "${partial}" "${out}" || fail "could not write ${out}"
-  echo "read ${start} anchor lines from ${canister}"
+  echo "read $(wc -l <"${out}") ${noun} lines from ${canister}"
 }
 
 work="$(mktemp -d)" || fail "could not make a directory to work in"
@@ -130,16 +153,16 @@ trap 'rm -rf -- "${work}"; [[ -z "${partial}" ]] || rm -f -- "${partial}"' EXIT
 
 case "${1:-}" in
   write)
-    [[ $# -eq 9 ]] || fail "write takes a URL, a root key, a canister, its module hash, an identity, a ledger id, a count and a head"
+    [[ $# -eq 9 ]] || fail "write takes a URL, a root key, a canister, its module hash, an identity, and a ledger id, count and head, or grant|revoke, authority and deploy"
     network "$2" "$3"
     canister_id "$4"
     write_anchor "${@:5}"
     ;;
   read)
-    [[ $# -eq 6 ]] || fail "read takes a URL, a root key, a canister, its module hash and a file for the anchors"
+    [[ $# -eq 6 ]] || fail "read takes a URL, a root key, a canister, its module hash and a file for the ${noun}s"
     network "$2" "$3"
     canister_id "$4"
     read_anchors "$5" "$6"
     ;;
-  *) fail "usage: anchor-icp.sh write|read <url> <root-key> <canister> ..." ;;
+  *) fail "usage: anchor-icp.sh [--statements] write|read <url> <root-key> <canister> ..." ;;
 esac

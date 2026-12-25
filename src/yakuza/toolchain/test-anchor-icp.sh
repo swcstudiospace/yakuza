@@ -1,20 +1,22 @@
 #!/usr/bin/env bash
-# Checks the anchor canister and anchor-icp.sh against a network on this machine: PocketIC, which
+# Checks the anchor canister and anchor-icp.sh, with anchors and with statements, against a network on this machine: PocketIC, which
 # icp-cli runs. It has its own identities and settings, and touches none of the user's.
 #
-# Usage: test-anchor-icp.sh <anchor_verify> <canister wasm>
+# Usage: test-anchor-icp.sh <anchor_verify> <admission_verify> <canister wasm>
 #
 # Needs icp (ICP_BIN names it otherwise), jq and python3. ICP_LAUNCHER_VERSION pins the network
 # launcher that icp-cli downloads and runs.
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: $0 <anchor_verify> <canister-wasm>" >&2
+if [[ $# -ne 3 ]]; then
+  echo "usage: $0 <anchor_verify> <admission_verify> <canister-wasm>" >&2
   exit 2
 fi
 ANCHOR_VERIFY="$(realpath "$1")"
 export ANCHOR_VERIFY
-wasm="$(realpath "$2")"
+ADMISSION_VERIFY="$(realpath "$2")"
+export ADMISSION_VERIFY
+wasm="$(realpath "$3")"
 anchor="$(realpath "$(dirname "$0")/../anchor_icp/anchor-icp.sh")"
 icp="$(command -v "${ICP_BIN:-icp}")" || { echo "icp is not installed" >&2; exit 2; }
 export ICP_BIN="${icp}"
@@ -89,7 +91,7 @@ line() {
 
 "${icp}" settings telemetry false >/dev/null
 "${icp}" settings update-check false >/dev/null 2>&1 || true
-for name in anchoring stranger; do
+for name in anchoring stranger owner; do
   # The seed phrase it prints is of a key that lives only as long as this test.
   "${icp}" identity new "${name}" --storage plaintext >/dev/null 2>&1
 done
@@ -110,7 +112,7 @@ cd "${work}"
 
 on() { "${icp}" "$@" --network "${url}" --root-key "${root}" --identity anchoring; }
 canister="$(on canister create --detached --quiet)"
-on canister install "${canister}" --wasm "${wasm}" --args "(principal \"${writer}\")" >/dev/null
+on canister install "${canister}" --wasm "${wasm}" --args "(principal \"${writer}\", false)" >/dev/null
 module="$(sha256sum "${wasm}" | cut -d' ' -f1)"
 
 write() { "${anchor}" write "${url}" "${root}" "${canister}" "${module}" "$@"; }
@@ -124,7 +126,7 @@ said "a canister with a controller is not read" "has a controller"
 expect 2 "nor written to" write anchoring "${id}" 3 "$(head_at ledger 3)"
 said "nor written to" "has a controller"
 expect 1 "the canister is not upgraded" \
-  on canister install "${canister}" --wasm "${wasm}" --mode upgrade --args "(principal \"${writer}\")"
+  on canister install "${canister}" --wasm "${wasm}" --mode upgrade --args "(principal \"${writer}\", false)"
 said "the canister is not upgraded" "an anchor canister is not upgraded"
 
 on canister settings update "${canister}" --remove-controller "${writer}" --force >/dev/null
@@ -141,14 +143,14 @@ expect 2 "nothing is written to a canister with other code" \
 said "nothing is written to a canister with other code" "does not run the code"
 expect 1 "what is not an anchor is refused by the canister itself" \
   on canister call "${canister}" anchor '("not an anchor")'
-said "what is not an anchor is refused by the canister itself" "that is not an anchor line"
+said "what is not an anchor is refused by the canister itself" "that is not a line this list takes"
 
 expect 0 "with no controller the anchors are read" read_into anchors
 cat out.log
 printf '%s\n' "$(line 3 "$(head_at ledger 3)")" "$(line 5 "$(head_at ledger 5)")" >expected
 same "exactly what the anchoring identity wrote, once each and in order" expected anchors
 expect 1 "no one can reinstall it" \
-  on canister install "${canister}" --wasm "${wasm}" --mode reinstall --args "(principal \"${writer}\")"
+  on canister install "${canister}" --wasm "${wasm}" --mode reinstall --args "(principal \"${writer}\", false)"
 
 # Until both chains are read in one place, a copy stands in for the other.
 cp anchors other
@@ -182,3 +184,61 @@ expect 2 "a URL that only starts like this machine" \
 expect 2 "what is not a canister id is refused" \
   "${anchor}" read "${url}" "${root}" "--help" "${module}" kept
 same "no refused read touched the file" <(echo "as it was") kept
+
+# Grants and revocations, in a canister of their own that only the owner writes.
+owner="$("${icp}" identity principal --identity owner)"
+statements="$(on canister create --detached --quiet)"
+on canister install "${statements}" --wasm "${wasm}" --args "(principal \"${owner}\", true)" >/dev/null
+on canister settings update "${statements}" --remove-controller "${writer}" --force >/dev/null
+authority="$(printf '1a%.0s' {1..32})"
+digest="$(printf '2b%.0s' {1..32})"
+grant="yakuza-grant-v1 ${authority} ${digest}"
+revocation="yakuza-revoke-v1 ${authority} ${digest}"
+
+# state <identity> <grant|revoke>
+state() {
+  "${anchor}" --statements write "${url}" "${root}" "${statements}" "${module}" "$1" \
+    "$2" "${authority}" "${digest}"
+}
+statements_into() {
+  "${anchor}" --statements read "${url}" "${root}" "${statements}" "${module}" "$1"
+}
+admits() {
+  "${ADMISSION_VERIFY}" check "${authority}" "${digest}" "$@"
+}
+
+expect 0 "the owner grants a deploy" state owner grant
+expect 2 "the anchoring identity states nothing" state anchoring revoke
+said "the anchoring identity states nothing" "could not confirm that the statement was written"
+expect 0 "the statements are read" statements_into granted
+same "exactly the grant" <(echo "${grant}") granted
+# Until both chains are read in one place, a copy stands in for the other.
+cp granted elsewhere
+expect 0 "the deploy is admitted" admits --solana elsewhere --icp granted
+expect 0 "the owner revokes it" state owner revoke
+expect 0 "the statements are read again" statements_into revoked
+same "the grant and its revocation" <(printf '%s\n' "${grant}" "${revocation}") revoked
+expect 1 "a deploy revoked on ICP alone is refused" admits --solana elsewhere --icp revoked
+
+expect 0 "granting it again is accepted" state owner grant
+expect 0 "the statements are read once more" statements_into again
+same "and nothing was added" revoked again
+expect 1 "so a revoked deploy stays refused" admits --solana elsewhere --icp again
+
+# A canister takes one kind of line, so the anchoring identity cannot put a grant where a host reads.
+expect 2 "the anchor canister takes no statement" \
+  "${anchor}" --statements write "${url}" "${root}" "${canister}" "${module}" anchoring \
+  grant "${authority}" "${digest}"
+expect 2 "a statements canister takes no anchor" \
+  "${anchor}" write "${url}" "${root}" "${statements}" "${module}" owner "${id}" 3 "$(head_at ledger 3)"
+expect 2 "an anchor canister is not read for statements" \
+  "${anchor}" --statements read "${url}" "${root}" "${canister}" "${module}" kept
+said "an anchor canister is not read for statements" "not a list of statement lines"
+expect 2 "nor a statements canister for anchors" \
+  "${anchor}" read "${url}" "${root}" "${statements}" "${module}" kept
+said "nor a statements canister for anchors" "not a list of anchor lines"
+expect 1 "what is not a statement is refused by the canister itself" \
+  "${icp}" canister call "${statements}" anchor "(\"yakuza-grant-v1 ${authority}\")" \
+  --network "${url}" --root-key "${root}" --identity owner
+said "what is not a statement is refused by the canister itself" \
+  "that is not a line this list takes"
