@@ -1,5 +1,14 @@
 # Kata Containers Agent Guide
 
+> **Yakuza fork.** This repository is Yakuza, a fork of Kata Containers; see
+> [`YAKUZA.md`](YAKUZA.md). CI differs from what the rest of this file says:
+> upstream's `static-checks`, `commit-message-check` and gatekeeper workflows
+> are removed, so nothing here runs `make static-checks`. The required job is
+> `Yakuza CI` (`.github/workflows/yakuza-ci.yml`): the upstream build checks,
+> govulncheck, the agent tests with `YAKUZA_VERDICT=yes` (without and with root),
+> `ci/check_agent_policy_coverage.sh`, the protocol bindings diff
+> (`make -C src/agent generate-protocols`) and the Rattle build and proofs.
+
 This file tells an AI coding agent how to work in this repository: what the
 tree contains, which checks to run before proposing a change, how commits must
 be formatted, and which mistakes are made over and over again here.
