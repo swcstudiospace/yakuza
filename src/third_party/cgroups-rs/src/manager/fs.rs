@@ -239,21 +239,14 @@ impl FsManager {
     fn set_memory_v2(&self, linux_memory: &LinuxMemory) -> Result<()> {
         let controller: &MemController = self.controller()?;
 
-        if linux_memory.reservation().is_none()
-            && linux_memory.limit().is_none()
-            && linux_memory.swap().is_none()
-        {
-            return Ok(());
-        }
-
+        // 0 means unset and -1 means unlimited.
         let mem_limit = linux_memory.limit().unwrap_or(0);
         let memswap_limit = linux_memory.swap().unwrap_or(0);
-
-        // Check memory usage
-        if mem_limit <= 0 && memswap_limit <= 0 {
+        if mem_limit == 0 && memswap_limit == 0 && linux_memory.reservation().is_none() {
             return Ok(());
         }
 
+        // Check memory usage
         let memory_stat = controller.memory_stat();
         let usage_actual = memory_stat.usage_in_bytes;
 
@@ -267,8 +260,12 @@ impl FsManager {
             return Err(Error::InvalidLinuxResource);
         }
 
-        let swap_limit = conv::memory_swap_to_cgroup_v2(memswap_limit, mem_limit)?;
-        controller.set_memswap_limit(swap_limit)?;
+        // A reservation on its own leaves the limits as they are. A memory
+        // limit without a swap limit allows no swap.
+        if mem_limit != 0 || memswap_limit != 0 {
+            let swap_limit = conv::memory_swap_to_cgroup_v2(memswap_limit, mem_limit)?;
+            controller.set_memswap_limit(swap_limit)?;
+        }
 
         if mem_limit != 0 {
             controller.set_limit(mem_limit)?;
@@ -749,10 +746,8 @@ impl Manager for FsManager {
     }
 
     fn pids(&self) -> Result<Vec<CgroupPid>> {
-        Ok(self
-            .controller::<MemController>()
-            .map_err(Error::Cgroupfs)?
-            .tasks())
+        // Not from one controller: any of them may be disabled.
+        Ok(self.cgroup.tasks())
     }
 
     fn freeze(&self, state: FreezerState) -> Result<()> {

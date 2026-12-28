@@ -64,7 +64,7 @@ impl SystemdClient<'_> {
             if prop.0 == PIDS {
                 // If PIDS is already set, we append the new pid to the existing list.
                 if let Value::Array(arr) = &mut prop.1 {
-                    arr.append(pid.pid.into())
+                    arr.append((pid.pid as u32).into())
                         .map_err(|_| Error::InvalidProperties)?;
                     return Ok(());
                 }
@@ -523,6 +523,16 @@ pub mod tests {
         let props = vec![(PIDS, Value::Array(vec![std::process::id()].into()))];
         let client = SystemdClient::new("job-success.scope", props).unwrap();
         client.start().unwrap();
+    }
+
+    #[test]
+    fn test_add_pid_prop_appends() {
+        let mut client = SystemdClient::new("pids.scope", vec![]).unwrap();
+        client.add_pid_prop(CgroupPid::from(1u64)).unwrap();
+        client.add_pid_prop(CgroupPid::from(2u64)).unwrap();
+
+        assert_eq!(client.props.len(), 1);
+        assert_eq!(client.props[0].1, Value::Array(vec![1u32, 2].into()));
     }
 
     #[test]
