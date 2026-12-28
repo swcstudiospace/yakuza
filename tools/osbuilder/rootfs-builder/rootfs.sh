@@ -455,7 +455,11 @@ check_env_variables()
 	if [[ "${YAKUZA_ADMISSION}" == "yes" ]]; then
 		[[ "${YAKUZA_VERDICT}" == "yes" ]] || die "YAKUZA_ADMISSION needs YAKUZA_VERDICT=yes"
 		[[ -f "${YAKUZA_OWNER}" ]] || die "YAKUZA_ADMISSION needs YAKUZA_OWNER, the path to the owner file"
-		[[ "$(cat "${YAKUZA_OWNER}")" =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$ ]] ||
+		# The agent takes one line and at most one newline after it, so the image gets no other.
+		local owner_text
+		# The "x" keeps the newlines that a command substitution would drop.
+		owner_text="$(cat "${YAKUZA_OWNER}" && echo x)" || die "could not read ${YAKUZA_OWNER}"
+		[[ "${owner_text%x}" =~ ^[0-9a-f]{64}\ [0-9a-f]{64}$'\n'?$ ]] ||
 			die "${YAKUZA_OWNER} is not one line of an authority and a public key"
 	fi
 
