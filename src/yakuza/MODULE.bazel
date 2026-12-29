@@ -11,6 +11,10 @@ local_path_override(
 bazel_dep(name = "rules_rust", version = "0.74.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 
+# ffi_shim loads @rules_cc//cc:defs.bzl for its C library; the version matches
+# the one Rattle's own MODULE.bazel pins, so the graph resolves a single copy.
+bazel_dep(name = "rules_cc", version = "0.2.18")
+
 # rules_rust reads only the root module's settings, so this repeats the compiler that Rattle's
 # own MODULE.bazel picks for AnTT, at the pinned commit.
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")

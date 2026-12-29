@@ -12,7 +12,7 @@ set -euo pipefail
 
 bazelrc=()
 if [[ -f user.bazelrc ]]; then
-  bazelrc=(--bazelrc="$PWD/user.bazelrc")
+  bazelrc=(--bazelrc="${PWD}/user.bazelrc")
 fi
 
 log="$(mktemp)"
