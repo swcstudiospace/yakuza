@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 # The proved carrier of the layer's axioms. Its verdict lists every
 # foreign contract it assumes in ffi_probe.verdict.axioms, which
@@ -15,11 +15,5 @@ rattle_binary(
     ],
 )
 
-rattle_test(
-    name = "ffi_probe_test",
-    # The crate graph below this test harness calls foreign code (ffi_shim),
-    # so the harness program declares cc_deps = [] (as the binaries do).
-    cc_deps = [],
-    crate = ":ffi_probe",
-    proved = False,
-)
+# No rattle_test here: this crate has no #[test] functions. It is run
+# directly as a program by toolchain/test-ffi.sh in CI (plan §5.2).
