@@ -6,3 +6,12 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto
 
 pub ruleset default_tactic = (auto)
+
+-- spawn_path_valid, returns goal (ffi/src/lib.rt:247): in the branch that
+-- reaches the final return, the path is known non-empty and at most 4096
+-- bytes, so the spec's cond takes its true branch and its get_or at the
+-- last index is the element the code compares against zero.
+from Rattle.ffi.crate.needs use spawn_path_valid-returns-goal
+pub spawn_path_valid-returns {𝓁} : spawn_path_valid-returns-goal {𝓁}
+spawn_path_valid-returns known = grind_qf
+  unfolding spawn_path_ok
