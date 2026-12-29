@@ -16,6 +16,9 @@ rattle_binary(
 
 rattle_test(
     name = "ffi_selftest_test",
+    # The crate graph below this test harness calls foreign code (ffi_shim),
+    # so the harness program declares cc_deps = [] (as the binaries do).
+    cc_deps = [],
     crate = ":ffi_selftest",
     proved = False,
 )
