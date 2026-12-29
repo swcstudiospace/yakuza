@@ -13,5 +13,5 @@ pub ruleset default_tactic = (auto)
 -- bytes, so the spec's cond takes its true branch and its get_or at the
 -- last index is the element the code compares against zero.
 pub spawn_path_valid-returns {𝓁} : spawn_path_valid-returns-goal {𝓁}
+unfolding spawn_path_ok
 spawn_path_valid-returns known = grind_qf
-  unfolding spawn_path_ok
