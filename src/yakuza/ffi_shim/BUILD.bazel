@@ -19,5 +19,8 @@ rattle_library(
 rattle_test(
     name = "ffi_shim_test",
     crate = ":ffi_shim",
+    # The crate below the test harness calls foreign code, so the harness
+    # program declares cc_deps = [] (the ffi_probe/ffi_selftest pattern).
+    cc_deps = [],
     proved = False,
 )
