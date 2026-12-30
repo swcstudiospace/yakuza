@@ -2646,7 +2646,9 @@ fn round_two_findings()
 }
 
 #[test]
-fn ids_that_name_one_directory_are_accepted() {
+fn ids_that_name_one_directory_are_accepted()
+    panics_only_if { ⊤ }
+{
     assert!(valid_id(b"sandbox-1"));
     assert!(valid_id(b"a"));
     assert!(valid_id(b"k8s.io_pod-9f"));
@@ -2654,7 +2656,9 @@ fn ids_that_name_one_directory_are_accepted() {
 }
 
 #[test]
-fn ids_that_could_leave_the_state_root_are_refused() {
+fn ids_that_could_leave_the_state_root_are_refused()
+    panics_only_if { ⊤ }
+{
     assert!(!valid_id(b""));
     assert!(!valid_id(b"."));
     assert!(!valid_id(b".."));
