@@ -148,8 +148,8 @@ fn run() -> u32 {
                     "the runner refuses the namespace operation, decoded losslessly",
                 );
             }
-            other => {
-                println!("# confine-and-exec flags 25 decoded as {:?} (raw {})", other, raw);
+            _other => {
+                println!("# confine-and-exec flags 25 returned raw errno {}", raw);
                 cases.check("confine-and-exec in a user+mount namespace exits 0", false);
             }
         }
@@ -178,7 +178,7 @@ fn run() -> u32 {
         }
         let raw = ffi_shim::yakuza_ffi_munmap(4096, 4096);
         if !matches!(ffi::decode_errno(raw), ffi::Errno::Invalid) {
-            println!("# munmap(4096, 4096) decoded as {:?} (raw {})", ffi::decode_errno(raw), raw);
+            println!("# munmap(4096, 4096) returned raw errno {}", raw);
         }
         cases.check(
             "munmap of an unmapped address is a named error",
@@ -193,7 +193,7 @@ fn run() -> u32 {
         let raw = ffi_shim::yakuza_ffi_mmap_file(file.as_raw_fd(), 0, 4096, 1, &mut addr);
         let ok = is_success(raw) && addr != 0;
         if !ok {
-            println!("# mmap_file fd {} decoded as {:?} (raw {})", file.as_raw_fd(), ffi::decode_errno(raw), raw);
+            println!("# mmap_file fd {} returned raw errno {}", file.as_raw_fd(), raw);
         }
         cases.check("mmap of a file succeeds", ok);
         if ok {
