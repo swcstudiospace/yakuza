@@ -266,10 +266,14 @@ fn inherited_listener_fd(raw: &str) -> Option<i32> {
 fn write_state(dir: &str, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let staged = format!("{}/state.json.tmp", dir);
+    // Always a new file: a leftover or a symlink at the staged name is
+    // removed, never followed, and the mode applies to what is written.
+    if std::fs::symlink_metadata(&staged).is_ok() {
+        std::fs::remove_file(&staged)?;
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&staged)?;
     file.write_all(bytes)?;
