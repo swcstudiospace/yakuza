@@ -1909,19 +1909,20 @@ fn find_after(bytes: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Skips JSON whitespace from an index.
-fn json_skip_ws(bytes: &[u8], at: usize) -> usize {
-    let mut at = at;
-    for _ in 0..bytes.len() {
-        if at < bytes.len() && (bytes[at] == 32 || bytes[at] == 9 || bytes[at] == 10 || bytes[at] == 13) {
-            at += 1;
+/// The index of the first byte at or after `at` that is not JSON
+/// whitespace (space, tab, LF, CR).
+pub fn json_skip_ws(bytes: &[u8], at: usize) -> usize {
+    for i in at..bytes.len() {
+        let byte = bytes[i];
+        if !(byte == 32 || byte == 9 || byte == 10 || byte == 13) {
+            return i;
         }
     }
-    at
+    if at < bytes.len() { bytes.len() } else { at }
 }
 
 /// The four hex digits at `at`, as a number.
-fn json_hex4(bytes: &[u8], at: usize) -> Option<u64> {
+pub fn json_hex4(bytes: &[u8], at: usize) -> Option<u64> {
     if bytes.len() < 4 || at > bytes.len() - 4 {
         return None;
     }

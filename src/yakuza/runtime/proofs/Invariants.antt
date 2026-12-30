@@ -1,0 +1,18 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.runtime.crate.given as given
+from Prim.Native.Nat use ◌+◌, ◌*◌
+
+-- A value opens an object or array with the same fuel, and each of those reads its values with
+-- one less, so twice the fuel orders every call in the cycle.
+abbrev pub json_value-size {𝓁} : given.json_value-size-type {𝓁}
+json_value-size bytes at fuel = 2 * fuel + 1
+
+abbrev pub json_object_end-size {𝓁} : given.json_object_end-size-type {𝓁}
+json_object_end-size bytes at fuel = 2 * fuel
+
+abbrev pub json_array_end-size {𝓁} : given.json_array_end-size-type {𝓁}
+json_array_end-size bytes at fuel = 2 * fuel
