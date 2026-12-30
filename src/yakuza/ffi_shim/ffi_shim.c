@@ -399,6 +399,14 @@ uint32_t yakuza_ffi_wait(int32_t pidfd, uint8_t *out_status, size_t out_len) {
 // close: the one listed close for every handle the layer hands out.
 // The foreign side closes only descriptors it was told to close; a
 // lent descriptor is never closed here (§2.3).
+// signal by handle: pidfd_send_signal, never kill(2) on a number.
+uint32_t yakuza_ffi_pidfd_signal(int32_t pidfd, uint32_t signal) {
+  if (syscall(SYS_pidfd_send_signal, pidfd, (int)signal, NULL, 0) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
 uint32_t yakuza_ffi_close(int32_t fd) {
   if (close(fd) != 0) {
     return current_errno();
