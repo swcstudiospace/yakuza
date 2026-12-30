@@ -1,0 +1,37 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the runtime core promises. This file and the contracts in src/ are the claim; proofs/
+-- only shows that the code meets it. The contracts cover the parts whose statement is the
+-- contract itself: the error mapping of phase-17-plan §3.3 (shared with the shim core, so a
+-- refusal crosses the wire with one code whichever core names it) and the admission rider's
+-- freshness bound (inventory §8: a statement older than 300 seconds counts for nothing). The
+-- lifecycle machine, the gate's decision table and the persistence codec carry the core's
+-- totality (no input traps) and are pinned by the crate's tests, in the shape the ledger
+-- crate set: a proved crate need not contract every function.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb
+from std.Bool use Bool
+from Rattle.runtime.types use AdmissionRefused, AdmissionUntrusted, AlreadyExists, ContainerNotFound, Error, HandlerNotServed, Malformed, ProcessAlreadyTerminated, ProcessNotFound, SandboxNotFound, Unsupported, WrongState
+
+-- The §3.3 table, as the shim core states it: a missing container or process (and, of the
+-- same class, a missing sandbox) crosses as NOT_FOUND, 5; every other named error — the
+-- runtime core's own kinds included — crosses as the generic UNKNOWN, 2, with its name
+-- carried in the message.
+abbrev pub status_code : Error → ℕ
+status_code ContainerNotFound = 5
+status_code ProcessNotFound = 5
+status_code ProcessAlreadyTerminated = 5
+status_code SandboxNotFound = 5
+status_code AlreadyExists = 2
+status_code WrongState = 2
+status_code Malformed = 2
+status_code Unsupported = 2
+status_code HandlerNotServed = 2
+status_code AdmissionRefused = 2
+status_code AdmissionUntrusted = 2
+
+-- A statement is fresh at exactly the bound and stale past it: fresh means younger than
+-- 301 seconds, the spec form of the code's `age <= 300`.
+abbrev pub statement_fresh : ℕ → Bool
+statement_fresh age = ltb age 301
