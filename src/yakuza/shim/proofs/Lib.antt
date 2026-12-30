@@ -4,5 +4,15 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.shim.specs.Lib use bytes_eq, put_varint, status_code
+from Rattle.shim.types use AlreadyExists, ContainerNotFound, Malformed, ProcessNotFound, SandboxNotFound
 
 pub ruleset default_tactic = (auto)
+
+pub proof status_code_container_not_found : status_code ContainerNotFound = 5 := by auto
+pub proof status_code_process_not_found : status_code ProcessNotFound = 5 := by auto
+pub proof status_code_sandbox_not_found : status_code SandboxNotFound = 5 := by auto
+pub proof status_code_already_exists : status_code AlreadyExists = 2 := by auto
+pub proof status_code_malformed : status_code Malformed = 2 := by auto
+pub proof bytes_eq_nil : bytes_eq [] [] = true := by auto
+pub proof put_varint_zero : put_varint [] 0 = [0] := by auto

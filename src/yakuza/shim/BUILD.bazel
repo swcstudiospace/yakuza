@@ -9,5 +9,5 @@ rattle_library(
 rattle_test(
     name = "shim_test",
     crate = ":shim",
-    proved = False,
+    proved = True,
 )

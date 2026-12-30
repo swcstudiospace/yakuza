@@ -223,9 +223,10 @@ pub fn parser_feed(parser: Parser, byte: u8) -> Parser {
                 state: Wire::Tag(next, count + 1),
             },
             Some((tag, true)) => {
-                let number = (tag / 8) as u32;
+                let number64 = tag / 8;
+                let number = number64 as u32;
                 let wire = tag % 8;
-                if number == 0 {
+                if number64 == 0 || number64 > 536870911 {
                     Parser {
                         fields: parser.fields,
                         state: Wire::Bad,
@@ -968,19 +969,28 @@ fn task_create(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
         Some(bundle) => bundle,
         None => Vec::new(),
     };
-    let terminal = match field_varint(&fields, 4) {
+    // Field 4 is the nested TaskIO message: stdin 1, stdout 2,
+    // stderr 3, terminal 4.
+    let io_fields = match field_bytes(&fields, 4) {
+        Some(io_bytes) => match parse_fields(&io_bytes) {
+            Some(io_fields) => io_fields,
+            None => return refused(machine, Error::Malformed),
+        },
+        None => Vec::new(),
+    };
+    let terminal = match field_varint(&io_fields, 4) {
         Some(value) => value != 0,
         None => false,
     };
-    let stdin = match field_bytes(&fields, 5) {
+    let stdin = match field_bytes(&io_fields, 1) {
         Some(path) => path,
         None => Vec::new(),
     };
-    let stdout = match field_bytes(&fields, 6) {
+    let stdout = match field_bytes(&io_fields, 2) {
         Some(path) => path,
         None => Vec::new(),
     };
-    let stderr = match field_bytes(&fields, 7) {
+    let stderr = match field_bytes(&io_fields, 3) {
         Some(path) => path,
         None => Vec::new(),
     };
@@ -1262,6 +1272,9 @@ fn task_exec(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
         Some(index) => index,
         None => return refused(machine, Error::ContainerNotFound),
     };
+    if exec_id.is_empty() {
+        return refused(machine, Error::Malformed);
+    }
     if machine.containers[index].state != STATUS_RUNNING {
         return refused(machine, Error::WrongState);
     }
@@ -1729,7 +1742,7 @@ pub fn mgmt_route(method: &[u8], path: &[u8]) -> Mgmt {
             return Mgmt::Iptables(true, true);
         }
     }
-    if bytes_eq(method, b"GET") && path_starts(path, b"/direct-volume/stats") {
+    if bytes_eq(method, b"GET") && (bytes_eq(path, b"/direct-volume/stats") || path_starts(path, b"/direct-volume/stats?")) {
         return Mgmt::VolumeStats;
     }
     if bytes_eq(method, b"POST") && bytes_eq(path, b"/direct-volume/resize") {
@@ -1921,6 +1934,9 @@ pub fn json_u64(bytes: &[u8], key: &[u8]) -> Option<u64> {
     let mut active = true;
     for _ in 0..bytes.len() {
         if active && at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
+            if value > 1844674407370955161 {
+                return None;
+            }
             value = (value * 10) + ((bytes[at] - 48) as u64);
             digits += 1;
             at += 1;
@@ -1979,7 +1995,13 @@ pub fn plan_delete(state_json: &[u8], now_secs: u64, now_nanos: u32) -> DeletePl
         None => Vec::new(),
     };
     let pid = match json_u64(state_json, b"pid") {
-        Some(value) => value as u32,
+        Some(value) => {
+            if value > 4294967295 {
+                0
+            } else {
+                value as u32
+            }
+        }
         None => 0,
     };
     // DeleteResponse: pid 1, exit_status 2, exited_at 3.
@@ -2043,6 +2065,8 @@ fn wire_round_trip() {
     assert!(parse_fields(&[0]).is_none());
     assert!(parse_fields(&[3]).is_none());
     assert!(parse_fields(&[255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]).is_none());
+    // Field numbers above the protobuf maximum (2^29 - 1) refuse.
+    assert!(parse_fields(&[130, 128, 128, 128, 128, 16, 0]).is_none());
 }
 
 #[test]
@@ -2242,6 +2266,8 @@ fn management_routes_are_the_inventory_table() {
     assert!(matches!(mgmt_route(b"GET", b"/metrics"), Mgmt::Metrics));
     assert!(matches!(mgmt_route(b"PUT", b"/policy"), Mgmt::PutPolicy));
     assert!(matches!(mgmt_route(b"DELETE", b"/metrics"), Mgmt::Unknown));
+    assert!(matches!(mgmt_route(b"GET", b"/direct-volume/statsXYZ"), Mgmt::Unknown));
+    assert!(matches!(mgmt_route(b"GET", b"/direct-volume/stats"), Mgmt::VolumeStats));
     let head = b"GET /metrics HTTP/1.1\r\nHost: a\r\n\r\n{}";
     let (method, path, body_at) = parse_http_head(head).unwrap();
     assert!(bytes_eq(&method, b"GET"));
@@ -2264,6 +2290,43 @@ fn delete_plans_from_the_kept_format() {
     assert!(field_varint(&fields, 2) == Some(137));
     let empty = plan_delete(&[], 3000, 0);
     assert!(!empty.found);
+    assert!(json_u64(b"{\"pid\":99999999999999999999}", b"pid").is_none());
+    let overflow = plan_delete(b"{\"sandbox_type\":\"x\",\"pid\":4294967296}", 3000, 0);
+    let overflow_fields = parse_fields(&overflow.response).unwrap();
+    assert!(field_varint(&overflow_fields, 1) == Some(0));
+}
+
+#[test]
+fn create_decodes_nested_task_io_and_exec_refuses_empty_id() {
+    let facts = Facts {
+        now_secs: 2000,
+        now_nanos: 0,
+        fresh_pid: 5002,
+    };
+    let machine = running_machine();
+    let mut io = Vec::new();
+    io = put_bytes_field(io, 1, b"/in");
+    io = put_bytes_field(io, 2, b"/out");
+    io = put_bytes_field(io, 3, b"/err");
+    io = put_varint_field(io, 4, 1);
+    let mut create = Vec::new();
+    create = put_bytes_field(create, 1, b"container-1");
+    create = put_bytes_field(create, 2, b"/bundle");
+    create = put_bytes_field(create, 4, &io);
+    let outcome = dispatch(machine.clone(), task_request(b"Create", create), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    let container = &outcome.machine.containers[0];
+    assert!(bytes_eq(&container.stdin, b"/in"));
+    assert!(bytes_eq(&container.stdout, b"/out"));
+    assert!(bytes_eq(&container.stderr, b"/err"));
+    assert!(container.terminal);
+    let mut start = Vec::new();
+    start = put_bytes_field(start, 1, b"container-1");
+    let outcome = dispatch(outcome.machine, task_request(b"Start", start), facts);
+    let mut exec = Vec::new();
+    exec = put_bytes_field(exec, 1, b"container-1");
+    let outcome = dispatch(outcome.machine, task_request(b"Exec", exec), facts);
+    assert!(matches!(outcome.reply, Reply::Refused(_, _)));
 }
 
 #[test]
@@ -2295,6 +2358,8 @@ fn decoder_fuzz_is_total() {
         let _ = parse_header(&bytes);
         let _ = parse_http_head(&bytes);
         let _ = json_string(&bytes, b"sandbox_type");
+        let _ = json_u64(&bytes, b"pid");
+        let _ = plan_delete(&bytes, 4000, 0);
         if let Some(request) = decode_request(&bytes) {
             let _ = dispatch(machine.clone(), request, facts);
         }
