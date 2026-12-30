@@ -1961,7 +1961,9 @@ fn has_persist_remove(outcome: &Outcome) -> bool {
 }
 
 #[test]
-fn error_codes_match_the_shared_table() {
+fn error_codes_match_the_shared_table()
+    panics_only_if { ⊤ }
+{
     assert!(status_code(Error::ContainerNotFound) == shim::CODE_NOT_FOUND);
     assert!(status_code(Error::ProcessNotFound) == shim::CODE_NOT_FOUND);
     assert!(status_code(Error::ProcessAlreadyTerminated) == shim::CODE_NOT_FOUND);
@@ -1980,7 +1982,9 @@ fn error_codes_match_the_shared_table() {
 }
 
 #[test]
-fn handler_selection_and_instance_lifecycle() {
+fn handler_selection_and_instance_lifecycle()
+    panics_only_if { ⊤ }
+{
     assert!(matches!(handler_of(b"virt_container"), Handler::Virt));
     assert!(matches!(handler_of(b"linux_container"), Handler::Linux));
     assert!(matches!(handler_of(b"wasm_container"), Handler::Wasm));
@@ -2019,7 +2023,9 @@ fn handler_selection_and_instance_lifecycle() {
 }
 
 #[test]
-fn lifecycle_and_the_named_refusals() {
+fn lifecycle_and_the_named_refusals()
+    panics_only_if { ⊤ }
+{
     let outcome = create_sandbox(
         runtime_new(),
         b"virt_container",
@@ -2102,7 +2108,9 @@ fn lifecycle_and_the_named_refusals() {
 }
 
 #[test]
-fn the_intercepted_create_path() {
+fn the_intercepted_create_path()
+    panics_only_if { ⊤ }
+{
     // A container created against a created-but-unstarted sandbox
     // starts the sandbox first (§3): netns, bootstrap save, spawn.
     let outcome = create_sandbox(
@@ -2153,7 +2161,9 @@ fn the_intercepted_create_path() {
 }
 
 #[test]
-fn admission_rider_decisions() {
+fn admission_rider_decisions()
+    panics_only_if { ⊤ }
+{
     // The freshness bound itself.
     assert!(statement_fresh(0));
     assert!(statement_fresh(ADMISSION_MAX_AGE_SECS));
@@ -2247,7 +2257,9 @@ fn admission_rider_decisions() {
 }
 
 #[test]
-fn persistence_round_trip_and_refusals() {
+fn persistence_round_trip_and_refusals()
+    panics_only_if { ⊤ }
+{
     // The all-default record, encoded, is the kept format exactly.
     let mut state = persisted_new(b"virt_container");
     state.bootstrap = true;
@@ -2322,7 +2334,9 @@ fn persistence_round_trip_and_refusals() {
 }
 
 #[test]
-fn cleanup_decides_from_the_record() {
+fn cleanup_decides_from_the_record()
+    panics_only_if { ⊤ }
+{
     // keep_abnormal keeps the record whole.
     let mut state = persisted_new(b"virt_container");
     state.keep_abnormal = Some(true);
@@ -2364,7 +2378,9 @@ fn cleanup_decides_from_the_record() {
 }
 
 #[test]
-fn sandbox_stop_and_the_vmm_exit() {
+fn sandbox_stop_and_the_vmm_exit()
+    panics_only_if { ⊤ }
+{
     let outcome = create_sandbox(
         runtime_new(),
         b"virt_container",
@@ -2407,7 +2423,9 @@ fn sandbox_stop_and_the_vmm_exit() {
 }
 
 #[test]
-fn intents_name_their_layer_status() {
+fn intents_name_their_layer_status()
+    panics_only_if { ⊤ }
+{
     // Stop calls for the VMM signal — the intent Phase 16 unit
     // 16-08 files (§14, D2). The decision is complete now; the
     // shell carries it when the layer lists the operation.
