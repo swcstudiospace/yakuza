@@ -241,16 +241,18 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Plans**: 7 (`.planning/phase-17-plan.md`)
 - [ ] 17-01: The replacement inventory made exhaustive from the tree — every Task and Sandbox
   method's path through the manager and handlers to the hypervisor, agent and resource surfaces,
-  the hypervisor-seam decision, the agent-method subset, the persist format and the config
-  defaults — plus the FFI delta filed as Phase 16 units. Docs and data only
+  every management-server operation/message type and outbound event envelope (beyond the 24
+  ttrpc methods), the hypervisor-seam decision, the agent-method subset, the persist format and
+  the config defaults — plus the FFI delta filed as Phase 16 units. Docs and data only
 - [ ] 17-02: The shim: `containerd-shim-kata-v2` as a Rattle process in the plan's §2 shape —
   proved protocol core (ttrpc framing, total protobuf decode, the lifecycle state machine,
   lossless error mapping) behind a thin shell (argv, spawn-daemon start, socket serve, events
   client) — with the protocol fixture leg and the refusal leg green in CI
 - [ ] 17-03: The runtime core: the manager and handlers' decision logic in Rattle (sandbox and
   container lifecycle, the Phase 10 admission rider, persistence), outward calls only through
-  the Phase 16 layer; the baseline's virt handler first, the linux and wasm handlers ported or
-  their deferral recorded
+  the Phase 16 layer; the baseline's virt handler first (the only handler FND-05 exercises),
+  the linux and wasm handlers ported or their deferral recorded and removed from the build
+  by name in 17-06
 - [ ] 17-04: The hypervisor seam: the Rust hypervisor crate behind the plan's §4 socket protocol
   as a helper process (or the absorbed-calls record if 17-01 moves the seam), structurally
   tested; Phase 19's substitution point

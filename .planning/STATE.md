@@ -276,10 +276,12 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   (17-01 verifies, not assumes).
 - The plan answers the Phase 16 plan's shim shape constraint (gap
   G2) explicitly: the shim is a Rattle process spoken to in bytes —
-  argv at exec and requests on its ttrpc socket are data the proved
-  core parses totally, on the `verdictd` precedent — never a library
-  foreign code calls into; the daemon is spawned through the Phase 16
-  layer, never forked from Rattle. The fallback (the whole shim
+  argv at exec, the inherited pre-bound descriptor
+  (`ENV_KATA_RUNTIME_BIND_FD`), and requests on its ttrpc and
+  management sockets are data the proved core parses totally, on the
+  `verdictd` precedent — never a library foreign code calls into; the
+  daemon is spawned through the Phase 16 layer, never forked from
+  Rattle. The fallback (the whole shim
   recorded unproved) is named in the plan as a decision, not a drift.
 - The plan's central scoping decision is the hypervisor seam: the
   Rust `hypervisor` crate stays hosted in a helper process behind a

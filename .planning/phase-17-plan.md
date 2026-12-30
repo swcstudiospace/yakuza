@@ -95,7 +95,14 @@ Crate `runtimes` plus `crates/runtimes/common`:
 - The `RuntimeHandler` trait (`common/src/runtime_handler.rs`: `init`,
   `name`, `new_handler`, `new_instance`, `cleanup`) is implemented by
   three handlers: `virt_container` (the baseline's handler),
-  `linux_container` and `wasm_container`.
+  `linux_container` and `wasm_container`. Only `virt_container` is
+  exercised by the baseline: the FND-05 scope
+  (`configuration-qemu-runtime-rs.toml`, handler
+  `io.containerd.kata.v2`) never reaches the other two, so the Phase 17
+  criterion cannot evidence them. A handler 17-03 defers is therefore
+  not left silently in the tree: 17-06 removes it from the build by
+  name (§5, 17-06), or the criterion would be ticked while its Rust
+  code is still built.
 - `common` also carries the `Sandbox` and `ContainerManager` types and
   the shared types both services translate through.
 - `persist` (`crates/persist`): the on-disk sandbox state Delete and a
@@ -141,9 +148,12 @@ The same shape as the security core and the FFI layer (phase-16-plan
    the verdict core.
 2. **SHIM-SHELL** (Rattle, Rust dialect): the thinnest process around
    the core — argv and flags, the Start/Run/Delete actions, socket
-   listen/accept, the events client, and the outward calls of §4
-   through the Phase 16 layer. No decisions, no policy: like
-   `verdictd`'s shell, only its tests say what it does.
+   listen/accept (ttrpc and management servers, §1.2) including the
+   inherited pre-bound descriptor (`ENV_KATA_RUNTIME_BIND_FD`, §1.1),
+   the events client, and the outward calls of §4 through the Phase 16
+   layer. No decisions, no policy: like `verdictd`'s shell, only its
+   tests say what it does. Management messages are decoded and decided
+   in the proved core (§2), not parsed for policy in the shell.
 3. One Bazel target set per crate under `src/yakuza/`, built and proved
    by the CI `rattle` job. Working names (17-02 settles them): core
    crate `shim`, process crate `shimd`, on the `verdict`/`verdictd`
@@ -160,22 +170,38 @@ code. The shim is called by containerd, so Phase 17 must answer the
 constraint explicitly. The answer:
 
 **The shim is a process, never a library, and containerd's calls arrive
-as data, never as code pointers.** Concretely, containerd reaches the
-shim in exactly three ways, and none of them is a callback:
+as data, never as code pointers.** Concretely, foreign callers reach
+the shim in the ways §1.1–§1.2 inventory, and none of them is a
+callback:
 
 - **argv at exec** — the Start/Delete/Version/Info invocations of §1.1.
   Flags are bytes the shell parses; the Start process's whole contract
   with its caller is a socket address written to stdout.
-- **bytes on the daemon's ttrpc socket** — the §1.2 services. A request
-  is a byte stream the proved core parses totally (§3.1), exactly as the
-  verdict service's frame parser (Phase 5) treats its socket input:
-  being *spoken to* over a socket is I/O, not an FFI callback, and
-  `verdictd` is the standing precedent for a proved Rattle process
-  answering requests this way.
-- **nothing else.** No foreign code ever receives a pointer into Rattle
-  code: no `extern "C" fn`, no callback registration, no `rattle_join`.
-  The events channel is outbound (§1.2). The one-way rule of the Phase
-  16 boundary (§2 of that plan) is preserved intact.
+- **descriptor passing at exec** — the daemon's socket may arrive
+  pre-bound, inherited by the Run daemon across exec via
+  `ENV_KATA_RUNTIME_BIND_FD` (§1.1). The shell receives that already-open
+  descriptor as a handle, never a code pointer: acquiring it is
+  unproved shell mechanics (§1.5 part 2), and every byte read from it is
+  then parsed by the proved core like any other socket input.
+- **bytes on the daemon's ttrpc socket** — the Task and Sandbox
+  services (§1.2). A request is a byte stream the proved core parses
+  totally (§3.1), exactly as the verdict service's frame parser
+  (Phase 5) treats its socket input: being *spoken to* over a socket is
+  I/O, not an FFI callback, and `verdictd` is the standing precedent
+  for a proved Rattle process answering requests this way.
+- **bytes on the management server's socket** — the third inbound
+  surface of §1.2 (`runtimes/src/shim_mgmt`, used by `shim-ctl` and
+  direct management calls). It is foreign-controlled input like the
+  ttrpc services, not an internal detail: its messages get the same
+  proved-core treatment — total framing/decoding in SHIM-PROVED
+  (§3.1) — and 17-01 enumerates every operation and message type.
+  Only if 17-01 finds an operation that cannot meet that treatment is
+  it recorded explicitly as unproved shell, with this plan amended
+  before any build unit starts (below).
+- **nothing else inbound.** No foreign code ever receives a pointer
+  into Rattle code: no `extern "C" fn`, no callback registration, no
+  `rattle_join`. The events channel is outbound (§1.2). The one-way
+  rule of the Phase 16 boundary (§2 of that plan) is preserved intact.
 
 Daemonization follows from G6 (phase-16-plan §7): a forked child may not
 return into Rattle code, so the daemon is never forked from Rattle. The
@@ -185,14 +211,17 @@ then prints the address and exits. Process start is spawn-from-the-shim,
 the same shape the layer already prescribes for container starts.
 
 What is unproved, stated honestly: the shell (§1.5 part 2) — the accept
-loop, the spawn, the descriptor juggling — is Rust-dialect code whose
-behaviour rests on its tests, exactly like `verdictd`'s shell. Every
-decision is delegated to the proved core, so the unproved surface is
-mechanics, not judgement. If 17-01 finds any protocol element that
-genuinely requires a callback — none is known in the tree today; every
-surface in §1.2 is request/response over sockets or argv — that element
-is recorded as unproved in the inventory and this plan is amended before
-any build unit starts, per phase-16-plan §6. The fallback, named here so
+loop, the spawn, the descriptor juggling (including acquiring the
+inherited `ENV_KATA_RUNTIME_BIND_FD` descriptor above) — is Rust-dialect
+code whose behaviour rests on its tests, exactly like `verdictd`'s
+shell. Every decision is delegated to the proved core, so the unproved
+surface is mechanics, not judgement; the management server's messages
+are decided in the core like the ttrpc requests. If 17-01 finds any
+protocol element that genuinely requires a callback — none is known in
+the tree today; every surface in §1.2 is request/response over sockets
+(ttrpc and management), argv, or the inherited bind descriptor — that
+element is recorded as unproved in the inventory and this plan is
+amended before any build unit starts, per phase-16-plan §6. The fallback, named here so
 it can only ever be a decision and never a drift: if the shape fails in
 build, the shim is recorded as unproved as a whole, with the proved core
 reduced to libraries the shell calls, and the phase's criterion is
@@ -202,14 +231,20 @@ re-examined against RW-02 before proceeding.
 
 ### 3.1 Framing and decoding are total byte work
 
-ttrpc framing and protobuf decoding of the §1.2 message set are proved
-byte work in SHIM-PROVED, held to the Phase 5 standard: the decoder
-returns a value or a named refusal for every input, malformed frames
-never trap, and CI fuzzes the decoder over its input space. No protobuf
-library is assumed on the Rattle side; 17-01 inventories the full
-message set (24 methods, the event envelopes, and the shared types they
-carry) and states whether the decoders are hand-written per message or
-generated from the `.proto` files at build time. Generated code, if any,
+Framing and decoding of the §1.2 message set are proved byte work in
+SHIM-PROVED, held to the Phase 5 standard: the decoder returns a value
+or a named refusal for every input, malformed frames never trap, and CI
+fuzzes the decoder over its input space. No protobuf library is assumed
+on the Rattle side; 17-01 inventories the full message set and states
+whether the decoders are hand-written per message or generated from the
+`.proto` files at build time. That set is not sized by the 24 ttrpc
+methods (16 Task + 8 Sandbox, §1.2) alone: it also includes every
+management-server operation and its request/response message types
+(`runtimes/src/shim_mgmt`, §1.2 bullet 4 — 17-01 enumerates them by
+name, since it is not part of the shim protocol proper), every outbound
+event envelope type (§1.2 events, encoded totally rather than decoded),
+and the shared types all of these carry. The decoder work is sized by
+that enumerated total, not by 24. Generated code, if any,
 is build-time output checked like any other source; it is not a runtime
 dependency and it does not widen the axiom set.
 
@@ -335,7 +370,10 @@ that subset is this phase's frozen contract to Phase 18 (§7).
   the hypervisor, agent and resource surfaces; the §4 seam decisions
   taken on that evidence; the message set and decoder strategy (§3.1);
   the persist format decision (§3.4); the config defaults (§3.6); the
-  mgmt surface (§1.2); the metrics/tracing disposition (§1.3); the
+  mgmt surface (§1.2) enumerated exhaustively — every management
+  operation and request/response message type by name, joining the
+  §3.1 message set (not counted in the 24 ttrpc methods), plus every
+  outbound event envelope type; the metrics/tracing disposition (§1.3); the
   FFI delta filed as Phase 16 units. Docs and data only.
 - **17-02 The shim.** The `containerd-shim-kata-v2` binary in the §2
   shape: proved protocol core (framing, total decode, the §3.2 state
@@ -349,9 +387,12 @@ that subset is this phase's frozen contract to Phase 18 (§7).
   logic in the proved core: sandbox and container lifecycle (§3.2),
   the admission rider (§3.5), persistence (§3.4); the shell's outward
   calls only through the Phase 16 layer. The baseline's `virt_container`
-  handler first; `linux_container` and `wasm_container` are ported, or
-  their deferral is recorded in the wave record with the reason — a
-  handler silently dropped is a defect, not a deferral.
+  handler first (§1.3: the only handler FND-05 exercises);
+  `linux_container` and `wasm_container` are ported, or their deferral
+  is recorded in the wave record with the reason **and** they are
+  removed from the build by name in 17-06 — a handler silently dropped
+  is a defect, and a deferred handler left built is not "removed" for
+  the criterion either.
 - **17-04 The hypervisor seam.** The §4 helper process and its socket
   protocol (or the absorbed-calls record, if 17-01 moved the seam),
   structurally tested: the runtime drives a VMM lifecycle against a
@@ -374,15 +415,30 @@ that subset is this phase's frozen contract to Phase 18 (§7).
   boundary as v1 with its FFI-LIST hash. A parity run made before this
   gate opens is recorded against the then-current list hash and
   **re-opens** if the freeze differs (phase-16-plan §6 versioning
-  rule); the criterion is claimed only against v1.
+  rule; §6 there requires re-running parity if the freeze differs).
+  Such a pre-freeze run is provisional/diagnostic only: it is never
+  the criterion evidence and must not be presented as satisfying the
+  criterion. The criterion is claimed only against v1, on a run made
+  after this gate has opened (or re-run after the freeze against the
+  v1 hash, if an earlier run exists).
 - **17-06 Parity execution and Rust removal.** The criterion run: the
   baseline suite run by the harness in the §3.7 substitution, recorded
   per area against the FND-05 record. Then the removal the criterion
-  names: the runtime-rs shim, runtimes and service crates leave the
-  build, and the suite's pass is re-verified against the tree without
-  them — "with the Rust runtime removed" is a tree state, not a figure
-  of speech. The ROADMAP Phase 17 criterion is ticked only on this
-  unit's record.
+  names, enumerated crate by crate and handler by handler in the
+  record: the runtime-rs `shim` (incl. `containerd-shim-kata-v2` and
+  `shim-ctl`), `service`, `runtimes` (incl. `runtimes/common`), and —
+  per §1.3/17-03 — each handler crate (`virt_container`,
+  `linux_container`, `wasm_container`) that was not ported in 17-03
+  leaves the build by name (a deferral removed-from-build, never
+  silently retained); any crate retained by a recorded decision (the
+  `hypervisor` crate behind the §4 seam until Phase 19) is named as a
+  retained exception, not left unexamined. The suite's pass is then
+  re-verified against the tree without them — "with the Rust runtime
+  removed" is a tree state, not a figure of speech. The ROADMAP
+  Phase 17 criterion is ticked only on this unit's record, and only
+  on a record made with Gate B open (boundary v1, 16-06) or re-run
+  after the freeze against that v1 hash — never on a pre-freeze
+  provisional record (Gate B above).
 - **17-07 Evidence write-back and downstream freeze.** STATE.md and
   this plan updated with what the evidence shows; the agent-protocol
   subset (§4), the hypervisor seam protocol (§4) and the persisted
@@ -457,8 +513,10 @@ tree artefacts named in §1; each Phase 16 gap is re-read here only
 where Phase 17 changes its weight.
 
 - **G2 is this phase's gap**, answered in §2: the shim's inbound
-  surfaces are argv and socket bytes, the verdictd shape is the
-  precedent, and the one-way rule survives. The plan's honesty
+  surfaces are argv, the inherited pre-bound descriptor
+  (`ENV_KATA_RUNTIME_BIND_FD`), and socket bytes on both the ttrpc and
+  the management servers, the verdictd shape is the precedent, and the
+  one-way rule survives. The plan's honesty
   obligation is the fallback named in §2 — recorded here again so it
   cannot be lost: an unproved shim is a decision, never a drift.
 - **G6 shapes Start**: spawn-from-the-shim via the layer, never
