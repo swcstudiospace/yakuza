@@ -64,6 +64,40 @@ fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno
     }
 }
 
+/// Signalling through the handle: the live process is found, a bad
+/// signal and a bad descriptor are named errors, SIGKILL ends it, and
+/// the reaped process is gone.
+fn signal_by_pidfd(cases: &mut Cases) {
+    let signal = |pidfd: i32, number: u32| ffi::decode_errno(ffi_shim::yakuza_ffi_pidfd_signal(pidfd, number));
+    cases.check(
+        "a signal through a descriptor that is not open is EBADF",
+        matches!(signal(-1, 9), ffi::Errno::BadFd),
+    );
+    let mut pidfd: i32 = -1;
+    let raw = ffi_shim::yakuza_ffi_spawn(b"/bin/sleep\0", b"30\0\0", &mut pidfd);
+    if !is_success(raw) {
+        cases.check("spawn /bin/sleep", false);
+        return;
+    }
+    cases.check("signal 0 finds the running process", matches!(signal(pidfd, 0), ffi::Errno::Success));
+    cases.check(
+        "a signal number out of range is EINVAL",
+        matches!(signal(pidfd, 4096), ffi::Errno::Invalid),
+    );
+    cases.check("SIGKILL through the pidfd is accepted", matches!(signal(pidfd, 9), ffi::Errno::Success));
+    let mut status: Vec<u8> = vec![0; 8];
+    let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+    cases.check(
+        "the signalled process reports signal 9",
+        is_success(raw) && matches!(ffi::parse_exit(&status), ffi::ExitState::Signalled(9)),
+    );
+    cases.check(
+        "signalling a reaped process is ESRCH",
+        matches!(signal(pidfd, 9), ffi::Errno::NoProcess),
+    );
+    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+}
+
 fn run() -> u32 {
     let mut cases = Cases { n: 0, failures: 0 };
 
@@ -93,6 +127,7 @@ fn run() -> u32 {
         ),
         Err(_) => cases.check("a spawned program holds none of the caller's standard streams", false),
     }
+    signal_by_pidfd(&mut cases);
     {
         let mut pidfd: i32 = -1;
         let raw = ffi_shim::yakuza_ffi_spawn(b"/yakuza-no-such-program\0", b"", &mut pidfd);
