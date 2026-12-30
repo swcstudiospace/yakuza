@@ -249,20 +249,23 @@ fn start(args: &Args) -> i32 {
             return 1;
         }
     };
-    // The spawn layer's argument block: NUL-terminated strings end
-    // to end, the executable first.
+    // The spawn layer's argument block: the arguments after argv[0]
+    // (the layer supplies that from the path), as NUL-terminated
+    // strings end to end. An empty string ends the list, so a flag
+    // with no value is left out.
     let mut block: Vec<u8> = Vec::new();
     let mut push_arg = |text: &str| {
         block.extend_from_slice(text.as_bytes());
         block.push(0);
     };
-    push_arg(&exe);
     push_arg("-namespace");
     push_arg(&args.namespace);
     push_arg("-id");
     push_arg(&args.id);
-    push_arg("-bundle");
-    push_arg(&args.bundle);
+    if !args.bundle.is_empty() {
+        push_arg("-bundle");
+        push_arg(&args.bundle);
+    }
     push_arg("-address");
     push_arg(&address);
     if args.debug {
