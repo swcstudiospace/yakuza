@@ -66,6 +66,13 @@ unsafe extern "C" {
     pub safe fn yakuza_ffi_wait(pidfd: i32, out_status: &mut [u8]) -> u32
         ensures { result < 4096 };
 
+    /// Sends `signal` to the process a pidfd names, and to no other: a
+    /// pid reused after that process ended can't be hit. Zero sends
+    /// nothing and only says whether the process is still there.
+    #[total]
+    pub safe fn yakuza_ffi_pidfd_signal(pidfd: i32, signal: u32) -> u32
+        ensures { result < 4096 };
+
     /// The one listed close for every handle the layer hands out.
     #[total]
     pub safe fn yakuza_ffi_close(fd: i32) -> u32
