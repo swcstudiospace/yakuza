@@ -15,4 +15,4 @@ pub ruleset default_tactic = (auto)
 -- last index is the element the code compares against zero.
 pub spawn_path_valid-returns {𝓁} : spawn_path_valid-returns-goal {𝓁}
 unfolding spawn_path_ok
-spawn_path_valid-returns known = grind_qf
+spawn_path_valid-returns known = grind
