@@ -3,10 +3,11 @@
 - Milestone: v1.0 Foundation. Its code is landed; the phases that follow it in
   ROADMAP.md have landed as code too, and a phase is marked complete there only
   when its own success criteria are evidenced.
-- Current position (2026-12-30): main carries PRs #1 to #38 (PR #35,
+- Current position (2026-12-30): main carries PRs #1 to #39 (PR #35,
   the Phase 16 phase plan; PR #36, the W3-prep write-back; PR #37, unit
-  16-02; PR #38, unit 16-04). The Phase 17 phase plan (W5 plan-first) is
-  in flight as this write-back's own pull request. In place: the repository and merge gates (#1, #6, #14), the
+  16-02; PR #38, unit 16-04; PR #39, the Phase 17 phase plan). Unit
+  17-01 (the Phase 17 replacement inventory) is in flight as this
+  write-back's own pull request. In place: the repository and merge gates (#1, #6, #14), the
   threat model (#2), the verdict core and service (#3), the Rattle proof CI
   on GitHub-hosted runners (#5, #22), the guest agent's verdict gate and
   deny-by-default policy (#7, #9), the gated guest image (#8), the
@@ -294,3 +295,42 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   owner-gated on D-C) and the Phase 16 boundary freeze (16-06).
   Units 17-01 to 17-05 proceed without either; nothing here touches
   W3-exec, the D-C switch, or unit 16-05 parity.
+
+## W5 build: unit 17-01 landed — Phase 17 replacement inventory (2026-12-30, Kata-in-Rattle continuation)
+
+- Unit 17-01 (`.planning/phase-17-inventory.md`, this pull request) makes
+  the Phase 17 plan's §1 exhaustive from the tree at `3b5db68d`: the
+  registration verified against DC-SWITCH (both consumers at the
+  runtime-rs binary; the Go tree is not on the baseline path); every
+  Task (16) and Sandbox (8) method's path through the translation
+  layer, the runtimes manager and the handler traits to the agent,
+  hypervisor-seam and resource surfaces; the management server's full
+  operation set (7 routes, 9 operations, HTTP over a unix socket);
+  the five outbound event envelopes; the message set counted at 57
+  protocol types with the decoder strategy decided (hand-written
+  total decoders in the proved core); the persist format inventoried
+  with the decision to keep it; the config fields and defaults the
+  baseline depends on; the admission rider's full semantics and its
+  three call sites.
+- Decisions taken in the unit: the hypervisor seam default is
+  confirmed (the Rust `hypervisor` crate in a helper process behind a
+  stated socket protocol; the trait's operation set is inventoried as
+  the protocol's input); the agent-protocol subset the runtime can
+  call is fixed at 37 Agent + 2 Health methods (5 protocol methods
+  the client never implements are named); the persist format is kept.
+- Findings recorded against the plan's sketch: the `resource` crate
+  and the `shim-ctl` binary were unnamed in §1 (shim-ctl is a stub,
+  not a management client); the linux/wasm handlers are outside the
+  baseline build's default features, not merely unexercised; the
+  admission rider is feature-gated off in the upstream default set.
+- FFI delta filed as Phase 16 units (inventory §14): 16-07 mount
+  operations for resource management (blocks 17-03), 16-08
+  pidfd_send_signal (blocks 17-03), 16-09 core-scheduling prctl
+  (blocks 17-02's daemon-start fidelity only). No callback-requiring
+  protocol element exists; the Phase 17 plan needs no amendment.
+- Gates: Realm PASS (receipt
+  `yakuza-binding-receipt-2026-12-30-w5build.json`, probe-attributed
+  tool calls 315 → 317); governor advisory PASS, lane
+  `yakuza-kata-rattle-2026-12-29-w5build`. D-C untouched: W3-exec,
+  16-05 and 17-06 remain gated; 17-06 also waits on the 16-06
+  boundary freeze.
