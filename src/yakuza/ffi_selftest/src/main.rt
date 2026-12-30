@@ -176,18 +176,32 @@ fn run() -> u32 {
                 is_success(ffi_shim::yakuza_ffi_munmap(addr, 4096)),
             );
         }
-        let raw = ffi_shim::yakuza_ffi_munmap(4096, 4096);
-        if !matches!(ffi::decode_errno(raw), ffi::Errno::Invalid) {
-            println!("# munmap(4096, 4096) returned raw errno {}", raw);
-        }
+        // The kernel's own semantics: unmapping an aligned range that
+        // happens to hold no mapping succeeds (there is nothing to
+        // unmap); an unaligned address is the EINVAL case.
         cases.check(
-            "munmap of an unmapped address is a named error",
-            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+            "munmap of an unmapped aligned range succeeds",
+            is_success(ffi_shim::yakuza_ffi_munmap(4096, 4096)),
+        );
+        cases.check(
+            "munmap of an unaligned address is a named error",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_munmap(4097, 4096)),
+                ffi::Errno::Invalid
+            ),
         );
     }
     {
         let path = std::env::temp_dir().join(format!("yakuza-ffi-selftest-{}", process::id()));
-        let mut file = fs::File::create(&path).expect("a temporary file for the file mapping");
+        // Read+write: a MAP_SHARED mapping reads through the descriptor,
+        // and a write-only descriptor (File::create) is refused EACCES.
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("a temporary file for the file mapping");
         file.write_all(&[0x42u8; 4096]).expect("the temporary file holds one page");
         let mut addr: usize = 0;
         let raw = ffi_shim::yakuza_ffi_mmap_file(file.as_raw_fd(), 0, 4096, 1, &mut addr);

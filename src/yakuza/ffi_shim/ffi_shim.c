@@ -186,21 +186,27 @@ static void confine_child(int error_pipe, uint32_t flags, char *path_copy,
     }
     int n = snprintf(buf, sizeof(buf), "0 %d 1", (int)uid);
     fd = open("/proc/self/uid_map", O_WRONLY);
-    if (fd < 0 || write(fd, buf, (size_t)n) != n) {
-      err = fd < 0 ? errno : EIO;
-      if (fd >= 0) {
-        close(fd);
-      }
+    if (fd < 0) {
+      err = errno;
+      goto fail;
+    }
+    // The map writes report the kernel's own errno when the write is
+    // refused (a short count keeps EIO): the layer's errors are lossless.
+    if (write(fd, buf, (size_t)n) != n) {
+      err = errno != 0 ? errno : EIO;
+      close(fd);
       goto fail;
     }
     close(fd);
     n = snprintf(buf, sizeof(buf), "0 %d 1", (int)gid);
     fd = open("/proc/self/gid_map", O_WRONLY);
-    if (fd < 0 || write(fd, buf, (size_t)n) != n) {
-      err = fd < 0 ? errno : EIO;
-      if (fd >= 0) {
-        close(fd);
-      }
+    if (fd < 0) {
+      err = errno;
+      goto fail;
+    }
+    if (write(fd, buf, (size_t)n) != n) {
+      err = errno != 0 ? errno : EIO;
+      close(fd);
       goto fail;
     }
     close(fd);
