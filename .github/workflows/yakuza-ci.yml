@@ -134,6 +134,39 @@ jobs:
             ${{ runner.temp }}/anchor/admission_verify
           if-no-files-found: error
           retention-days: 7
+      # Phase 17 (unit 17-02): the shim, installed under the name the
+      # registration points at, for the structural fixture leg below.
+      - run: install -D -m0755 bazel-bin/shimd/shimd "$RUNNER_TEMP/shimd/containerd-shim-kata-v2"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: yakuza-shimd-x86_64
+          path: ${{ runner.temp }}/shimd/containerd-shim-kata-v2
+          if-no-files-found: error
+          retention-days: 7
+
+  # Phase 17 (unit 17-02): the recorded containerd-side conversation,
+  # replayed against the built shim — the protocol-fixture leg of the
+  # plan's section 6. Structural evidence, never parity.
+  shim-structural:
+    name: Shim protocol fixtures
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-shimd-x86_64
+          path: ${{ runner.temp }}/shimd
+      - name: Replay the recorded conversation against the built shim
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/shimd/containerd-shim-kata-v2"
+          src/yakuza/toolchain/test-shim.sh "$RUNNER_TEMP/shimd/containerd-shim-kata-v2"
 
   # Proves ledger segments with Expander and checks that changed ones are refused. Expander is
   # AGPL-3.0 and only ever run as a separate program: it is built here, on a GitHub-hosted runner,
@@ -372,7 +405,7 @@ jobs:
   gate:
     name: Yakuza CI
     needs:
-      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural]
+      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural, shim-structural]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -393,6 +426,7 @@ jobs:
           RUNTIME: ${{ needs.runtime-gate.result }}
           BASELINE: ${{ needs.baseline-dry-run.result }}
           PARITY: ${{ needs.harness-structural.result }}
+          SHIM: ${{ needs.shim-structural.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -413,6 +447,7 @@ jobs:
             [[ "$ANCHOR" == success ]] || fail "The Solana anchor test did not pass: $ANCHOR"
             [[ "$ICP" == success ]] || fail "The ICP anchor test did not pass: $ICP"
             [[ "$EVM" == success ]] || fail "The EXPchain witness test did not pass: $EVM"
+            [[ "$SHIM" == success ]] || fail "The Phase 17 shim protocol fixtures did not pass: $SHIM"
             exit 0
           fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.

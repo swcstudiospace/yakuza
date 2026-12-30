@@ -1,0 +1,2550 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! SHIM-PROVED: the proved protocol and lifecycle core of the Phase 17
+//! shim (`.planning/phase-17-plan.md` §1.5, §2, §3), inventoried in
+//! `.planning/phase-17-inventory.md`.
+//!
+//! Everything containerd says to the shim arrives as data — argv, an
+//! inherited descriptor, bytes on a socket — and everything the core
+//! does with those bytes is here: ttrpc framing, total protobuf
+//! decoding of the §3.1 message set (hand-written decoders, inventory
+//! §13: no protobuf runtime exists on the Rattle side), the §3.2
+//! lifecycle state machine's shim-facing half, §3.3's error mapping,
+//! the management server's route decisions (§2: management messages
+//! are decided in the core, not parsed for policy in the shell), the
+//! persisted-state reading the Delete action plans from (§3.4), and
+//! the encoders for every response and event envelope the daemon
+//! sends.
+//!
+//! The core reads no files, opens no sockets and starts no processes.
+//! Facts it cannot know — the time, a fresh pid, this process's own
+//! pid, the runtime version string — arrive as data (`Facts`, and the
+//! `Machine` the shell builds at startup). A transition the machine
+//! does not list does not happen: it is a named refusal (§3.3), never
+//! a trap and never a silent no-op. Malformed bytes decode to a named
+//! refusal for the same reason (§3.1, the Phase 5 standard).
+
+#![targets("x86_64-linux")]
+#![total]
+
+// ---------------------------------------------------------------------
+// ttrpc framing (inventory §3.1). A frame is a ten-byte header — the
+// payload length, the stream id, the message type and the flags, the
+// numbers most significant byte first — then the payload. The length
+// is capped at the ttrpc maximum, 4 MiB; a larger claim is a refusal,
+// not an allocation.
+
+/// The header's length in bytes.
+pub const HEADER_LEN: usize = 10;
+
+/// The largest payload a frame may carry: the ttrpc maximum.
+pub const MAX_MESSAGE: u32 = 4194304;
+
+/// Message type: a request.
+pub const TYPE_REQUEST: u8 = 1;
+
+/// Message type: a response.
+pub const TYPE_RESPONSE: u8 = 2;
+
+/// Message type: streamed data (the shim answers none of these; the
+/// constant completes the framing table).
+pub const TYPE_DATA: u8 = 3;
+
+/// One frame header.
+#[derive(Clone, Copy)]
+pub struct Header {
+    /// The payload length in bytes.
+    pub length: u32,
+    /// The stream the frame belongs to.
+    pub stream_id: u32,
+    /// The message type (`TYPE_REQUEST`, `TYPE_RESPONSE`, `TYPE_DATA`).
+    pub kind: u8,
+    /// The frame flags.
+    pub flags: u8,
+}
+
+/// Reads one header from the first ten bytes given. `None` when fewer
+/// than ten bytes are given or the length claims more than
+/// `MAX_MESSAGE`: both are refusals the shell answers by closing the
+/// stream, never by trapping.
+pub fn parse_header(bytes: &[u8]) -> Option<Header> {
+    if bytes.len() < HEADER_LEN {
+        return None;
+    }
+    let length = ((bytes[0] as u32) * 16777216)
+        + ((bytes[1] as u32) * 65536)
+        + ((bytes[2] as u32) * 256)
+        + (bytes[3] as u32);
+    if length > MAX_MESSAGE {
+        return None;
+    }
+    let stream_id = ((bytes[4] as u32) * 16777216)
+        + ((bytes[5] as u32) * 65536)
+        + ((bytes[6] as u32) * 256)
+        + (bytes[7] as u32);
+    Some(Header {
+        length,
+        stream_id,
+        kind: bytes[8],
+        flags: bytes[9],
+    })
+}
+
+/// The ten bytes of one header.
+pub fn header_bytes(length: u32, stream_id: u32, kind: u8, flags: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push((length / 16777216) as u8);
+    out.push(((length / 65536) % 256) as u8);
+    out.push(((length / 256) % 256) as u8);
+    out.push((length % 256) as u8);
+    out.push((stream_id / 16777216) as u8);
+    out.push(((stream_id / 65536) % 256) as u8);
+    out.push(((stream_id / 256) % 256) as u8);
+    out.push((stream_id % 256) as u8);
+    out.push(kind);
+    out.push(flags);
+    out
+}
+
+// ---------------------------------------------------------------------
+// The protobuf wire format (inventory §13). A message is a sequence
+// of fields; each field is a varint tag (the field number times eight
+// plus the wire type) and a value of the wire type's shape. Decoding
+// is a byte-at-a-time state machine, the verdict core's shape
+// (Phase 5): every byte moves the machine or refuses the message, and
+// a message that ends mid-field is a refusal.
+
+/// One field's value, by wire type.
+#[derive(Clone, Drop)]
+pub enum Field {
+    /// Wire type 0: a varint.
+    Varint(u64),
+    /// Wire type 2: length-delimited bytes (a string, a byte string or
+    /// an embedded message — the reader decides by field number).
+    Bytes(Vec<u8>),
+    /// Wire type 5: four bytes, least significant first.
+    Fixed32(u32),
+    /// Wire type 1: eight bytes, least significant first.
+    Fixed64(u64),
+}
+
+/// One decoded field: its number and its value.
+#[derive(Clone, Drop)]
+pub struct WireField {
+    /// The field number from the tag.
+    pub number: u32,
+    /// The field's value.
+    pub field: Field,
+}
+
+/// Where the wire reader stands. The varint states carry the value so
+/// far and how many bytes of it have been read; a varint is at most
+/// ten bytes, and its tenth byte carries one bit.
+#[derive(Clone, Drop)]
+pub enum Wire {
+    /// Reading a tag.
+    Tag(u64, u32),
+    /// Reading a varint value for the field named.
+    Value(u32, u64, u32),
+    /// Reading a length for the field named.
+    Len(u32, u64, u32),
+    /// Reading a length-delimited value: the field named, the bytes
+    /// still owed, and the bytes read so far.
+    Bytes(u32, u64, Vec<u8>),
+    /// Reading a fixed-width value: the field named, the width in
+    /// bytes (4 or 8), the value so far, and the bytes read so far.
+    Fixed(u32, u64, u64, u64),
+    /// The message is malformed; the state is sticky.
+    Bad,
+}
+
+/// The wire reader: the fields read so far and where it stands.
+#[derive(Clone, Drop)]
+pub struct Parser {
+    /// The fields completed so far, in wire order.
+    pub fields: Vec<WireField>,
+    /// Where the reader stands.
+    pub state: Wire,
+}
+
+/// A reader at the start of a message.
+pub fn parser_new() -> Parser {
+    Parser {
+        fields: Vec::new(),
+        state: Wire::Tag(0, 0),
+    }
+}
+
+/// One varint step shared by the tag, value and length states: the
+/// accumulated value with one more byte, and whether the varint ends
+/// here. `None` is a refusal — an eleventh byte, or a tenth byte
+/// carrying more than its one bit.
+fn varint_step(value: u64, count: u32, byte: u8) -> Option<(u64, bool)> {
+    if count >= 10 {
+        return None;
+    }
+    if count == 9 {
+        if byte > 1 {
+            return None;
+        }
+        return Some((value + ((byte as u64) * 9223372036854775808), true));
+    }
+    let next = value + (((byte & 127) as u64) * (1 << (7 * count)));
+    if byte < 128 {
+        Some((next, true))
+    } else {
+        Some((next, false))
+    }
+}
+
+/// The reader with one field appended.
+fn parser_push(parser: Parser, number: u32, field: Field) -> Parser {
+    let mut fields = parser.fields;
+    fields.push(WireField { number, field });
+    Parser {
+        fields: fields,
+        state: Wire::Tag(0, 0),
+    }
+}
+
+/// Feeds one byte to the reader. A malformed byte moves the reader to
+/// `Bad`, from which no byte returns it.
+pub fn parser_feed(parser: Parser, byte: u8) -> Parser {
+    let mut parser = parser;
+    let state = std::mem::replace(&mut parser.state, Wire::Bad);
+    match state {
+        Wire::Bad => parser,
+        Wire::Tag(value, count) => match varint_step(value, count, byte) {
+            None => Parser {
+                fields: parser.fields,
+                state: Wire::Bad,
+            },
+            Some((next, false)) => Parser {
+                fields: parser.fields,
+                state: Wire::Tag(next, count + 1),
+            },
+            Some((tag, true)) => {
+                let number64 = tag / 8;
+                let number = number64 as u32;
+                let wire = tag % 8;
+                if number64 == 0 || number64 > 536870911 {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Bad,
+                    }
+                } else if wire == 0 {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Value(number, 0, 0),
+                    }
+                } else if wire == 1 {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Fixed(number, 8, 0, 0),
+                    }
+                } else if wire == 2 {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Len(number, 0, 0),
+                    }
+                } else if wire == 5 {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Fixed(number, 4, 0, 0),
+                    }
+                } else {
+                    // Wire types 3, 4, 6 and 7: groups and the
+                    // unassigned values. The shim's message set uses
+                    // none of them; a message carrying one is refused.
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Bad,
+                    }
+                }
+            }
+        },
+        Wire::Value(number, value, count) => match varint_step(value, count, byte) {
+            None => Parser {
+                fields: parser.fields,
+                state: Wire::Bad,
+            },
+            Some((next, done)) => {
+                if done {
+                    parser_push(parser, number, Field::Varint(next))
+                } else {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Value(number, next, count + 1),
+                    }
+                }
+            }
+        },
+        Wire::Len(number, value, count) => match varint_step(value, count, byte) {
+            None => Parser {
+                fields: parser.fields,
+                state: Wire::Bad,
+            },
+            Some((length, done)) => {
+                if !done {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Len(number, length, count + 1),
+                    }
+                } else if length > (MAX_MESSAGE as u64) {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Bad,
+                    }
+                } else if length == 0 {
+                    parser_push(parser, number, Field::Bytes(Vec::new()))
+                } else {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Bytes(number, length, Vec::new()),
+                    }
+                }
+            }
+        },
+        Wire::Bytes(number, remaining, mut buffer) => {
+            buffer.push(byte);
+            if remaining <= 1 {
+                parser_push(parser, number, Field::Bytes(buffer))
+            } else {
+                Parser {
+                    fields: parser.fields,
+                    state: Wire::Bytes(number, remaining - 1, buffer),
+                }
+            }
+        }
+        Wire::Fixed(number, width, value, count) => {
+            let next = value + ((byte as u64) * (1 << (8 * count)));
+            if count + 1 >= width {
+                if width == 4 {
+                    parser_push(parser, number, Field::Fixed32(next as u32))
+                } else {
+                    parser_push(parser, number, Field::Fixed64(next))
+                }
+            } else {
+                Parser {
+                    fields: parser.fields,
+                    state: Wire::Fixed(number, width, next, count + 1),
+                }
+            }
+        }
+    }
+}
+
+/// The fields of a finished message. `None` when the reader refused a
+/// byte or the message ended anywhere but at a field boundary.
+pub fn parser_finish(parser: Parser) -> Option<Vec<WireField>> {
+    match parser.state {
+        Wire::Tag(_, 0) => Some(parser.fields),
+        _ => None,
+    }
+}
+
+/// Decodes one whole message: its fields, or `None` when the bytes
+/// are not a well-formed message of the wire format.
+pub fn parse_fields(bytes: &[u8]) -> Option<Vec<WireField>> {
+    let mut parser = parser_new();
+    for &byte in bytes {
+        parser = parser_feed(parser, byte);
+    }
+    parser_finish(parser)
+}
+
+/// The bytes of the last length-delimited field with this number, in
+/// the protobuf rule that a repeated singular field keeps its last
+/// value. `None` when no such field is present.
+pub fn field_bytes(fields: &[WireField], number: u32) -> Option<Vec<u8>> {
+    let mut found: Option<Vec<u8>> = None;
+    for item in fields {
+        if item.number == number {
+            if let Field::Bytes(bytes) = &item.field {
+                found = Some(bytes.clone());
+            }
+        }
+    }
+    found
+}
+
+/// The value of the last varint field with this number.
+pub fn field_varint(fields: &[WireField], number: u32) -> Option<u64> {
+    let mut found: Option<u64> = None;
+    for item in fields {
+        if item.number == number {
+            if let Field::Varint(value) = &item.field {
+                found = Some(*value);
+            }
+        }
+    }
+    found
+}
+
+/// Whether a field with this number is present at all (the shape of
+/// an embedded message the reader does not open, such as an `Any`).
+pub fn field_present(fields: &[WireField], number: u32) -> bool {
+    let mut found = false;
+    for item in fields {
+        if item.number == number {
+            found = true;
+        }
+    }
+    found
+}
+
+/// Appends bytes to a message being built.
+pub fn put_raw(mut out: Vec<u8>, bytes: &[u8]) -> Vec<u8> {
+    for &byte in bytes {
+        out.push(byte);
+    }
+    out
+}
+
+/// Appends one varint: seven bits at a time, least significant group
+/// first, every group but the last carrying the continuation bit. A
+/// value is at most ten groups; the tenth never continues.
+pub fn put_varint(out: Vec<u8>, value: u64) -> Vec<u8>
+    ensures { result ≡ specs.put_varint out value }
+{
+    let mut out = out;
+    for k in 0..10u32 {
+        let shift = 7 * k;
+        let chunk = ((value >> shift) & 127) as u8;
+        let more = k < 9 && (value >> (shift + 7)) != 0;
+        let needed = k == 0 || (value >> shift) != 0;
+        if needed {
+            if more {
+                out.push(chunk + 128);
+            } else {
+                out.push(chunk);
+            }
+        }
+    }
+    out
+}
+
+/// Appends one field tag.
+pub fn put_tag(out: Vec<u8>, number: u32, wire: u32) -> Vec<u8> {
+    put_varint(out, ((number as u64) * 8) + (wire as u64))
+}
+
+/// Appends a varint field.
+pub fn put_varint_field(out: Vec<u8>, number: u32, value: u64) -> Vec<u8> {
+    let out = put_tag(out, number, 0);
+    put_varint(out, value)
+}
+
+/// Appends a length-delimited field: a string, a byte string or an
+/// embedded message already encoded.
+pub fn put_bytes_field(out: Vec<u8>, number: u32, bytes: &[u8]) -> Vec<u8> {
+    let out = put_tag(out, number, 2);
+    let out = put_varint(out, bytes.len() as u64);
+    put_raw(out, bytes)
+}
+
+/// A timestamp message: seconds (field 1), and nanos (field 2) when
+/// nonzero, as `google.protobuf.Timestamp` encodes them.
+pub fn put_timestamp(out: Vec<u8>, number: u32, secs: u64, nanos: u32) -> Vec<u8> {
+    let mut stamp = Vec::new();
+    if secs != 0 {
+        stamp = put_varint_field(stamp, 1, secs);
+    }
+    if nanos != 0 {
+        stamp = put_varint_field(stamp, 2, nanos as u64);
+    }
+    put_bytes_field(out, number, &stamp)
+}
+
+// ---------------------------------------------------------------------
+// The ttrpc envelope (inventory §3.1). A request names a service and
+// a method and carries the method's message as its payload; a
+// response carries a status (a code, and a message when the code is
+// not success) and the method's answer as its payload.
+
+/// The Task service's name on the wire.
+pub const SERVICE_TASK: &[u8] = b"containerd.task.v2.Task";
+
+/// The Sandbox service's name on the wire.
+pub const SERVICE_SANDBOX: &[u8] = b"containerd.runtime.sandbox.v1.Sandbox";
+
+/// The events service's name on the wire, for the outbound channel.
+pub const SERVICE_EVENTS: &[u8] = b"containerd.services.events.ttrpc.v1.Events";
+
+/// Status code: success.
+pub const CODE_OK: u32 = 0;
+
+/// Status code: a generic failure, carrying its chain in the message.
+pub const CODE_UNKNOWN: u32 = 2;
+
+/// Status code: the named thing does not exist.
+pub const CODE_NOT_FOUND: u32 = 5;
+
+/// Status code: the method is not served.
+pub const CODE_UNIMPLEMENTED: u32 = 12;
+
+/// One decoded request.
+#[derive(Clone, Drop)]
+pub struct Request {
+    /// The service named.
+    pub service: Vec<u8>,
+    /// The method named.
+    pub method: Vec<u8>,
+    /// The method's message.
+    pub payload: Vec<u8>,
+}
+
+/// Decodes one request envelope. Service and method must be present;
+/// an absent payload is an empty message.
+pub fn decode_request(bytes: &[u8]) -> Option<Request> {
+    let fields = match parse_fields(bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let service = match field_bytes(&fields, 1) {
+        Some(service) => service,
+        None => return None,
+    };
+    let method = match field_bytes(&fields, 2) {
+        Some(method) => method,
+        None => return None,
+    };
+    let payload = match field_bytes(&fields, 3) {
+        Some(payload) => payload,
+        None => Vec::new(),
+    };
+    Some(Request {
+        service,
+        method,
+        payload,
+    })
+}
+
+/// Encodes one request envelope (the events client sends these).
+pub fn encode_request(service: &[u8], method: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_bytes_field(out, 1, service);
+    out = put_bytes_field(out, 2, method);
+    if !payload.is_empty() {
+        out = put_bytes_field(out, 3, payload);
+    }
+    out
+}
+
+/// Encodes one response envelope. The status message is always
+/// present, as the current code sends it; the payload rides only
+/// when there is one.
+pub fn encode_response(code: u32, message: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut status = Vec::new();
+    if code != CODE_OK {
+        status = put_varint_field(status, 1, code as u64);
+    }
+    if !message.is_empty() {
+        status = put_bytes_field(status, 2, message);
+    }
+    let mut out = Vec::new();
+    out = put_bytes_field(out, 1, &status);
+    if !payload.is_empty() {
+        out = put_bytes_field(out, 2, payload);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// Errors (§3.3). An error crosses to the caller as the ttrpc status
+// the current code produces: a missing container or process is
+// NOT_FOUND, never a generic failure — the existing behaviour, down
+// to its tests (`missing_tasks_keep_not_found_status`,
+// `other_task_errors_keep_generic_status`). Every other error crosses
+// as a named generic carrying its chain in the message. No error is
+// collapsed silently: the kind is always named in the message.
+
+/// A refusal the machine can name.
+#[derive(Clone, Copy)]
+pub enum Error {
+    /// The container named does not exist.
+    ContainerNotFound,
+    /// The process (exec) named does not exist.
+    ProcessNotFound,
+    /// The process named has already terminated.
+    ProcessAlreadyTerminated,
+    /// The sandbox does not exist (the same class as the kinds above:
+    /// a missing thing, recorded here for the parity unit to confirm).
+    SandboxNotFound,
+    /// The thing being created already exists.
+    AlreadyExists,
+    /// The transition is not one the machine lists for the current
+    /// state: a duplicate start, an exec into a created or stopped
+    /// container, a delete of a running container, and their kin.
+    WrongState,
+    /// The payload does not decode as the method's message.
+    Malformed,
+    /// The method's work is not this phase's: checkpoint, and the
+    /// metrics the runtime core (17-03) will own.
+    Unsupported,
+}
+
+/// The ttrpc status code an error crosses as (§3.3's table).
+pub fn status_code(error: Error) -> u32
+    ensures { result ≡ specs.status_code error }
+{
+    match error {
+        Error::ContainerNotFound => CODE_NOT_FOUND,
+        Error::ProcessNotFound => CODE_NOT_FOUND,
+        Error::ProcessAlreadyTerminated => CODE_NOT_FOUND,
+        Error::SandboxNotFound => CODE_NOT_FOUND,
+        Error::AlreadyExists => CODE_UNKNOWN,
+        Error::WrongState => CODE_UNKNOWN,
+        Error::Malformed => CODE_UNKNOWN,
+        Error::Unsupported => CODE_UNKNOWN,
+    }
+}
+
+/// The error's name, for the chain the status message carries.
+pub fn error_name(error: Error) -> Vec<u8> {
+    match error {
+        Error::ContainerNotFound => bytes_of(b"container not found"),
+        Error::ProcessNotFound => bytes_of(b"process not found"),
+        Error::ProcessAlreadyTerminated => bytes_of(b"process already terminated"),
+        Error::SandboxNotFound => bytes_of(b"sandbox not found"),
+        Error::AlreadyExists => bytes_of(b"already exists"),
+        Error::WrongState => bytes_of(b"invalid state for the operation"),
+        Error::Malformed => bytes_of(b"malformed request"),
+        Error::Unsupported => bytes_of(b"not supported by this runtime"),
+    }
+}
+
+/// A byte string as an owned buffer.
+pub fn bytes_of(bytes: &[u8]) -> Vec<u8> {
+    put_raw(Vec::new(), bytes)
+}
+
+/// Byte equality, for ids, service and method names.
+pub fn bytes_eq(left: &[u8], right: &[u8]) -> bool
+    ensures { result ≡ specs.bytes_eq left.now right.now }
+{
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut same = true;
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            same = false;
+        }
+    }
+    same
+}
+
+// ---------------------------------------------------------------------
+// The lifecycle state machine (§3.2), the shim-facing half. Sandbox,
+// container and process states are the protocol's own numbers where
+// the protocol has them (`containerd.v1.types.Status` for containers
+// and processes); the sandbox states are this machine's, answered to
+// the Sandbox service as the strings the current code sends.
+
+/// Container/process status: created (the protocol's `CREATED`).
+pub const STATUS_CREATED: u32 = 1;
+
+/// Container/process status: running.
+pub const STATUS_RUNNING: u32 = 2;
+
+/// Container/process status: stopped.
+pub const STATUS_STOPPED: u32 = 3;
+
+/// Container/process status: paused.
+pub const STATUS_PAUSED: u32 = 4;
+
+/// Sandbox state: no sandbox has been created.
+pub const SANDBOX_NONE: u32 = 0;
+
+/// Sandbox state: created, not started.
+pub const SANDBOX_CREATED: u32 = 1;
+
+/// Sandbox state: running.
+pub const SANDBOX_RUNNING: u32 = 2;
+
+/// Sandbox state: stopped.
+pub const SANDBOX_STOPPED: u32 = 3;
+
+/// One exec process of a container.
+#[derive(Clone, Drop)]
+pub struct Exec {
+    /// The exec's id within its container.
+    pub id: Vec<u8>,
+    /// Its status (`STATUS_*`).
+    pub state: u32,
+    /// Its pid, assigned when the exec was made.
+    pub pid: u32,
+    /// Its exit status, once stopped.
+    pub exit_status: u32,
+    /// When it exited, in seconds; zero while it has not.
+    pub exited_at: u64,
+}
+
+/// One container.
+#[derive(Clone, Drop)]
+pub struct Container {
+    /// The container's id.
+    pub id: Vec<u8>,
+    /// Its status (`STATUS_*`).
+    pub state: u32,
+    /// Its init process's pid, assigned at create.
+    pub pid: u32,
+    /// Its bundle path, from its create request.
+    pub bundle: Vec<u8>,
+    /// Its stdin path, from its create request.
+    pub stdin: Vec<u8>,
+    /// Its stdout path, from its create request.
+    pub stdout: Vec<u8>,
+    /// Its stderr path, from its create request.
+    pub stderr: Vec<u8>,
+    /// Whether it has a terminal, from its create request.
+    pub terminal: bool,
+    /// Its exit status, once stopped.
+    pub exit_status: u32,
+    /// When it exited, in seconds; zero while it has not.
+    pub exited_at: u64,
+    /// Its exec processes.
+    pub execs: Vec<Exec>,
+}
+
+/// The whole shim-facing state: one sandbox and its containers. The
+/// shell builds it at startup from the invocation's facts (the
+/// namespace, the sandbox id containerd gave the invocation, this
+/// process's own pid, the runtime version string) and hands it to
+/// `dispatch` with every request.
+#[derive(Clone, Drop)]
+pub struct Machine {
+    /// The namespace this shim serves.
+    pub namespace: Vec<u8>,
+    /// This daemon process's own pid.
+    pub shim_pid: u32,
+    /// The runtime version string the Connect method answers.
+    pub version: Vec<u8>,
+    /// The sandbox state (`SANDBOX_*`).
+    pub sandbox: u32,
+    /// The sandbox's id.
+    pub sandbox_id: Vec<u8>,
+    /// The sandbox's pid, assigned at start.
+    pub sandbox_pid: u32,
+    /// When the sandbox was started, in seconds.
+    pub sandbox_created_at: u64,
+    /// When the sandbox stopped, in seconds; zero while it has not.
+    pub sandbox_exited_at: u64,
+    /// The sandbox's containers.
+    pub containers: Vec<Container>,
+}
+
+/// The facts one dispatch needs that the core cannot know: the time
+/// now, and a pid to assign if the transition makes a process. The
+/// shell supplies both with every request; a transition that assigns
+/// no pid ignores the one it was given.
+#[derive(Clone, Copy)]
+pub struct Facts {
+    /// Seconds since the epoch.
+    pub now_secs: u64,
+    /// Nanoseconds within the second.
+    pub now_nanos: u32,
+    /// A pid for a transition that makes a process.
+    pub fresh_pid: u32,
+}
+
+/// What the shell does with a dispatch's answer.
+#[derive(Clone, Drop)]
+pub enum Reply {
+    /// Send this payload with a success status.
+    Payload(Vec<u8>),
+    /// Refuse: the status code and the message it carries.
+    Refused(u32, Vec<u8>),
+    /// A wait that has not completed: hold the stream open and ask
+    /// again when the state changes. Not an error, and no payload.
+    Wait,
+    /// Send this payload with a success status, then end the daemon:
+    /// the Shutdown methods' shape.
+    Shutdown(Vec<u8>),
+}
+
+/// A dispatch's whole result: the state after it, what to answer,
+/// and the event envelopes to publish, already encoded.
+#[derive(Clone, Drop)]
+pub struct Outcome {
+    /// The state after the dispatch.
+    pub machine: Machine,
+    /// What to answer.
+    pub reply: Reply,
+    /// Encoded event envelopes to forward, in order.
+    pub events: Vec<Vec<u8>>,
+}
+
+/// An outcome that changes nothing and publishes nothing.
+fn refused(machine: Machine, error: Error) -> Outcome {
+    Outcome {
+        machine: machine,
+        reply: Reply::Refused(status_code(error), error_name(error)),
+        events: Vec::new(),
+    }
+}
+
+/// An outcome that answers a payload and publishes nothing.
+fn answered(machine: Machine, payload: Vec<u8>) -> Outcome {
+    Outcome {
+        machine: machine,
+        reply: Reply::Payload(payload),
+        events: Vec::new(),
+    }
+}
+
+/// The index of the container with this id, if there is one.
+pub fn find_container(machine: &Machine, id: &[u8]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for i in 0..machine.containers.len() {
+        if bytes_eq(&machine.containers[i].id, id) {
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// The index of the exec with this id in one container, if there is one.
+pub fn find_exec(container: &Container, id: &[u8]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for i in 0..container.execs.len() {
+        if bytes_eq(&container.execs[i].id, id) {
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// A single event, as an events list.
+fn one_event(envelope: Vec<u8>) -> Vec<Vec<u8>> {
+    let mut events = Vec::new();
+    events.push(envelope);
+    events
+}
+
+/// The index of the exec with this pid in one container, if there is one.
+pub fn find_exec_by_pid(container: &Container, pid: u32) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    for i in 0..container.execs.len() {
+        if container.execs[i].pid == pid {
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// One event envelope, encoded: the timestamp, the namespace, the
+/// topic, and the event as an `Any` under its `containerd.events`
+/// type URL.
+fn envelope(machine: &Machine, facts: Facts, topic: &[u8], type_name: &[u8], event: Vec<u8>) -> Vec<u8> {
+    let mut any = Vec::new();
+    let mut url = bytes_of(b"containerd.events.");
+    url = put_raw(url, type_name);
+    any = put_bytes_field(any, 1, &url);
+    any = put_bytes_field(any, 2, &event);
+    let mut out = Vec::new();
+    out = put_timestamp(out, 1, facts.now_secs, facts.now_nanos);
+    out = put_bytes_field(out, 2, &machine.namespace);
+    out = put_bytes_field(out, 3, topic);
+    out = put_bytes_field(out, 4, &any);
+    out
+}
+
+/// A timestamp field for a recorded exit: seconds, and nothing when
+/// the exit has not happened (the field is then absent, as the
+/// current code sends it).
+fn exit_stamp(out: Vec<u8>, number: u32, exited_at: u64) -> Vec<u8> {
+    if exited_at != 0 {
+        put_timestamp(out, number, exited_at, 0)
+    } else {
+        out
+    }
+}
+
+// ---------------------------------------------------------------------
+// Dispatch. One request in, one outcome out. The Task and Sandbox
+// method sets are the tree's own macro tables (inventory §2, §4); a
+// method the table does not name is the router's own refusal,
+// UNIMPLEMENTED, and a service the daemon does not serve is refused
+// the same way.
+
+/// The id a request names: field 1 of every Task and Sandbox request
+/// message in the set, and field 2 the exec id where the message has
+/// one. A payload that does not decode is `Malformed`.
+fn request_ids(payload: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let fields = match parse_fields(payload) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let id = match field_bytes(&fields, 1) {
+        Some(id) => id,
+        None => Vec::new(),
+    };
+    let exec_id = match field_bytes(&fields, 2) {
+        Some(exec_id) => exec_id,
+        None => Vec::new(),
+    };
+    Some((id, exec_id))
+}
+
+/// The Task service.
+fn dispatch_task(machine: Machine, method: &[u8], payload: &[u8], facts: Facts) -> Outcome {
+    if bytes_eq(method, b"Create") {
+        return task_create(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Start") {
+        return task_start(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Delete") {
+        return task_delete(machine, payload, facts);
+    }
+    if bytes_eq(method, b"State") {
+        return task_state(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Pids") {
+        return task_pids(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Pause") {
+        return task_pause_resume(machine, payload, facts, true);
+    }
+    if bytes_eq(method, b"Resume") {
+        return task_pause_resume(machine, payload, facts, false);
+    }
+    if bytes_eq(method, b"Kill") {
+        return task_kill(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Exec") {
+        return task_exec(machine, payload, facts);
+    }
+    if bytes_eq(method, b"ResizePty") {
+        return task_exists(machine, payload, facts);
+    }
+    if bytes_eq(method, b"CloseIO") {
+        return task_exists(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Update") {
+        return task_update(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Wait") {
+        return task_wait(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Stats") {
+        return task_stats(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Connect") {
+        return task_connect(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Shutdown") {
+        return task_shutdown(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Checkpoint") {
+        return refused(machine, Error::Unsupported);
+    }
+    Outcome {
+        machine: machine,
+        reply: Reply::Refused(CODE_UNIMPLEMENTED, bytes_of(b"method not served")),
+        events: Vec::new(),
+    }
+}
+
+/// Task Create: a container is made inside a running sandbox, under
+/// an id no container holds. Its pid is assigned here, as the current
+/// code assigns it, and the create is published.
+fn task_create(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let fields = match parse_fields(payload) {
+        Some(fields) => fields,
+        None => return refused(machine, Error::Malformed),
+    };
+    let id = match field_bytes(&fields, 1) {
+        Some(id) => id,
+        None => Vec::new(),
+    };
+    if id.is_empty() {
+        return refused(machine, Error::Malformed);
+    }
+    if machine.sandbox != SANDBOX_RUNNING {
+        return refused(machine, Error::WrongState);
+    }
+    if find_container(&machine, &id).is_some() {
+        return refused(machine, Error::AlreadyExists);
+    }
+    let bundle = match field_bytes(&fields, 2) {
+        Some(bundle) => bundle,
+        None => Vec::new(),
+    };
+    // CreateTaskRequest is flat (api/runtime/task/v2/shim.proto):
+    // terminal 4 (a bool), stdin 5, stdout 6, stderr 7. The nested
+    // TaskIO message — stdin 1, stdout 2, stderr 3, terminal 4 —
+    // belongs to the TaskCreate event below, not to this request.
+    let terminal = match field_varint(&fields, 4) {
+        Some(value) => value != 0,
+        None => false,
+    };
+    let stdin = match field_bytes(&fields, 5) {
+        Some(path) => path,
+        None => Vec::new(),
+    };
+    let stdout = match field_bytes(&fields, 6) {
+        Some(path) => path,
+        None => Vec::new(),
+    };
+    let stderr = match field_bytes(&fields, 7) {
+        Some(path) => path,
+        None => Vec::new(),
+    };
+    let mut machine = machine;
+    machine.containers.push(Container {
+        id: id.clone(),
+        state: STATUS_CREATED,
+        pid: facts.fresh_pid,
+        bundle: bundle.clone(),
+        stdin: stdin.clone(),
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        terminal,
+        exit_status: 0,
+        exited_at: 0,
+        execs: Vec::new(),
+    });
+    // TaskCreate: container_id 1, bundle 2, io 4, pid 6.
+    let mut io = Vec::new();
+    io = put_bytes_field(io, 1, &stdin);
+    io = put_bytes_field(io, 2, &stdout);
+    io = put_bytes_field(io, 3, &stderr);
+    if terminal {
+        io = put_varint_field(io, 4, 1);
+    }
+    let mut event = Vec::new();
+    event = put_bytes_field(event, 1, &id);
+    event = put_bytes_field(event, 2, &bundle);
+    event = put_bytes_field(event, 4, &io);
+    event = put_varint_field(event, 6, facts.fresh_pid as u64);
+    let envelope = envelope(&machine, facts, b"/tasks/create", b"TaskCreate", event);
+    let mut reply = Vec::new();
+    reply = put_varint_field(reply, 1, facts.fresh_pid as u64);
+    Outcome {
+        machine: machine,
+        reply: Reply::Payload(reply),
+        events: one_event(envelope),
+    }
+}
+
+/// Task Start: a created container or exec runs. Starting the init
+/// process is published; starting an exec is not (the current code
+/// publishes TaskStart for the container process only).
+fn task_start(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let (id, exec_id) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    let index = match find_container(&machine, &id) {
+        Some(index) => index,
+        None => return refused(machine, Error::ContainerNotFound),
+    };
+    let mut machine = machine;
+    if exec_id.is_empty() {
+        if machine.containers[index].state != STATUS_CREATED {
+            return refused(machine, Error::WrongState);
+        }
+        machine.containers[index].state = STATUS_RUNNING;
+        let pid = machine.containers[index].pid;
+        // TaskStart: container_id 1, pid 2.
+        let mut event = Vec::new();
+        event = put_bytes_field(event, 1, &id);
+        event = put_varint_field(event, 2, pid as u64);
+        let envelope = envelope(&machine, facts, b"/tasks/start", b"TaskStart", event);
+        let mut reply = Vec::new();
+        reply = put_varint_field(reply, 1, pid as u64);
+        return Outcome {
+            machine: machine,
+            reply: Reply::Payload(reply),
+            events: one_event(envelope),
+        };
+    }
+    let exec_index = match find_exec(&machine.containers[index], &exec_id) {
+        Some(exec_index) => exec_index,
+        None => return refused(machine, Error::ProcessNotFound),
+    };
+    if machine.containers[index].state != STATUS_RUNNING {
+        return refused(machine, Error::WrongState);
+    }
+    if machine.containers[index].execs[exec_index].state != STATUS_CREATED {
+        return refused(machine, Error::WrongState);
+    }
+    machine.containers[index].execs[exec_index].state = STATUS_RUNNING;
+    let pid = machine.containers[index].execs[exec_index].pid;
+    let mut reply = Vec::new();
+    reply = put_varint_field(reply, 1, pid as u64);
+    answered(machine, reply)
+}
+
+/// Task Delete: a created or stopped container or exec goes away, and
+/// the delete is published. Deleting a running one is a named refusal
+/// (the baseline suite's refusals, §3.2).
+fn task_delete(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let (id, exec_id) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    let index = match find_container(&machine, &id) {
+        Some(index) => index,
+        None => return refused(machine, Error::ContainerNotFound),
+    };
+    let mut machine = machine;
+    if exec_id.is_empty() {
+        let container = machine.containers[index].clone();
+        if container.state == STATUS_RUNNING || container.state == STATUS_PAUSED {
+            return refused(machine, Error::WrongState);
+        }
+        machine.containers.remove(index);
+        // TaskDelete: container_id 1, pid 2, exit_status 3,
+        // exited_at 4, id 5.
+        let mut event = Vec::new();
+        event = put_bytes_field(event, 1, &id);
+        event = put_varint_field(event, 2, container.pid as u64);
+        event = put_varint_field(event, 3, container.exit_status as u64);
+        event = exit_stamp(event, 4, container.exited_at);
+        let envelope = envelope(&machine, facts, b"/tasks/delete", b"TaskDelete", event);
+        // DeleteResponse: pid 1, exit_status 2, exited_at 3.
+        let mut reply = Vec::new();
+        reply = put_varint_field(reply, 1, container.pid as u64);
+        reply = put_varint_field(reply, 2, container.exit_status as u64);
+        reply = exit_stamp(reply, 3, container.exited_at);
+        return Outcome {
+            machine: machine,
+            reply: Reply::Payload(reply),
+            events: one_event(envelope),
+        };
+    }
+    let exec_index = match find_exec(&machine.containers[index], &exec_id) {
+        Some(exec_index) => exec_index,
+        None => return refused(machine, Error::ProcessNotFound),
+    };
+    let exec = machine.containers[index].execs[exec_index].clone();
+    if exec.state == STATUS_RUNNING || exec.state == STATUS_PAUSED {
+        return refused(machine, Error::WrongState);
+    }
+    machine.containers[index].execs.remove(exec_index);
+    let mut event = Vec::new();
+    event = put_bytes_field(event, 1, &id);
+    event = put_varint_field(event, 2, exec.pid as u64);
+    event = put_varint_field(event, 3, exec.exit_status as u64);
+    event = exit_stamp(event, 4, exec.exited_at);
+    event = put_bytes_field(event, 5, &exec_id);
+    let envelope = envelope(&machine, facts, b"/tasks/delete", b"TaskDelete", event);
+    let mut reply = Vec::new();
+    reply = put_varint_field(reply, 1, exec.pid as u64);
+    reply = put_varint_field(reply, 2, exec.exit_status as u64);
+    reply = exit_stamp(reply, 3, exec.exited_at);
+    Outcome {
+        machine: machine,
+        reply: Reply::Payload(reply),
+        events: one_event(envelope),
+    }
+}
+
+/// Task State: what the machine holds for the container or exec.
+fn task_state(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, exec_id) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    let index = match find_container(&machine, &id) {
+        Some(index) => index,
+        None => return refused(machine, Error::ContainerNotFound),
+    };
+    let container = machine.containers[index].clone();
+    // StateResponse: id 1, bundle 2, pid 3, status 4, stdin 5,
+    // stdout 6, stderr 7, terminal 8, exit_status 9, exited_at 10,
+    // exec_id 11.
+    let mut reply = Vec::new();
+    reply = put_bytes_field(reply, 1, &id);
+    if exec_id.is_empty() {
+        reply = put_bytes_field(reply, 2, &container.bundle);
+        reply = put_varint_field(reply, 3, container.pid as u64);
+        reply = put_varint_field(reply, 4, container.state as u64);
+        reply = put_bytes_field(reply, 5, &container.stdin);
+        reply = put_bytes_field(reply, 6, &container.stdout);
+        reply = put_bytes_field(reply, 7, &container.stderr);
+        if container.terminal {
+            reply = put_varint_field(reply, 8, 1);
+        }
+        reply = put_varint_field(reply, 9, container.exit_status as u64);
+        reply = exit_stamp(reply, 10, container.exited_at);
+        return answered(machine, reply);
+    }
+    let exec_index = match find_exec(&container, &exec_id) {
+        Some(exec_index) => exec_index,
+        None => return refused(machine, Error::ProcessNotFound),
+    };
+    let exec = container.execs[exec_index].clone();
+    reply = put_varint_field(reply, 3, exec.pid as u64);
+    reply = put_varint_field(reply, 4, exec.state as u64);
+    reply = put_varint_field(reply, 9, exec.exit_status as u64);
+    reply = exit_stamp(reply, 10, exec.exited_at);
+    reply = put_bytes_field(reply, 11, &exec_id);
+    answered(machine, reply)
+}
+
+/// Task Pids: the current code answers with the init process alone —
+/// the loss the inventory recorded (§2, `pids`) is the behaviour
+/// until the runtime core (17-03) owns the real process list.
+fn task_pids(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    let index = match find_container(&machine, &id) {
+        Some(index) => index,
+        None => return refused(machine, Error::ContainerNotFound),
+    };
+    // PidsResponse: processes 1, each a ProcessInfo (pid 1).
+    let mut info = Vec::new();
+    info = put_varint_field(info, 1, machine.containers[index].pid as u64);
+    let mut reply = Vec::new();
+    reply = put_bytes_field(reply, 1, &info);
+    answered(machine, reply)
+}
+
+/// Task Pause and Resume: running pauses, paused resumes.
+fn task_pause_resume(machine: Machine, payload: &[u8], facts: Facts, pause: bool) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    let index = match find_container(&machine, &id) {
+        Some(index) => index,
+        None => return refused(machine, Error::ContainerNotFound),
+    };
+    let mut machine = machine;
+    if pause {
+        if machine.containers[index].state != STATUS_RUNNING {
+            return refused(machine, Error::WrongState);
+        }
+        machine.containers[index].state = STATUS_PAUSED;
+    } else {
+        if machine.containers[index].state != STATUS_PAUSED {
+            return refused(machine, Error::WrongState);
+        }
+        machine.containers[index].state = STATUS_RUNNING;
+    }
+    answered(machine, Vec::new())
+}
+
+/// Task Kill: the signal is the runtime's work (17-03); the machine
+/// names the refusals — a missing target, and a target that has
+/// already terminated, which is NOT_FOUND by §3.3's table. The exit
+/// itself arrives through `report_exit`.
+fn task_kill(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, exec_id) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    let index = match find_container(&machine, &id) {
+        Some(index) => index,
+        None => return refused(machine, Error::ContainerNotFound),
+    };
+    if exec_id.is_empty() {
+        if machine.containers[index].state == STATUS_STOPPED {
+            return refused(machine, Error::ProcessAlreadyTerminated);
+        }
+        return answered(machine, Vec::new());
+    }
+    let exec_index = match find_exec(&machine.containers[index], &exec_id) {
+        Some(exec_index) => exec_index,
+        None => return refused(machine, Error::ProcessNotFound),
+    };
+    if machine.containers[index].execs[exec_index].state == STATUS_STOPPED {
+        return refused(machine, Error::ProcessAlreadyTerminated);
+    }
+    answered(machine, Vec::new())
+}
+
+/// Task Exec: a process is made in a running container, under an id
+/// the container does not hold. Exec into a created or a stopped
+/// container is a named refusal (§3.2, the suite's steps 4 and 12).
+fn task_exec(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let (id, exec_id) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    let index = match find_container(&machine, &id) {
+        Some(index) => index,
+        None => return refused(machine, Error::ContainerNotFound),
+    };
+    if exec_id.is_empty() {
+        return refused(machine, Error::Malformed);
+    }
+    if machine.containers[index].state != STATUS_RUNNING {
+        return refused(machine, Error::WrongState);
+    }
+    if find_exec(&machine.containers[index], &exec_id).is_some() {
+        return refused(machine, Error::AlreadyExists);
+    }
+    let mut machine = machine;
+    machine.containers[index].execs.push(Exec {
+        id: exec_id,
+        state: STATUS_CREATED,
+        pid: facts.fresh_pid,
+        exit_status: 0,
+        exited_at: 0,
+    });
+    answered(machine, Vec::new())
+}
+
+/// Task Update: field 2 is the resources message, not an exec id, so
+/// only the container named in field 1 must exist.
+fn task_update(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    if find_container(&machine, &id).is_none() {
+        return refused(machine, Error::ContainerNotFound);
+    }
+    answered(machine, Vec::new())
+}
+
+/// The methods that change nothing the machine holds and answer an
+/// empty message once the target is known to exist: ResizePty and
+/// CloseIO in this unit (their effects are the runtime core's, 17-03).
+fn task_exists(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, exec_id) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    let index = match find_container(&machine, &id) {
+        Some(index) => index,
+        None => return refused(machine, Error::ContainerNotFound),
+    };
+    if !exec_id.is_empty() && find_exec(&machine.containers[index], &exec_id).is_none() {
+        return refused(machine, Error::ProcessNotFound);
+    }
+    answered(machine, Vec::new())
+}
+
+/// Task Wait: a stopped target answers its exit; any other target is
+/// a wait in progress, which the shell holds open.
+fn task_wait(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, exec_id) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    let index = match find_container(&machine, &id) {
+        Some(index) => index,
+        None => return refused(machine, Error::ContainerNotFound),
+    };
+    // WaitResponse: exit_status 1, exited_at 2.
+    if exec_id.is_empty() {
+        let container = machine.containers[index].clone();
+        if container.state != STATUS_STOPPED {
+            return Outcome {
+                machine: machine,
+                reply: Reply::Wait,
+                events: Vec::new(),
+            };
+        }
+        let mut reply = Vec::new();
+        reply = put_varint_field(reply, 1, container.exit_status as u64);
+        reply = exit_stamp(reply, 2, container.exited_at);
+        return answered(machine, reply);
+    }
+    let exec_index = match find_exec(&machine.containers[index], &exec_id) {
+        Some(exec_index) => exec_index,
+        None => return refused(machine, Error::ProcessNotFound),
+    };
+    let exec = machine.containers[index].execs[exec_index].clone();
+    if exec.state != STATUS_STOPPED {
+        return Outcome {
+            machine: machine,
+            reply: Reply::Wait,
+            events: Vec::new(),
+        };
+    }
+    let mut reply = Vec::new();
+    reply = put_varint_field(reply, 1, exec.exit_status as u64);
+    reply = exit_stamp(reply, 2, exec.exited_at);
+    answered(machine, reply)
+}
+
+/// Task Stats: the target must exist. The metrics themselves are the
+/// runtime core's (17-03); this unit answers the empty StatsResponse
+/// the structural fixtures record.
+fn task_stats(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    if find_container(&machine, &id).is_none() {
+        return refused(machine, Error::ContainerNotFound);
+    }
+    answered(machine, Vec::new())
+}
+
+/// Task Connect: this daemon's pid, the container's pid, and the
+/// version string the shell was built with.
+fn task_connect(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    let index = match find_container(&machine, &id) {
+        Some(index) => index,
+        None => return refused(machine, Error::ContainerNotFound),
+    };
+    // ConnectResponse: shim_pid 1, task_pid 2, version 3.
+    let mut reply = Vec::new();
+    reply = put_varint_field(reply, 1, machine.shim_pid as u64);
+    reply = put_varint_field(reply, 2, machine.containers[index].pid as u64);
+    reply = put_bytes_field(reply, 3, &machine.version);
+    answered(machine, reply)
+}
+
+/// Task Shutdown: with containers held and `now` unset, a refusal;
+/// otherwise the daemon answers and ends.
+fn task_shutdown(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let fields = match parse_fields(payload) {
+        Some(fields) => fields,
+        None => return refused(machine, Error::Malformed),
+    };
+    let now = match field_varint(&fields, 2) {
+        Some(value) => value != 0,
+        None => false,
+    };
+    if !now && !machine.containers.is_empty() {
+        return refused(machine, Error::WrongState);
+    }
+    Outcome {
+        machine: machine,
+        reply: Reply::Shutdown(Vec::new()),
+        events: Vec::new(),
+    }
+}
+
+/// The Sandbox service.
+fn dispatch_sandbox(machine: Machine, method: &[u8], payload: &[u8], facts: Facts) -> Outcome {
+    if bytes_eq(method, b"CreateSandbox") {
+        return sandbox_create(machine, payload, facts);
+    }
+    if bytes_eq(method, b"StartSandbox") {
+        return sandbox_start(machine, payload, facts);
+    }
+    if bytes_eq(method, b"Platform") {
+        return sandbox_platform(machine, payload, facts);
+    }
+    if bytes_eq(method, b"StopSandbox") {
+        return sandbox_stop(machine, payload, facts);
+    }
+    if bytes_eq(method, b"WaitSandbox") {
+        return sandbox_wait(machine, payload, facts);
+    }
+    if bytes_eq(method, b"SandboxStatus") {
+        return sandbox_status(machine, payload, facts);
+    }
+    if bytes_eq(method, b"PingSandbox") {
+        return sandbox_ping(machine, payload, facts);
+    }
+    if bytes_eq(method, b"ShutdownSandbox") {
+        let _ = payload;
+        let _ = facts;
+        return Outcome {
+            machine: machine,
+            reply: Reply::Shutdown(Vec::new()),
+            events: Vec::new(),
+        };
+    }
+    // SandboxMetrics and UpdateSandbox are messages without a handler
+    // in the tree's macro table (inventory §4): the router's refusal.
+    Outcome {
+        machine: machine,
+        reply: Reply::Refused(CODE_UNIMPLEMENTED, bytes_of(b"method not served")),
+        events: Vec::new(),
+    }
+}
+
+/// Sandbox CreateSandbox: the daemon serves one sandbox; a second
+/// create is a named refusal, and a create naming another sandbox
+/// than the invocation's is refused as not found.
+fn sandbox_create(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    if machine.sandbox != SANDBOX_NONE {
+        return refused(machine, Error::AlreadyExists);
+    }
+    if !machine.sandbox_id.is_empty() && !bytes_eq(&machine.sandbox_id, &id) {
+        return refused(machine, Error::SandboxNotFound);
+    }
+    let mut machine = machine;
+    machine.sandbox_id = id;
+    machine.sandbox = SANDBOX_CREATED;
+    answered(machine, Vec::new())
+}
+
+/// Sandbox StartSandbox: a created sandbox runs; its pid and its
+/// creation time are recorded, and both are answered.
+fn sandbox_start(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    if machine.sandbox == SANDBOX_NONE || !bytes_eq(&machine.sandbox_id, &id) {
+        return refused(machine, Error::SandboxNotFound);
+    }
+    if machine.sandbox != SANDBOX_CREATED {
+        return refused(machine, Error::WrongState);
+    }
+    let mut machine = machine;
+    machine.sandbox = SANDBOX_RUNNING;
+    machine.sandbox_pid = facts.fresh_pid;
+    machine.sandbox_created_at = facts.now_secs;
+    // StartSandboxResponse: pid 1, created_at 2.
+    let mut reply = Vec::new();
+    reply = put_varint_field(reply, 1, facts.fresh_pid as u64);
+    reply = put_timestamp(reply, 2, facts.now_secs, facts.now_nanos);
+    answered(machine, reply)
+}
+
+/// Sandbox Platform: the platform the sandbox runs containers on —
+/// the host's own, as the shell records it in the machine's facts.
+/// (Encoded from the constants the current code answers for this
+/// host: linux, amd64.)
+fn sandbox_platform(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    if machine.sandbox == SANDBOX_NONE || !bytes_eq(&machine.sandbox_id, &id) {
+        return refused(machine, Error::SandboxNotFound);
+    }
+    // PlatformResponse: platform 1, a Platform (os 1, architecture 2).
+    let mut platform = Vec::new();
+    platform = put_bytes_field(platform, 1, b"linux");
+    platform = put_bytes_field(platform, 2, b"amd64");
+    let mut reply = Vec::new();
+    reply = put_bytes_field(reply, 1, &platform);
+    answered(machine, reply)
+}
+
+/// Sandbox StopSandbox: a live sandbox stops, and its containers end
+/// with it. Stopping a stopped sandbox answers success, as the
+/// current code's stop is idempotent.
+fn sandbox_stop(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    if machine.sandbox == SANDBOX_NONE || !bytes_eq(&machine.sandbox_id, &id) {
+        return refused(machine, Error::SandboxNotFound);
+    }
+    if machine.sandbox == SANDBOX_STOPPED {
+        return answered(machine, Vec::new());
+    }
+    let mut machine = machine;
+    machine.sandbox = SANDBOX_STOPPED;
+    machine.sandbox_exited_at = facts.now_secs;
+    machine.containers = Vec::new();
+    answered(machine, Vec::new())
+}
+
+/// Sandbox WaitSandbox: a stopped sandbox answers its exit (the
+/// sandbox's own exit status is 0 in the current code); any other
+/// state is a wait in progress.
+fn sandbox_wait(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    if machine.sandbox == SANDBOX_NONE || !bytes_eq(&machine.sandbox_id, &id) {
+        return refused(machine, Error::SandboxNotFound);
+    }
+    if machine.sandbox != SANDBOX_STOPPED {
+        return Outcome {
+            machine: machine,
+            reply: Reply::Wait,
+            events: Vec::new(),
+        };
+    }
+    // WaitSandboxResponse: exit_status 1, exited_at 2.
+    let mut reply = Vec::new();
+    reply = put_varint_field(reply, 1, 0);
+    reply = exit_stamp(reply, 2, machine.sandbox_exited_at);
+    answered(machine, reply)
+}
+
+/// Sandbox SandboxStatus: the state as the string the current code
+/// sends, with the pid and the recorded times.
+fn sandbox_status(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    if machine.sandbox == SANDBOX_NONE || !bytes_eq(&machine.sandbox_id, &id) {
+        return refused(machine, Error::SandboxNotFound);
+    }
+    let state: &[u8] = if machine.sandbox == SANDBOX_CREATED {
+        b"created"
+    } else if machine.sandbox == SANDBOX_RUNNING {
+        b"running"
+    } else {
+        b"stopped"
+    };
+    // SandboxStatusResponse: sandbox_id 1, pid 2, state 3,
+    // created_at 5, exited_at 6.
+    let mut reply = Vec::new();
+    reply = put_bytes_field(reply, 1, &machine.sandbox_id);
+    reply = put_varint_field(reply, 2, machine.sandbox_pid as u64);
+    reply = put_bytes_field(reply, 3, state);
+    if machine.sandbox_created_at != 0 {
+        reply = put_timestamp(reply, 5, machine.sandbox_created_at, 0);
+    }
+    reply = exit_stamp(reply, 6, machine.sandbox_exited_at);
+    answered(machine, reply)
+}
+
+/// Sandbox PingSandbox: the sandbox is there, or it is not.
+fn sandbox_ping(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    if machine.sandbox == SANDBOX_NONE || !bytes_eq(&machine.sandbox_id, &id) {
+        return refused(machine, Error::SandboxNotFound);
+    }
+    answered(machine, Vec::new())
+}
+
+/// The one entry point: a decoded request against the state, with
+/// the facts of the moment. An unknown service is the router's
+/// refusal, UNIMPLEMENTED.
+pub fn dispatch(machine: Machine, request: Request, facts: Facts) -> Outcome {
+    if bytes_eq(&request.service, SERVICE_TASK) {
+        return dispatch_task(machine, &request.method, &request.payload, facts);
+    }
+    if bytes_eq(&request.service, SERVICE_SANDBOX) {
+        return dispatch_sandbox(machine, &request.method, &request.payload, facts);
+    }
+    Outcome {
+        machine: machine,
+        reply: Reply::Refused(CODE_UNIMPLEMENTED, bytes_of(b"service not served")),
+        events: Vec::new(),
+    }
+}
+
+/// The runtime's report that a process exited (in the current code,
+/// the exit monitor's TaskExit path): the process the pid names stops
+/// with the status given, and the exit is published. A pid the
+/// machine does not hold changes nothing and publishes nothing.
+pub fn report_exit(machine: Machine, pid: u32, exit_status: u32, facts: Facts) -> Outcome {
+    let mut machine = machine;
+    for index in 0..machine.containers.len() {
+        if machine.containers[index].pid == pid && machine.containers[index].state != STATUS_STOPPED {
+            machine.containers[index].state = STATUS_STOPPED;
+            machine.containers[index].exit_status = exit_status;
+            machine.containers[index].exited_at = facts.now_secs;
+            let id = machine.containers[index].id.clone();
+            // TaskExit: container_id 1, id 2, pid 3, exit_status 4,
+            // exited_at 5.
+            let mut event = Vec::new();
+            event = put_bytes_field(event, 1, &id);
+            event = put_varint_field(event, 3, pid as u64);
+            event = put_varint_field(event, 4, exit_status as u64);
+            event = put_timestamp(event, 5, facts.now_secs, facts.now_nanos);
+            let envelope = envelope(&machine, facts, b"/tasks/exit", b"TaskExit", event);
+            return Outcome {
+                machine: machine,
+                reply: Reply::Payload(Vec::new()),
+                events: one_event(envelope),
+            };
+        }
+        let exec_index = find_exec_by_pid(&machine.containers[index], pid);
+        if let Some(exec_index) = exec_index {
+            if machine.containers[index].execs[exec_index].state != STATUS_STOPPED {
+                machine.containers[index].execs[exec_index].state = STATUS_STOPPED;
+                machine.containers[index].execs[exec_index].exit_status = exit_status;
+                machine.containers[index].execs[exec_index].exited_at = facts.now_secs;
+                let id = machine.containers[index].id.clone();
+                let exec_id = machine.containers[index].execs[exec_index].id.clone();
+                let mut event = Vec::new();
+                event = put_bytes_field(event, 1, &id);
+                event = put_bytes_field(event, 2, &exec_id);
+                event = put_varint_field(event, 3, pid as u64);
+                event = put_varint_field(event, 4, exit_status as u64);
+                event = put_timestamp(event, 5, facts.now_secs, facts.now_nanos);
+                let envelope = envelope(&machine, facts, b"/tasks/exit", b"TaskExit", event);
+                return Outcome {
+                    machine: machine,
+                    reply: Reply::Payload(Vec::new()),
+                    events: one_event(envelope),
+                };
+            }
+        }
+    }
+    Outcome {
+        machine: machine,
+        reply: Reply::Payload(Vec::new()),
+        events: Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------
+// The management server's decisions (§2, inventory §7). The server
+// is HTTP/1 over a unix socket; its messages are decided here like
+// the ttrpc requests — the shell parses no policy. The head parser
+// reads the request line and where the body begins; the route table
+// names the operation a method and path pair asks for.
+
+/// A management operation.
+#[derive(Clone, Copy)]
+pub enum Mgmt {
+    /// `GET /agent-url`
+    AgentUrl,
+    /// `GET` or `PUT /iptables` (false) or `/ip6tables` (true).
+    Iptables(bool, bool),
+    /// `GET /direct-volume/stats`
+    VolumeStats,
+    /// `POST /direct-volume/resize`
+    VolumeResize,
+    /// `GET /metrics`
+    Metrics,
+    /// `PUT /policy`
+    PutPolicy,
+    /// Anything else: not a management operation.
+    Unknown,
+}
+
+/// Whether `path` begins with `prefix`.
+fn path_starts(path: &[u8], prefix: &[u8]) -> bool {
+    if path.len() < prefix.len() {
+        return false;
+    }
+    bytes_eq(&path[0..prefix.len()], prefix)
+}
+
+/// The operation a method and path ask for. Query strings ride on
+/// the path, as the current server's router matches them.
+pub fn mgmt_route(method: &[u8], path: &[u8]) -> Mgmt {
+    if bytes_eq(method, b"GET") && bytes_eq(path, b"/agent-url") {
+        return Mgmt::AgentUrl;
+    }
+    if bytes_eq(path, b"/iptables") {
+        if bytes_eq(method, b"GET") {
+            return Mgmt::Iptables(false, false);
+        }
+        if bytes_eq(method, b"PUT") {
+            return Mgmt::Iptables(false, true);
+        }
+    }
+    if bytes_eq(path, b"/ip6tables") {
+        if bytes_eq(method, b"GET") {
+            return Mgmt::Iptables(true, false);
+        }
+        if bytes_eq(method, b"PUT") {
+            return Mgmt::Iptables(true, true);
+        }
+    }
+    if bytes_eq(method, b"GET") && (bytes_eq(path, b"/direct-volume/stats") || path_starts(path, b"/direct-volume/stats?")) {
+        return Mgmt::VolumeStats;
+    }
+    if bytes_eq(method, b"POST") && bytes_eq(path, b"/direct-volume/resize") {
+        return Mgmt::VolumeResize;
+    }
+    if bytes_eq(method, b"GET") && bytes_eq(path, b"/metrics") {
+        return Mgmt::Metrics;
+    }
+    if bytes_eq(method, b"PUT") && bytes_eq(path, b"/policy") {
+        return Mgmt::PutPolicy;
+    }
+    Mgmt::Unknown
+}
+
+/// Reads an HTTP request head: the method, the path, and the offset
+/// where the body begins (just past the blank line that ends the
+/// head). `None` when the head is not an HTTP/1 request line followed
+/// by headers and a blank line.
+pub fn parse_http_head(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
+    // The request line ends at the first CRLF; the head ends at the
+    // first empty line (CRLF CRLF).
+    let mut line_end: Option<usize> = None;
+    let mut head_end: Option<usize> = None;
+    if bytes.len() >= 2 {
+        for i in 0..bytes.len() - 1 {
+            if bytes[i] == 13 && bytes[i + 1] == 10 {
+                if line_end.is_none() {
+                    line_end = Some(i);
+                }
+                if i + 3 < bytes.len() && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+                    head_end = Some(i + 4);
+                    break;
+                }
+            }
+        }
+    }
+    let line_end = match line_end {
+        Some(end) => end,
+        None => return None,
+    };
+    let head_end = match head_end {
+        Some(end) => end,
+        None => return None,
+    };
+    // Two spaces split the request line into method, path, version.
+    let mut first_space: Option<usize> = None;
+    let mut second_space: Option<usize> = None;
+    for i in 0..line_end {
+        if bytes[i] == 32 {
+            if first_space.is_none() {
+                first_space = Some(i);
+            } else if second_space.is_none() {
+                second_space = Some(i);
+            }
+        }
+    }
+    let first = match first_space {
+        Some(at) => at,
+        None => return None,
+    };
+    let second = match second_space {
+        Some(at) => at,
+        None => return None,
+    };
+    if first == 0 || second <= first + 1 {
+        return None;
+    }
+    if !bytes_eq(&bytes[second + 1..line_end], b"HTTP/1.1") {
+        return None;
+    }
+    let mut method = Vec::new();
+    for i in 0..first {
+        method.push(bytes[i]);
+    }
+    let mut path = Vec::new();
+    for i in first + 1..second {
+        path.push(bytes[i]);
+    }
+    Some((method, path, head_end))
+}
+
+// ---------------------------------------------------------------------
+// Persisted state and the Delete plan (§3.4). The format is KEPT
+// (inventory §10): the state file is the baseline's `SandboxState`
+// JSON. The core reads it with two total extractors — the fields the
+// Delete action plans from — and writes the bootstrap-shaped record
+// the shell persists in this unit. The full state encoder is the
+// runtime core's (17-03), against the same format.
+
+/// The index just past the first occurrence of `needle`, if it occurs.
+fn find_after(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return None;
+    }
+    for i in 0..(bytes.len() - needle.len() + 1) {
+        if bytes_eq(&bytes[i..i + needle.len()], needle) {
+            return Some(i + needle.len());
+        }
+    }
+    None
+}
+
+/// Skips JSON whitespace from an index.
+fn json_skip_ws(bytes: &[u8], at: usize) -> usize {
+    let mut at = at;
+    for _ in 0..bytes.len() {
+        if at < bytes.len() && (bytes[at] == 32 || bytes[at] == 9 || bytes[at] == 10 || bytes[at] == 13) {
+            at += 1;
+        }
+    }
+    at
+}
+
+/// The four hex digits at `at`, as a number.
+fn json_hex4(bytes: &[u8], at: usize) -> Option<u64> {
+    if at + 3 >= bytes.len() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for i in 0..4usize {
+        let byte = bytes[at + i];
+        let digit: u64 = if byte >= 48 && byte <= 57 {
+            (byte - 48) as u64
+        } else if byte >= 65 && byte <= 70 {
+            (byte - 55) as u64
+        } else if byte >= 97 && byte <= 102 {
+            (byte - 87) as u64
+        } else {
+            return None;
+        };
+        value = (value * 16) + digit;
+    }
+    Some(value)
+}
+
+/// The string value of a JSON field: the first `"<key>"` in the
+/// bytes, a colon, and a string. Escapes are read as the characters
+/// they name, including `\u` escapes (UTF-8 encoded, surrogate pairs
+/// combined). `None` when the field is absent or its value is not a
+/// string.
+pub fn json_string(bytes: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let mut quoted = Vec::new();
+    quoted.push(34);
+    quoted = put_raw(quoted, key);
+    quoted.push(34);
+    let after_key = match find_after(bytes, &quoted) {
+        Some(at) => at,
+        None => return None,
+    };
+    let mut at = json_skip_ws(bytes, after_key);
+    if at >= bytes.len() || bytes[at] != 58 {
+        return None;
+    }
+    at = json_skip_ws(bytes, at + 1);
+    if at >= bytes.len() || bytes[at] != 34 {
+        return None;
+    }
+    at += 1;
+    let mut value = Vec::new();
+    for _ in 0..bytes.len() {
+        if at >= bytes.len() {
+            return None;
+        }
+        let byte = bytes[at];
+        if byte == 34 {
+            return Some(value);
+        }
+        if byte == 92 {
+            if at + 1 >= bytes.len() {
+                return None;
+            }
+            let escaped = bytes[at + 1];
+            if escaped == 110 {
+                value.push(10);
+            } else if escaped == 116 {
+                value.push(9);
+            } else if escaped == 114 {
+                value.push(13);
+            } else if escaped == 98 {
+                value.push(8);
+            } else if escaped == 102 {
+                value.push(12);
+            } else if escaped == 117 {
+                let code = match json_hex4(bytes, at + 2) {
+                    Some(code) => code,
+                    None => return None,
+                };
+                at += 6;
+                let mut codepoint = code;
+                if code >= 55296 && code <= 56319 {
+                    let mut paired = false;
+                    if at + 1 < bytes.len() && bytes[at] == 92 && bytes[at + 1] == 117 {
+                        if let Some(low) = json_hex4(bytes, at + 2) {
+                            if low >= 56320 && low <= 57343 {
+                                codepoint = 65536 + ((code - 55296) * 1024) + (low - 56320);
+                                at += 6;
+                                paired = true;
+                            }
+                        }
+                    }
+                    if !paired {
+                        codepoint = 63;
+                    }
+                } else if code >= 56320 && code <= 57343 {
+                    codepoint = 63;
+                }
+                if codepoint < 128 {
+                    value.push(codepoint as u8);
+                } else if codepoint < 2048 {
+                    value.push((192 + (codepoint / 64)) as u8);
+                    value.push((128 + (codepoint % 64)) as u8);
+                } else if codepoint < 65536 {
+                    value.push((224 + (codepoint / 4096)) as u8);
+                    value.push((128 + ((codepoint / 64) % 64)) as u8);
+                    value.push((128 + (codepoint % 64)) as u8);
+                } else {
+                    value.push((240 + (codepoint / 262144)) as u8);
+                    value.push((128 + ((codepoint / 4096) % 64)) as u8);
+                    value.push((128 + ((codepoint / 64) % 64)) as u8);
+                    value.push((128 + (codepoint % 64)) as u8);
+                }
+            } else {
+                value.push(escaped);
+            }
+            if escaped != 117 {
+                at += 2;
+            }
+        } else {
+            value.push(byte);
+            at += 1;
+        }
+    }
+    None
+}
+
+/// The number value of a JSON field, read as an unsigned integer.
+pub fn json_u64(bytes: &[u8], key: &[u8]) -> Option<u64> {
+    let mut quoted = Vec::new();
+    quoted.push(34);
+    quoted = put_raw(quoted, key);
+    quoted.push(34);
+    let after_key = match find_after(bytes, &quoted) {
+        Some(at) => at,
+        None => return None,
+    };
+    let mut at = json_skip_ws(bytes, after_key);
+    if at >= bytes.len() || bytes[at] != 58 {
+        return None;
+    }
+    at = json_skip_ws(bytes, at + 1);
+    let mut value: u64 = 0;
+    let mut digits = 0;
+    let mut active = true;
+    for _ in 0..bytes.len() {
+        if active && at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
+            let digit = (bytes[at] - 48) as u64;
+            if value > 1844674407370955161 || (value == 1844674407370955161 && digit > 5) {
+                return None;
+            }
+            value = (value * 10) + digit;
+            digits += 1;
+            at += 1;
+        } else {
+            active = false;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    Some(value)
+}
+
+/// The state record the shell persists in this unit: the kept
+/// format's bootstrap shape (inventory §10), with the sandbox type
+/// the baseline writes and the exit confirmation the machine's state
+/// carries. The runtime core (17-03) writes the full record against
+/// the same format.
+pub fn encode_state(machine: &Machine) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_raw(out, b"{\"sandbox_type\":\"virt_container\",\"resource\":null,\"hypervisor\":null,\"vmm_exit_confirmed\":");
+    if machine.sandbox == SANDBOX_STOPPED {
+        out = put_raw(out, b"true");
+    } else {
+        out = put_raw(out, b"false");
+    }
+    out = put_raw(out, b",\"config_path\":null,\"created_netns\":null,\"bootstrap\":true,\"keep_abnormal\":null}");
+    out
+}
+
+/// What the Delete action does with a state file.
+#[derive(Clone, Drop)]
+pub struct DeletePlan {
+    /// Whether a state record was found at all.
+    pub found: bool,
+    /// The recorded sandbox type, when the record names one.
+    pub sandbox_type: Vec<u8>,
+    /// The recorded configuration path, when the record names one.
+    pub config_path: Vec<u8>,
+    /// The `DeleteResponse` the action answers on stdout, encoded.
+    pub response: Vec<u8>,
+}
+
+/// Plans a Delete from the persisted state (§1.1, §3.4): the response
+/// the current code gives — the sandbox's pid when the record carries
+/// one, the killed exit status 128 + SIGKILL the cleanup defaults to,
+/// and the time now — and the record's own fields for the cleanup.
+/// No state file is a plan too: the same response, nothing recorded.
+pub fn plan_delete(state_json: &[u8], now_secs: u64, now_nanos: u32) -> DeletePlan {
+    let sandbox_type = match json_string(state_json, b"sandbox_type") {
+        Some(value) => value,
+        None => Vec::new(),
+    };
+    let config_path = match json_string(state_json, b"config_path") {
+        Some(value) => value,
+        None => Vec::new(),
+    };
+    let pid = match json_u64(state_json, b"pid") {
+        Some(value) => {
+            if value > 4294967295 {
+                0
+            } else {
+                value as u32
+            }
+        }
+        None => 0,
+    };
+    // DeleteResponse: pid 1, exit_status 2, exited_at 3.
+    let mut response = Vec::new();
+    response = put_varint_field(response, 1, pid as u64);
+    response = put_varint_field(response, 2, 137);
+    response = put_timestamp(response, 3, now_secs, now_nanos);
+    DeletePlan {
+        found: json_skip_ws(state_json, 0) < state_json.len(),
+        sandbox_type,
+        config_path,
+        response,
+    }
+}
+
+// ---------------------------------------------------------------------
+// The introspection the Version and Info actions answer
+// (inventory §3.7): `RuntimeInfo` — a name, a `RuntimeVersion`
+// (version, revision), and no options in this unit.
+
+/// Encodes one `RuntimeInfo` message from the strings the shell
+/// supplies: the name, the version and revision, and the one
+/// annotation the current code's Info carries — a map entry at
+/// field 4, itself a message of key 1 and value 2.
+pub fn encode_runtime_info(
+    name: &[u8],
+    version: &[u8],
+    revision: &[u8],
+    annotation_key: &[u8],
+    annotation_value: &[u8],
+) -> Vec<u8> {
+    let mut inner = Vec::new();
+    inner = put_bytes_field(inner, 1, version);
+    inner = put_bytes_field(inner, 2, revision);
+    let mut entry = Vec::new();
+    entry = put_bytes_field(entry, 1, annotation_key);
+    entry = put_bytes_field(entry, 2, annotation_value);
+    let mut out = Vec::new();
+    out = put_bytes_field(out, 1, name);
+    out = put_bytes_field(out, 2, &inner);
+    out = put_bytes_field(out, 4, &entry);
+    out
+}
+
+#[test]
+fn headers_round_trip_and_refuse() {
+    let bytes = header_bytes(300, 7, TYPE_REQUEST, 0);
+    assert!(bytes.len() == HEADER_LEN);
+    let header = parse_header(&bytes).unwrap();
+    assert!(header.length == 300 && header.stream_id == 7 && header.kind == TYPE_REQUEST);
+    assert!(parse_header(&bytes[0..9]).is_none());
+    let oversize = header_bytes(MAX_MESSAGE + 1, 1, TYPE_REQUEST, 0);
+    assert!(parse_header(&oversize).is_none());
+    let at_max = header_bytes(MAX_MESSAGE, 1, TYPE_REQUEST, 0);
+    assert!(parse_header(&at_max).is_some());
+}
+
+#[test]
+fn wire_round_trip() {
+    // A Create-shaped message: id 1, bundle 2, terminal 4.
+    let mut msg = Vec::new();
+    msg = put_bytes_field(msg, 1, b"container-1");
+    msg = put_bytes_field(msg, 2, b"/bundle");
+    msg = put_varint_field(msg, 4, 1);
+    msg = put_varint_field(msg, 9, 18446744073709551615);
+    let fields = parse_fields(&msg).unwrap();
+    assert!(bytes_eq(&field_bytes(&fields, 1).unwrap(), b"container-1"));
+    assert!(field_varint(&fields, 4) == Some(1));
+    assert!(field_varint(&fields, 9) == Some(18446744073709551615));
+    assert!(field_bytes(&fields, 3).is_none());
+    // Truncations and bad wire types refuse, never trap.
+    assert!(parse_fields(&msg[0..3]).is_none());
+    assert!(parse_fields(&[0]).is_none());
+    assert!(parse_fields(&[3]).is_none());
+    assert!(parse_fields(&[255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]).is_none());
+    // Field numbers above the protobuf maximum (2^29 - 1) refuse.
+    assert!(parse_fields(&[130, 128, 128, 128, 128, 16, 0]).is_none());
+}
+
+#[test]
+fn request_envelope_round_trip() {
+    let mut payload = Vec::new();
+    payload = put_bytes_field(payload, 1, b"sandbox-1");
+    let bytes = encode_request(SERVICE_TASK, b"Create", &payload);
+    let request = decode_request(&bytes).unwrap();
+    assert!(bytes_eq(&request.service, SERVICE_TASK));
+    assert!(bytes_eq(&request.method, b"Create"));
+    assert!(bytes_eq(&request.payload, &payload));
+    let refused = encode_response(CODE_NOT_FOUND, b"container not found", &[]);
+    let fields = parse_fields(&refused).unwrap();
+    assert!(field_present(&fields, 1));
+}
+
+/// A machine with a running sandbox, for the lifecycle tests.
+#[cfg(test)]
+fn running_machine() -> Machine {
+    let mut machine = Machine {
+        namespace: b"default".to_vec(),
+        shim_pid: 4242,
+        version: b"0.0.0-test".to_vec(),
+        sandbox: SANDBOX_NONE,
+        sandbox_id: Vec::new(),
+        sandbox_pid: 0,
+        sandbox_created_at: 0,
+        sandbox_exited_at: 0,
+        containers: Vec::new(),
+    };
+    let facts = Facts {
+        now_secs: 1000,
+        now_nanos: 0,
+        fresh_pid: 5000,
+    };
+    let mut create = Vec::new();
+    create = put_bytes_field(create, 1, b"sandbox-1");
+    let outcome = dispatch(
+        machine.clone(),
+        Request {
+            service: SERVICE_SANDBOX.to_vec(),
+            method: b"CreateSandbox".to_vec(),
+            payload: create,
+        },
+        facts,
+    );
+    machine = outcome.machine;
+    let mut start = Vec::new();
+    start = put_bytes_field(start, 1, b"sandbox-1");
+    let outcome = dispatch(
+        machine.clone(),
+        Request {
+            service: SERVICE_SANDBOX.to_vec(),
+            method: b"StartSandbox".to_vec(),
+            payload: start,
+        },
+        facts,
+    );
+    outcome.machine
+}
+
+#[cfg(test)]
+fn task_request(method: &[u8], payload: Vec<u8>) -> Request {
+    Request {
+        service: SERVICE_TASK.to_vec(),
+        method: method.to_vec(),
+        payload,
+    }
+}
+
+#[test]
+fn lifecycle_and_the_named_refusals() {
+    let facts = Facts {
+        now_secs: 2000,
+        now_nanos: 0,
+        fresh_pid: 5001,
+    };
+    let machine = running_machine();
+    // Create a container.
+    let mut create = Vec::new();
+    create = put_bytes_field(create, 1, b"container-1");
+    create = put_bytes_field(create, 2, b"/bundle");
+    let outcome = dispatch(machine.clone(), task_request(b"Create", create.clone()), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    assert!(outcome.events.len() == 1);
+    let machine = outcome.machine;
+    // Duplicate create refuses, generically (§3.3).
+    let outcome = dispatch(machine.clone(), task_request(b"Create", create), facts);
+    match outcome.reply {
+        Reply::Refused(code, _) => assert!(code == CODE_UNKNOWN),
+        _ => panic!(),
+    }
+    // Exec into a created (not started) container refuses (step 4).
+    let mut exec = Vec::new();
+    exec = put_bytes_field(exec, 1, b"container-1");
+    exec = put_bytes_field(exec, 2, b"exec-1");
+    let outcome = dispatch(machine.clone(), task_request(b"Exec", exec.clone()), facts);
+    assert!(matches!(outcome.reply, Reply::Refused(_, _)));
+    // Delete of a running container refuses — start it first.
+    let mut start = Vec::new();
+    start = put_bytes_field(start, 1, b"container-1");
+    let outcome = dispatch(machine.clone(), task_request(b"Start", start), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    assert!(outcome.events.len() == 1);
+    let machine = outcome.machine;
+    let mut delete = Vec::new();
+    delete = put_bytes_field(delete, 1, b"container-1");
+    let outcome = dispatch(machine.clone(), task_request(b"Delete", delete.clone()), facts);
+    assert!(matches!(outcome.reply, Reply::Refused(_, _)));
+    // Wait holds while the container runs.
+    let mut wait = Vec::new();
+    wait = put_bytes_field(wait, 1, b"container-1");
+    let outcome = dispatch(machine.clone(), task_request(b"Wait", wait.clone()), facts);
+    assert!(matches!(outcome.reply, Reply::Wait));
+    // The exit arrives; wait now answers it, and the exit published.
+    let outcome = report_exit(machine.clone(), 5001, 137, facts);
+    assert!(outcome.events.len() == 1);
+    let machine = outcome.machine;
+    let outcome = dispatch(machine.clone(), task_request(b"Wait", wait), facts);
+    match outcome.reply {
+        Reply::Payload(payload) => {
+            let fields = parse_fields(&payload).unwrap();
+            assert!(field_varint(&fields, 1) == Some(137));
+        }
+        _ => panic!(),
+    }
+    // Kill of a terminated process is NOT_FOUND (§3.3).
+    let mut kill = Vec::new();
+    kill = put_bytes_field(kill, 1, b"container-1");
+    let outcome = dispatch(machine.clone(), task_request(b"Kill", kill), facts);
+    match outcome.reply {
+        Reply::Refused(code, _) => assert!(code == CODE_NOT_FOUND),
+        _ => panic!(),
+    }
+    // Exec into a stopped container refuses (step 12).
+    let outcome = dispatch(machine.clone(), task_request(b"Exec", exec), facts);
+    assert!(matches!(outcome.reply, Reply::Refused(_, _)));
+    // Delete now works, and the container is gone.
+    let outcome = dispatch(machine.clone(), task_request(b"Delete", delete), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    let machine = outcome.machine;
+    let mut state = Vec::new();
+    state = put_bytes_field(state, 1, b"container-1");
+    let outcome = dispatch(machine, task_request(b"State", state), facts);
+    match outcome.reply {
+        Reply::Refused(code, _) => assert!(code == CODE_NOT_FOUND),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn unserved_methods_and_services_refuse_unimplemented() {
+    let facts = Facts {
+        now_secs: 1,
+        now_nanos: 0,
+        fresh_pid: 1,
+    };
+    let machine = running_machine();
+    let outcome = dispatch(
+        machine.clone(),
+        Request {
+            service: SERVICE_SANDBOX.to_vec(),
+            method: b"SandboxMetrics".to_vec(),
+            payload: Vec::new(),
+        },
+        facts,
+    );
+    match outcome.reply {
+        Reply::Refused(code, _) => assert!(code == CODE_UNIMPLEMENTED),
+        _ => panic!(),
+    }
+    let outcome = dispatch(
+        machine,
+        Request {
+            service: b"containerd.images.v1.Images".to_vec(),
+            method: b"Get".to_vec(),
+            payload: Vec::new(),
+        },
+        facts,
+    );
+    match outcome.reply {
+        Reply::Refused(code, _) => assert!(code == CODE_UNIMPLEMENTED),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn management_routes_are_the_inventory_table() {
+    assert!(matches!(mgmt_route(b"GET", b"/agent-url"), Mgmt::AgentUrl));
+    assert!(matches!(mgmt_route(b"PUT", b"/iptables"), Mgmt::Iptables(false, true)));
+    assert!(matches!(mgmt_route(b"GET", b"/ip6tables"), Mgmt::Iptables(true, false)));
+    assert!(matches!(
+        mgmt_route(b"GET", b"/direct-volume/stats?volume=/v"),
+        Mgmt::VolumeStats
+    ));
+    assert!(matches!(mgmt_route(b"POST", b"/direct-volume/resize"), Mgmt::VolumeResize));
+    assert!(matches!(mgmt_route(b"GET", b"/metrics"), Mgmt::Metrics));
+    assert!(matches!(mgmt_route(b"PUT", b"/policy"), Mgmt::PutPolicy));
+    assert!(matches!(mgmt_route(b"DELETE", b"/metrics"), Mgmt::Unknown));
+    assert!(matches!(mgmt_route(b"GET", b"/direct-volume/statsXYZ"), Mgmt::Unknown));
+    assert!(matches!(mgmt_route(b"GET", b"/direct-volume/stats"), Mgmt::VolumeStats));
+    let head = b"GET /metrics HTTP/1.1\r\nHost: a\r\n\r\n{}";
+    let (method, path, body_at) = parse_http_head(head).unwrap();
+    assert!(bytes_eq(&method, b"GET"));
+    assert!(bytes_eq(&path, b"/metrics"));
+    assert!(body_at == head.len() - 2);
+    assert!(parse_http_head(b"garbage").is_none());
+}
+
+#[test]
+fn delete_plans_from_the_kept_format() {
+    let machine = running_machine();
+    let state = encode_state(&machine);
+    assert!(bytes_eq(
+        &json_string(&state, b"sandbox_type").unwrap(),
+        b"virt_container"
+    ));
+    let plan = plan_delete(&state, 3000, 0);
+    assert!(plan.found);
+    let fields = parse_fields(&plan.response).unwrap();
+    assert!(field_varint(&fields, 2) == Some(137));
+    let empty = plan_delete(&[], 3000, 0);
+    assert!(!empty.found);
+    assert!(json_u64(b"{\"pid\":99999999999999999999}", b"pid").is_none());
+    let overflow = plan_delete(b"{\"sandbox_type\":\"x\",\"pid\":4294967296}", 3000, 0);
+    let overflow_fields = parse_fields(&overflow.response).unwrap();
+    assert!(field_varint(&overflow_fields, 1) == Some(0));
+}
+
+#[test]
+fn create_decodes_flat_request_and_exec_refuses_empty_id() {
+    let facts = Facts {
+        now_secs: 2000,
+        now_nanos: 0,
+        fresh_pid: 5002,
+    };
+    let machine = running_machine();
+    let mut create = Vec::new();
+    create = put_bytes_field(create, 1, b"container-1");
+    create = put_bytes_field(create, 2, b"/bundle");
+    create = put_varint_field(create, 4, 1);
+    create = put_bytes_field(create, 5, b"/in");
+    create = put_bytes_field(create, 6, b"/out");
+    create = put_bytes_field(create, 7, b"/err");
+    let outcome = dispatch(machine.clone(), task_request(b"Create", create), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    let container = &outcome.machine.containers[0];
+    assert!(bytes_eq(&container.stdin, b"/in"));
+    assert!(bytes_eq(&container.stdout, b"/out"));
+    assert!(bytes_eq(&container.stderr, b"/err"));
+    assert!(container.terminal);
+    let mut start = Vec::new();
+    start = put_bytes_field(start, 1, b"container-1");
+    let outcome = dispatch(outcome.machine, task_request(b"Start", start), facts);
+    let mut exec = Vec::new();
+    exec = put_bytes_field(exec, 1, b"container-1");
+    let outcome = dispatch(outcome.machine, task_request(b"Exec", exec), facts);
+    assert!(matches!(outcome.reply, Reply::Refused(_, _)));
+}
+
+#[test]
+fn decoder_fuzz_is_total() {
+    // The Phase 5 standard, in the verdict core's shape: a fixed
+    // splitmix64 stream, so the same inputs are tried on every run.
+    let mut state = 0x243F6A8885A308D3u64;
+    let mut next = move || {
+        state = state.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    };
+    let machine = running_machine();
+    let facts = Facts {
+        now_secs: 4000,
+        now_nanos: 0,
+        fresh_pid: 6000,
+    };
+    for round in 0..20000u32 {
+        let length = (next() % 65) as usize;
+        let mut bytes = Vec::new();
+        for _ in 0..length {
+            bytes.push((next() % 256) as u8);
+        }
+        // Every decoder answers or refuses; none traps.
+        let _ = parse_fields(&bytes);
+        let _ = parse_header(&bytes);
+        let _ = parse_http_head(&bytes);
+        let _ = json_string(&bytes, b"sandbox_type");
+        let _ = json_u64(&bytes, b"pid");
+        let _ = plan_delete(&bytes, 4000, 0);
+        if let Some(request) = decode_request(&bytes) {
+            let _ = dispatch(machine.clone(), request, facts);
+        }
+        // Mutations of a valid request reach further into dispatch.
+        if round % 3 == 0 {
+            let mut payload = Vec::new();
+            payload = put_bytes_field(payload, 1, b"container-1");
+            let mut valid = encode_request(SERVICE_TASK, b"State", &payload);
+            if !valid.is_empty() {
+                let at = (next() % (valid.len() as u64)) as usize;
+                valid[at] = (next() % 256) as u8;
+            }
+            if let Some(request) = decode_request(&valid) {
+                let _ = dispatch(machine.clone(), request, facts);
+            }
+        }
+    }
+}
+
+#[test]
+fn round_two_findings() {
+    let facts = Facts {
+        now_secs: 2000,
+        now_nanos: 0,
+        fresh_pid: 5001,
+    };
+    let machine = running_machine();
+    // An empty container id is malformed, as an empty exec id is.
+    let outcome = dispatch(machine.clone(), task_request(b"Create", Vec::new()), facts);
+    match outcome.reply {
+        Reply::Refused(code, _) => assert!(code == CODE_UNKNOWN),
+        _ => panic!(),
+    }
+    let mut create = Vec::new();
+    create = put_bytes_field(create, 1, b"container-1");
+    create = put_bytes_field(create, 2, b"/bundle");
+    create = put_varint_field(create, 4, 1);
+    create = put_bytes_field(create, 5, b"/in");
+    let outcome = dispatch(machine, task_request(b"Create", create), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    // The create event's TaskIO carries the terminal flag (field 4).
+    let env_fields = parse_fields(&outcome.events[0]).unwrap();
+    let any_fields = parse_fields(&field_bytes(&env_fields, 4).unwrap()).unwrap();
+    let event_fields = parse_fields(&field_bytes(&any_fields, 2).unwrap()).unwrap();
+    let io_fields = parse_fields(&field_bytes(&event_fields, 4).unwrap()).unwrap();
+    assert!(field_varint(&io_fields, 4) == Some(1));
+    let mut machine = outcome.machine;
+    // Update's field 2 is resources, not an exec id.
+    let mut upd = Vec::new();
+    upd = put_bytes_field(upd, 1, b"container-1");
+    upd = put_bytes_field(upd, 2, b"resources");
+    let outcome = dispatch(machine, task_request(b"Update", upd), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    machine = outcome.machine;
+    let mut start = Vec::new();
+    start = put_bytes_field(start, 1, b"container-1");
+    let outcome = dispatch(machine, task_request(b"Start", start), facts);
+    machine = outcome.machine;
+    let mut exec = Vec::new();
+    exec = put_bytes_field(exec, 1, b"container-1");
+    exec = put_bytes_field(exec, 2, b"exec-1");
+    let outcome = dispatch(machine, task_request(b"Exec", exec.clone()), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    machine = outcome.machine;
+    let mut pause = Vec::new();
+    pause = put_bytes_field(pause, 1, b"container-1");
+    let outcome = dispatch(machine, task_request(b"Pause", pause), facts);
+    machine = outcome.machine;
+    // Starting the exec while its container is paused refuses.
+    let outcome = dispatch(machine, task_request(b"Start", exec), facts);
+    match outcome.reply {
+        Reply::Refused(code, _) => assert!(code == CODE_UNKNOWN),
+        _ => panic!(),
+    }
+    assert!(bytes_eq(
+        &json_string(b"{\"sandbox_type\":\"a\\u0041\\b\\f\"}", b"sandbox_type").unwrap(),
+        b"aA\x08\x0c"
+    ));
+    assert!(bytes_eq(
+        &json_string(b"{\"config_path\":\"x\\u20acy\"}", b"config_path").unwrap(),
+        b"x\xe2\x82\xacy"
+    ));
+    assert!(json_u64(b"{\"pid\":18446744073709551615}", b"pid") == Some(18446744073709551615));
+    assert!(json_u64(b"{\"pid\":18446744073709551616}", b"pid").is_none());
+    assert!(plan_delete(b"{\"sandbox_type\":null,\"config_path\":\"/cfg\"}", 1, 0).found);
+    assert!(!plan_delete(b"", 1, 0).found);
+    let mut big = Vec::new();
+    for _ in 0..200000u32 {
+        big.push(65);
+    }
+    let mut msg = Vec::new();
+    msg = put_bytes_field(msg, 1, &big);
+    let fields = parse_fields(&msg).unwrap();
+    assert!(field_bytes(&fields, 1).unwrap().len() == 200000);
+}
