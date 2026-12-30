@@ -239,7 +239,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Success Criteria** (what must be TRUE):
   1. The baseline suite passes with the Rust runtime removed
 **Plans**: 7 (`.planning/phase-17-plan.md`)
-- [ ] 17-01: The replacement inventory made exhaustive from the tree — every Task and Sandbox
+- [x] 17-01: The replacement inventory made exhaustive from the tree — every Task and Sandbox
   method's path through the manager and handlers to the hypervisor, agent and resource surfaces,
   every management-server operation/message type and outbound event envelope (beyond the 24
   ttrpc methods), the hypervisor-seam decision, the agent-method subset, the persist format and
