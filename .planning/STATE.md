@@ -3,7 +3,7 @@
 - Milestone: v1.0 Foundation. Its code is landed; the phases that follow it in
   ROADMAP.md have landed as code too, and a phase is marked complete there only
   when its own success criteria are evidenced.
-- Current position (2026-12-30): main carries PRs #1 to #39 (PR #35,
+- Current position (2026-12-30): main carries PRs #1 to #42 (PR #35,
   the Phase 16 phase plan; PR #36, the W3-prep write-back; PR #37, unit
   16-02; PR #38, unit 16-04; PR #39, the Phase 17 phase plan). Unit
   17-01 (the Phase 17 replacement inventory) is in flight as this
@@ -334,3 +334,25 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   `yakuza-kata-rattle-2026-12-29-w5build`. D-C untouched: W3-exec,
   16-05 and 17-06 remain gated; 17-06 also waits on the 16-06
   boundary freeze.
+
+## W5 build: unit 17-03 landed under the owner's CI waiver (2026-12-31)
+
+- Unit 17-03 (PR #42, head `9ea3617d8`) was built stacked on 17-02 and,
+  after PR #41 landed (merge commit `fd33fc9b`), was retargeted to main
+  — clean, no conflicts; the diff against main is exactly the 17-03
+  files (the `//runtime` crate, 4 files, 2,505 insertions). It merged
+  under the same owner directive as 17-02 (2026-12-31 04:17 AEDT: "for
+  the PRs we can just merge into main without all Green CI's"). Check
+  state recorded on the PR (basis comment issuecomment-8228900135):
+  its last completed runs are outage-era no-runner failures (run
+  52710896757 et al., every job failed in 2–7 s with no runner assigned
+  during the org-wide provisioning outage); no product check has passed
+  or failed on the merits for this head and no review score exists —
+  none is claimed. Local evidence from the build lane stands as
+  recorded in the programme's W5-BUILD-RECORD.md (codec fuzz proof and
+  structural verification, both exit 0); the `//runtime` Rattle
+  build+proofs leg remains owed to CI, alongside the 28
+  `//shim:shim.tests` obligations carried as 17-02's debt.
+- Next unit: 17-04 (the hypervisor seam) — the next build unit in the
+  Phase 17 sequence; 17-05 and 17-07 ungated; 17-06 still gated on D-C
+  plus the 16-06 boundary freeze.

@@ -248,7 +248,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   proved protocol core (ttrpc framing, total protobuf decode, the lifecycle state machine,
   lossless error mapping) behind a thin shell (argv, spawn-daemon start, socket serve, events
   client) — with the protocol fixture leg and the refusal leg green in CI
-- [ ] 17-03: The runtime core: the manager and handlers' decision logic in Rattle (sandbox and
+- [x] 17-03: The runtime core: the manager and handlers' decision logic in Rattle (sandbox and
   container lifecycle, the Phase 10 admission rider, persistence), outward calls only through
   the Phase 16 layer; the baseline's virt handler first (the only handler FND-05 exercises),
   the linux and wasm handlers ported or their deferral recorded and removed from the build
