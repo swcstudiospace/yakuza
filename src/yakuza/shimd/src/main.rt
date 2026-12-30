@@ -43,6 +43,9 @@
 
 use std::io::Read;
 use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
@@ -218,6 +221,66 @@ fn state_dir(id: &str) -> String {
     format!("{}/{}", root, id)
 }
 
+/// Whether `path` itself is a socket. A symlink, file or directory at
+/// that name is not ours to remove.
+fn is_socket(path: &str) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata.file_type().is_socket(),
+        Err(_) => false,
+    }
+}
+
+/// Frees `path` for a new listener: nothing to do when it is absent,
+/// an error when a daemon still answers on it or when it is anything
+/// but a stale socket.
+fn claim_socket_path(path: &str) -> Result<(), String> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    if !is_socket(path) {
+        return Err(format!("{} exists and is not a socket", path));
+    }
+    if UnixStream::connect(path).is_ok() {
+        return Err(format!("shim instance already exists: {}", path));
+    }
+    std::fs::remove_file(path).map_err(|e| format!("cannot remove stale socket {}: {}", path, e))
+}
+
+/// The inherited listener descriptor named by the environment: never a
+/// standard stream, and only ever a descriptor that is a socket.
+fn inherited_listener_fd(raw: &str) -> Option<i32> {
+    let fd = raw.parse::<i32>().ok()?;
+    if fd < 3 {
+        return None;
+    }
+    let target = std::fs::read_link(format!("/proc/self/fd/{}", fd)).ok()?;
+    if target.to_string_lossy().starts_with("socket:") {
+        Some(fd)
+    } else {
+        None
+    }
+}
+
+/// Replaces `dir/state.json` in one step, readable by the daemon's user
+/// only, so a crash never leaves Delete a half-written record.
+fn write_state(dir: &str, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let staged = format!("{}/state.json.tmp", dir);
+    // Always a new file: a leftover or a symlink at the staged name is
+    // removed, never followed, and the mode applies to what is written.
+    if std::fs::symlink_metadata(&staged).is_ok() {
+        std::fs::remove_file(&staged)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&staged, format!("{}/state.json", dir))
+}
+
 /// The wall clock as the core's facts want it.
 fn now_parts() -> (u64, u32) {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -235,12 +298,9 @@ fn start(args: &Args) -> i32 {
     }
     let address = serve_address(args);
     let path = socket_path(&address);
-    if std::path::Path::new(&path).exists() {
-        if UnixStream::connect(&path).is_ok() {
-            eprintln!("shim instance already exists: {}", path);
-            return 1;
-        }
-        let _ = std::fs::remove_file(&path);
+    if let Err(e) = claim_socket_path(&path) {
+        eprintln!("{}", e);
+        return 1;
     }
     let exe = match std::env::current_exe() {
         Ok(p) => p.to_string_lossy().into_owned(),
@@ -371,12 +431,8 @@ impl Daemon {
     /// fatal (the current code logs and continues the same way).
     fn persist(&self) {
         let dir = state_dir(&self.id);
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            eprintln!("persist: cannot create {}: {}", dir, e);
-            return;
-        }
         let bytes = shim::encode_state(&self.machine);
-        if let Err(e) = std::fs::write(format!("{}/state.json", dir), &bytes) {
+        if let Err(e) = write_state(&dir, &bytes) {
             eprintln!("persist: cannot write {}/state.json: {}", dir, e);
         }
     }
@@ -450,6 +506,7 @@ impl Daemon {
         let facts = self.facts();
         let outcome = shim::dispatch(std::mem::replace(&mut self.machine, empty_machine()), request.clone(), facts);
         let reply_is_wait = matches!(outcome.reply, shim::Reply::Wait);
+        let refused = matches!(outcome.reply, shim::Reply::Refused(..));
         if reply_is_wait {
             self.machine = outcome.machine;
             self.waits.push((stream_id, request));
@@ -460,9 +517,9 @@ impl Daemon {
         }
         // The kill synthesis: an accepted Kill ends the process in
         // this unit's structural world (17-03 owns the real one).
-        if let Some((id, signal)) = kill {
-            if signal == 9 || signal == 15 {
-                if let Some(pid) = self.pid_of(&id) {
+        if let Some((id, exec_id, signal)) = kill {
+            if !refused && (signal == 9 || signal == 15) {
+                if let Some(pid) = self.pid_of(&id, &exec_id) {
                     let facts = self.facts();
                     let outcome = shim::report_exit(
                         std::mem::replace(&mut self.machine, empty_machine()),
@@ -483,9 +540,12 @@ impl Daemon {
 
     /// The pid the core currently records for a container or exec
     /// id, learned through an internal State dispatch.
-    fn pid_of(&mut self, id: &[u8]) -> Option<u32> {
+    fn pid_of(&mut self, id: &[u8], exec_id: &[u8]) -> Option<u32> {
         let mut payload = Vec::new();
         payload = shim::put_bytes_field(payload, 1, id);
+        if !exec_id.is_empty() {
+            payload = shim::put_bytes_field(payload, 2, exec_id);
+        }
         let probe = shim::Request {
             service: shim::SERVICE_TASK.to_vec(),
             method: b"State".to_vec(),
@@ -575,8 +635,9 @@ fn empty_machine() -> shim::Machine {
     }
 }
 
-/// For a Task Kill request, the target id and signal; else None.
-fn kill_target(request: &shim::Request) -> Option<(Vec<u8>, u32)> {
+/// For a Task Kill request, the container id, the exec id (empty for
+/// the init process) and the signal; else None.
+fn kill_target(request: &shim::Request) -> Option<(Vec<u8>, Vec<u8>, u32)> {
     if !shim::bytes_eq(&request.service, shim::SERVICE_TASK) {
         return None;
     }
@@ -585,18 +646,22 @@ fn kill_target(request: &shim::Request) -> Option<(Vec<u8>, u32)> {
     }
     let fields = shim::parse_fields(&request.payload)?;
     let id = shim::field_bytes(&fields, 1)?;
+    let exec_id = shim::field_bytes(&fields, 2).unwrap_or_default();
     let signal = shim::field_varint(&fields, 3)? as u32;
-    Some((id, signal))
+    Some((id, exec_id, signal))
 }
 
 /// The run action: bind (or adopt the inherited descriptor) and
 /// serve connections until a Shutdown lands.
 fn run(args: &Args) -> i32 {
     let listener = match std::env::var("ENV_KATA_RUNTIME_BIND_FD") {
-        Ok(raw) => match raw.parse::<i32>() {
-            Ok(fd) => unsafe { UnixListener::from_raw_fd(fd) },
-            Err(_) => {
-                eprintln!("ENV_KATA_RUNTIME_BIND_FD is not a descriptor: {}", raw);
+        Ok(raw) => match inherited_listener_fd(&raw) {
+            // SAFETY: the descriptor is open, is a socket and is not a
+            // standard stream; containerd hands it to this process alone,
+            // so the listener takes its only ownership.
+            Some(fd) => unsafe { UnixListener::from_raw_fd(fd) },
+            None => {
+                eprintln!("ENV_KATA_RUNTIME_BIND_FD is not a socket descriptor: {}", raw);
                 return 1;
             }
         },
@@ -606,17 +671,15 @@ fn run(args: &Args) -> i32 {
             if let Some(parent) = std::path::Path::new(&path).parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            if let Err(e) = claim_socket_path(&path) {
+                eprintln!("{}", e);
+                return 1;
+            }
             match UnixListener::bind(&path) {
                 Ok(l) => l,
-                Err(_) => {
-                    let _ = std::fs::remove_file(&path);
-                    match UnixListener::bind(&path) {
-                        Ok(l) => l,
-                        Err(e) => {
-                            eprintln!("cannot bind {}: {}", path, e);
-                            return 1;
-                        }
-                    }
+                Err(e) => {
+                    eprintln!("cannot bind {}: {}", path, e);
+                    return 1;
                 }
             }
         }
@@ -667,7 +730,10 @@ fn delete(args: &Args) -> i32 {
         let _ = std::fs::remove_dir_all(&dir);
     }
     if !args.bundle.is_empty() {
-        let _ = std::fs::remove_file(format!("{}/shim.sock", args.bundle));
+        let socket = format!("{}/shim.sock", args.bundle);
+        if is_socket(&socket) {
+            let _ = std::fs::remove_file(&socket);
+        }
     }
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
@@ -682,6 +748,11 @@ fn main() {
         Some(a) => a,
         None => std::process::exit(2),
     };
+    // Every action below builds paths from the id.
+    if matches!(args.action.as_str(), "" | "start" | "delete") && !shim::valid_id(args.id.as_bytes()) {
+        eprintln!("-id is missing or is not a valid sandbox id");
+        std::process::exit(1);
+    }
     let code = match args.action.as_str() {
         "" => run(&args),
         "start" => start(&args),
