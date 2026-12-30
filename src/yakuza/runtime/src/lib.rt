@@ -1,0 +1,2444 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! RUNTIME-PROVED: the proved runtime core of Phase 17 (unit 17-03):
+//! the manager's and handlers' decision logic (`.planning/phase-17-plan.md`
+//! §1.5, §3, §5 unit 17-03), inventoried in
+//! `.planning/phase-17-inventory.md` (§§3, 7, 8, 9).
+//!
+//! The shim core (`//shim`, unit 17-02) decides what the daemon
+//! answers on the wire. This core decides what the runtime *does*:
+//! the manager's single per-sandbox instance and its lifecycle
+//! (§7.1), the virt handler's sandbox and container decisions behind
+//! the `Sandbox` and `ContainerManager` traits (§7.3), the Create
+//! interception (§3: Create never routes through the ordinary
+//! dispatch — instance construction, the admission check and the
+//! sandbox start run first), the Phase 10 admission rider inside the
+//! create/start path (§3.5, §8), and the persisted sandbox record
+//! the daemon writes and a later Delete or cleanup reads (§3.4, §9).
+//!
+//! The baseline's `virt_container` handler is the handler this unit
+//! ports — the only one the baseline build registers and FND-05
+//! exercises (§7.2). `linux_container` and `wasm_container` are not
+//! ported: they sit outside the baseline build's default features
+//! entirely, and their deferral is recorded in the wave record with
+//! this reason; 17-06 removes them from the build by name. A request
+//! naming them here is a named refusal (`HandlerNotServed`), never a
+//! silent substitution of the virt handler.
+//!
+//! Outward acts are named, never performed: a decision returns the
+//! `Intent`s it calls for, each naming the Phase 16 layer operation
+//! that carries it (plan §4). Two intents name operations the layer
+//! does not list yet — the mount/netns family and `pidfd_send_signal`,
+//! filed as Phase 16 units 16-07 and 16-08 (inventory §14). The core
+//! emits those intents so the decisions are complete and testable;
+//! the shell cannot execute them until the Phase 16 units land, and
+//! no FFI is built in this phase to fill the gap.
+//!
+//! The core reads no files, opens no sockets and starts no
+//! processes. Facts it cannot know — the time, a fresh pid, the
+//! statement files' ages, the verifier's answer — arrive as data
+//! (`Facts`, `GateFacts`). A transition the machine does not list
+//! does not happen: it is a named refusal (§3.3), never a trap and
+//! never a silent no-op.
+
+#![targets("x86_64-linux")]
+#![total]
+
+// ---------------------------------------------------------------------
+// Errors (plan §3.3). The kinds the shim core names keep its names
+// and its codes, so one mapping serves both cores: a missing
+// container, process or sandbox crosses as NOT_FOUND (5); everything
+// else crosses as the generic UNKNOWN (2) with its name carried in
+// the message. The kinds below the shared set are this core's own.
+
+/// A refusal the runtime machine can name.
+#[derive(Clone, Copy)]
+pub enum Error {
+    /// The container named does not exist.
+    ContainerNotFound,
+    /// The process (exec) named does not exist.
+    ProcessNotFound,
+    /// The process named has already terminated.
+    ProcessAlreadyTerminated,
+    /// The sandbox does not exist.
+    SandboxNotFound,
+    /// The thing being created already exists.
+    AlreadyExists,
+    /// The transition is not one the machine lists for the current
+    /// state.
+    WrongState,
+    /// The bytes given do not decode as what they claim to be.
+    Malformed,
+    /// The work is not this runtime's: a method or surface another
+    /// unit owns.
+    Unsupported,
+    /// The handler named is not one this unit serves: the deferred
+    /// `linux_container` and `wasm_container`, and any other name.
+    HandlerNotServed,
+    /// The admission rider refused: no fresh admission, a stale or
+    /// silent required chain, a verifier refusal or timeout.
+    AdmissionRefused,
+    /// The admission rider refused because the statement files or
+    /// the directories above them are writable by someone other
+    /// than root or the shim's user (inventory §8).
+    AdmissionUntrusted,
+}
+
+/// The ttrpc status code an error crosses as (§3.3's table, shared
+/// with the shim core).
+pub fn status_code(error: Error) -> u32
+    ensures { result ≡ specs.status_code error }
+{
+    match error {
+        Error::ContainerNotFound => shim::CODE_NOT_FOUND,
+        Error::ProcessNotFound => shim::CODE_NOT_FOUND,
+        Error::ProcessAlreadyTerminated => shim::CODE_NOT_FOUND,
+        Error::SandboxNotFound => shim::CODE_NOT_FOUND,
+        Error::AlreadyExists => shim::CODE_UNKNOWN,
+        Error::WrongState => shim::CODE_UNKNOWN,
+        Error::Malformed => shim::CODE_UNKNOWN,
+        Error::Unsupported => shim::CODE_UNKNOWN,
+        Error::HandlerNotServed => shim::CODE_UNKNOWN,
+        Error::AdmissionRefused => shim::CODE_UNKNOWN,
+        Error::AdmissionUntrusted => shim::CODE_UNKNOWN,
+    }
+}
+
+/// The error's name, for the chain the status message carries.
+pub fn error_name(error: Error) -> Vec<u8> {
+    match error {
+        Error::ContainerNotFound => shim::bytes_of(b"container not found"),
+        Error::ProcessNotFound => shim::bytes_of(b"process not found"),
+        Error::ProcessAlreadyTerminated => shim::bytes_of(b"process already terminated"),
+        Error::SandboxNotFound => shim::bytes_of(b"sandbox not found"),
+        Error::AlreadyExists => shim::bytes_of(b"already exists"),
+        Error::WrongState => shim::bytes_of(b"invalid state for the operation"),
+        Error::Malformed => shim::bytes_of(b"malformed record"),
+        Error::Unsupported => shim::bytes_of(b"not supported by this runtime"),
+        Error::HandlerNotServed => shim::bytes_of(b"runtime handler not served"),
+        Error::AdmissionRefused => shim::bytes_of(b"admission refused"),
+        Error::AdmissionUntrusted => shim::bytes_of(b"admission statements not trusted"),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Handler selection (inventory §7.2). Registered handlers in the
+// baseline build: `virt_container`, under the default `virt`
+// feature. The `linux` and `wasm` features are not in the default
+// set and not in the packaged configuration, so the baseline serves
+// exactly one handler; this unit ports that one.
+
+/// A runtime handler, by its registered name.
+#[derive(Clone, Copy)]
+pub enum Handler {
+    /// `virt_container` — the baseline's handler, ported by this unit.
+    Virt,
+    /// `linux_container` — deferred (see the crate head).
+    Linux,
+    /// `wasm_container` — deferred (see the crate head).
+    Wasm,
+    /// Any other name.
+    Unknown,
+}
+
+/// The handler a registered name denotes.
+pub fn handler_of(name: &[u8]) -> Handler {
+    if shim::bytes_eq(name, b"virt_container") {
+        return Handler::Virt;
+    }
+    if shim::bytes_eq(name, b"linux_container") {
+        return Handler::Linux;
+    }
+    if shim::bytes_eq(name, b"wasm_container") {
+        return Handler::Wasm;
+    }
+    Handler::Unknown
+}
+
+/// Whether this unit serves the handler: only the baseline's.
+pub fn handler_served(handler: Handler) -> bool {
+    match handler {
+        Handler::Virt => true,
+        Handler::Linux => false,
+        Handler::Wasm => false,
+        Handler::Unknown => false,
+    }
+}
+
+// ---------------------------------------------------------------------
+// The admission rider (plan §3.5; inventory §8, inventoried in
+// full). The rider is Phase 10's host-side admission check living
+// inside the component being replaced (`crates/runtimes/src/
+// admission.rs`, behind the `yakuza-admission` feature the yakuza
+// build carries — never the upstream default). It is re-implemented
+// here, inside the proved core's create/start path — not beside it,
+// not as a shell check. The replacement does not weaken it: the
+// same freshness and revocation inputs, the same stated bounds.
+//
+// The gate admits a sandbox only for the images its deploy names.
+// The deploy is named by the pod annotation
+// `io.katacontainers.yakuza.deploy`; the shell parses it and hands
+// the core the `Gate` below. Evidence arrives as statement files in
+// a fixed host directory; the decision runs the external verifier
+// (`admission_verify`, the Phase 10 proved program) over them. The
+// verifier spawn is the shell's fact-gathering for `GateFacts` —
+// itself the layer's listed `spawn` operation (§8 counts it there).
+// The gate does no network or chain I/O.
+
+/// Statement freshness bound, in seconds (inventory §8: MAX_AGE).
+/// A statement file older than this counts for nothing — a stopped
+/// reader closes the gate.
+pub const ADMISSION_MAX_AGE_SECS: u64 = 300;
+
+/// The verifier answer timeout, in seconds (§8: CHECK_TIMEOUT).
+/// The shell enforces it on the spawn; a timeout reaches the core
+/// as `VerifierOutcome::TimedOut` and refuses, fail-closed.
+pub const ADMISSION_CHECK_TIMEOUT_SECS: u64 = 10;
+
+/// The standing watch's re-check interval, in seconds (§8:
+/// CHECK_EVERY). The shell ticks the watch on this cadence.
+pub const ADMISSION_CHECK_EVERY_SECS: u64 = 10;
+
+/// Whether a statement of this age counts: fresh at exactly the
+/// bound, stale past it.
+pub fn statement_fresh(age_secs: u64) -> bool
+    ensures { result ≡ specs.statement_fresh age_secs }
+{
+    age_secs <= ADMISSION_MAX_AGE_SECS
+}
+
+/// What the verifier answered over the statement files.
+#[derive(Clone, Copy)]
+pub enum VerifierOutcome {
+    /// `admission_verify` exited 0: the files admit the deploy.
+    Admitted,
+    /// It exited 1: the files do not admit the deploy.
+    Refused,
+    /// It did not answer within `ADMISSION_CHECK_TIMEOUT_SECS`.
+    TimedOut,
+    /// It could not check (its exit 2, or it could not be run).
+    Unavailable,
+}
+
+/// The gate's configuration for one sandbox: the deploy its
+/// annotation named and the images that deploy names. A sandbox
+/// whose annotation names no deploy carries an unengaged gate and
+/// the rider does not bind it.
+#[derive(Clone, Drop)]
+pub struct Gate {
+    /// Whether the annotation named a deploy for this sandbox.
+    pub engaged: bool,
+    /// The deploy the annotation named (its digest, as bytes).
+    pub deploy: Vec<u8>,
+    /// The images the deploy names; admission is per image.
+    pub images: Vec<Vec<u8>>,
+}
+
+/// What the shell measured for one gate check: the statement files'
+/// trust and ages, and the verifier's answer. An age is `None` when
+/// the chain has no statement file — a chain that says nothing does
+/// not grant (the Phase 10 rule, `//admission`).
+#[derive(Clone, Copy)]
+pub struct GateFacts {
+    /// Every statement file, and every directory above it, is
+    /// writable only by root or the shim's user (§8).
+    pub ownership_ok: bool,
+    /// The freshest Solana statement's age, in seconds.
+    pub solana_age: Option<u64>,
+    /// The freshest ICP statement's age, in seconds.
+    pub icp_age: Option<u64>,
+    /// The verifier's answer over the files as they stand.
+    pub verifier: VerifierOutcome,
+}
+
+/// A gate check's answer.
+#[derive(Clone, Copy)]
+pub enum GateDecision {
+    /// The sandbox (or container) may proceed.
+    Admit,
+    /// Refused, with the named reason.
+    Refuse(Error),
+}
+
+/// One required chain's freshness: a statement exists and is fresh.
+fn required_fresh(age: Option<u64>) -> bool {
+    match age {
+        Some(age) => statement_fresh(age),
+        None => false,
+    }
+}
+
+/// The rider's check (call sites 1 and the create path's start,
+/// §8): the sandbox starts only with a fresh admission. Every
+/// failure is a refusal — an untrusted directory, a stale or silent
+/// required chain, a verifier that refused, timed out or could not
+/// check. Witness chains are the verifier's own reading (a witness
+/// can only take away, and its revocation reaches this core as the
+/// verifier's `Refused`); freshness is applied here to the two
+/// required chains, whose silence is what a stopped reader causes.
+pub fn gate_check(gate: &Gate, facts: &GateFacts) -> GateDecision {
+    if !gate.engaged {
+        return GateDecision::Admit;
+    }
+    if !facts.ownership_ok {
+        return GateDecision::Refuse(Error::AdmissionUntrusted);
+    }
+    if !required_fresh(facts.solana_age) {
+        return GateDecision::Refuse(Error::AdmissionRefused);
+    }
+    if !required_fresh(facts.icp_age) {
+        return GateDecision::Refuse(Error::AdmissionRefused);
+    }
+    match facts.verifier {
+        VerifierOutcome::Admitted => GateDecision::Admit,
+        VerifierOutcome::Refused => GateDecision::Refuse(Error::AdmissionRefused),
+        VerifierOutcome::TimedOut => GateDecision::Refuse(Error::AdmissionRefused),
+        VerifierOutcome::Unavailable => GateDecision::Refuse(Error::AdmissionRefused),
+    }
+}
+
+/// The rider's container admission (call site 2, §8): a container
+/// is admitted before the sandbox starts it, and only for an image
+/// its deploy names.
+pub fn admit_container(gate: &Gate, image: &[u8]) -> bool {
+    if !gate.engaged {
+        return true;
+    }
+    for i in 0..gate.images.len() {
+        if shim::bytes_eq(&gate.images[i], image) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The standing watch's state (call site 3, §8): whether a stop is
+/// owed. A revocation is final — once a stop is owed, no later
+/// facts un-owe it; only the stop's completion clears it
+/// (`watch_stop_done`). A failed stop is retried, never dropped:
+/// while a stop is owed, every tick asks for the stop again.
+#[derive(Clone, Copy)]
+pub struct Watch {
+    /// A stop has been demanded and has not completed.
+    pub stop_owed: bool,
+}
+
+/// What a watch tick asks the shell to do.
+#[derive(Clone, Copy)]
+pub enum WatchAction {
+    /// Nothing: the deploy stands, or no sandbox is running.
+    None,
+    /// Stop the sandbox: the deploy is no longer admitted.
+    StopSandbox,
+    /// The stop is still owed: ask again (the earlier stop failed).
+    RetryStop,
+}
+
+/// One watch tick (the shell ticks every
+/// `ADMISSION_CHECK_EVERY_SECS`): re-check the running sandbox's
+/// deploy, and demand its stop when the deploy is no longer
+/// admitted — revoked or gone stale, the rider reads both the same
+/// way (§8: the watch calls `sandbox.stop()` whenever the deploy is
+/// no longer admitted).
+pub fn watch_tick(watch: Watch, gate: &Gate, facts: &GateFacts, sandbox_running: bool) -> (Watch, WatchAction) {
+    if watch.stop_owed {
+        return (watch, WatchAction::RetryStop);
+    }
+    if !sandbox_running {
+        return (watch, WatchAction::None);
+    }
+    match gate_check(gate, facts) {
+        GateDecision::Admit => (watch, WatchAction::None),
+        GateDecision::Refuse(_) => (Watch { stop_owed: true }, WatchAction::StopSandbox),
+    }
+}
+
+/// The stop the watch demanded has completed: nothing is owed.
+pub fn watch_stop_done(watch: Watch) -> Watch {
+    let _ = watch;
+    Watch { stop_owed: false }
+}
+
+// ---------------------------------------------------------------------
+// Persistence (plan §3.4; inventory §9 — decision: KEEP the
+// format). One file per sandbox, `<KATA_PATH>/<sid>/state.json`,
+// JSON pretty-printed, written atomically (tempfile, flush,
+// rename); the directory and the write discipline are the shell's
+// mechanics — what this core owns is the record itself: its shape,
+// its total decoding, and the decisions made from it.
+//
+// The persisted type is `virt_container`'s `SandboxState`. Two of
+// its fields are sub-records owned elsewhere — `resource` by the
+// resource manager, `hypervisor` by the §4 seam helper — and this
+// core carries them as the exact recorded bytes, validated as JSON
+// values and passed through untouched: the core decides the
+// record's top-level shape and the fields it owns, and does not
+// invent a shape for another layer's state. The format has no
+// version field (§9): a missing `Option` field reads as `None`,
+// which is the compatibility rule; a missing required field, a
+// wrong-typed field, a duplicated field or trailing bytes are a
+// named refusal, as serde's reader refuses them.
+
+/// The persisted sandbox record (§9's field list, in its order).
+#[derive(Clone, Drop)]
+pub struct PersistedState {
+    /// The sandbox's handler name (`virt_container`).
+    pub sandbox_type: Vec<u8>,
+    /// The resource manager's sub-record, as recorded; `None` when
+    /// the record carries null or no such field.
+    pub resource: Option<Vec<u8>>,
+    /// The seam helper's sub-record, as recorded.
+    pub hypervisor: Option<Vec<u8>>,
+    /// Whether the VMM's exit has been confirmed.
+    pub vmm_exit_confirmed: bool,
+    /// The configuration path the daemon was started with.
+    pub config_path: Option<Vec<u8>>,
+    /// The network namespace this sandbox created, if it did.
+    pub created_netns: Option<Vec<u8>>,
+    /// Whether this record is the bootstrap save (written during
+    /// setup, before the netns exists, §9).
+    pub bootstrap: bool,
+    /// Whether an abnormal sandbox's state is kept for inspection.
+    pub keep_abnormal: Option<bool>,
+}
+
+/// The record a fresh sandbox starts from: the baseline's type, no
+/// sub-records, nothing confirmed, not the bootstrap save.
+pub fn persisted_new(sandbox_type: &[u8]) -> PersistedState {
+    PersistedState {
+        sandbox_type: shim::bytes_of(sandbox_type),
+        resource: None,
+        hypervisor: None,
+        vmm_exit_confirmed: false,
+        config_path: None,
+        created_netns: None,
+        bootstrap: false,
+        keep_abnormal: None,
+    }
+}
+
+/// The deepest JSON nesting the decoder walks. Persisted records
+/// nest shallowly; the bound exists so decoding is total — past it,
+/// the record is refused, never the stack (the counted-recursion
+/// pattern of the shim core's varint).
+pub const JSON_MAX_DEPTH: u32 = 64;
+
+/// A decoded JSON value, as much of it as the record's fields need:
+/// strings unescaped, booleans valued, everything else carried by
+/// its span in the source (see `Member`).
+#[derive(Clone, Drop)]
+pub enum JsonValue {
+    /// `null`.
+    Null,
+    /// `true` or `false`.
+    Bool(bool),
+    /// A string, unescaped.
+    Text(Vec<u8>),
+    /// A number, object or array: structurally validated, carried
+    /// by span only.
+    Other,
+}
+
+/// One member of a JSON object: its key, its value, and the value's
+/// span in the source bytes (first to one-past-last), for the
+/// pass-through fields.
+#[derive(Clone, Drop)]
+pub struct Member {
+    /// The member's key, unescaped.
+    pub key: Vec<u8>,
+    /// The member's value.
+    pub value: JsonValue,
+    /// The value's first byte in the source.
+    pub start: usize,
+    /// One past the value's last byte in the source.
+    pub end: usize,
+}
+
+/// Skips JSON whitespace (space, tab, LF, CR) from `at`.
+fn json_ws(bytes: &[u8], at: usize) -> usize {
+    let mut at = at;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            at = at + 1;
+        } else {
+            return at;
+        }
+    }
+    at
+}
+
+/// Copies the source span `start..end` into a fresh buffer.
+fn copy_span(bytes: &[u8], start: usize, end: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = start;
+    while at < end {
+        out.push(bytes[at]);
+        at = at + 1;
+    }
+    out
+}
+
+/// Four hexadecimal digits at `at`, as a value.
+fn json_hex4(bytes: &[u8], at: usize) -> Option<u64> {
+    if at + 4 > bytes.len() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for i in 0..4 {
+        let byte = bytes[at + i];
+        let digit: u64 = if byte >= 48 && byte <= 57 {
+            (byte - 48) as u64
+        } else if byte >= 97 && byte <= 102 {
+            (byte - 97 + 10) as u64
+        } else if byte >= 65 && byte <= 70 {
+            (byte - 65 + 10) as u64
+        } else {
+            return None;
+        };
+        value = value * 16 + digit;
+    }
+    Some(value)
+}
+
+/// Appends a code point to `out` as UTF-8.
+fn utf8_push(out: Vec<u8>, point: u64) -> Vec<u8> {
+    let mut out = out;
+    if point < 128 {
+        out.push(point as u8);
+    } else if point < 2048 {
+        out.push((192 + point / 64) as u8);
+        out.push((128 + point % 64) as u8);
+    } else if point < 65536 {
+        out.push((224 + point / 4096) as u8);
+        out.push((128 + (point / 64) % 64) as u8);
+        out.push((128 + point % 64) as u8);
+    } else {
+        out.push((240 + point / 262144) as u8);
+        out.push((128 + (point / 4096) % 64) as u8);
+        out.push((128 + (point / 64) % 64) as u8);
+        out.push((128 + point % 64) as u8);
+    }
+    out
+}
+
+/// Parses the string at `at` (which must be its opening quote):
+/// the unescaped text and the index just past the closing quote.
+/// Escapes are the JSON set; a `\u` escape decodes to its code
+/// point (a surrogate pair combines; a lone surrogate refuses), a
+/// raw control byte refuses — the total reader the format's
+/// compatibility rule needs, no more.
+fn json_string(bytes: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
+    if at >= bytes.len() || bytes[at] != 34 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = at + 1;
+    loop {
+        if at >= bytes.len() {
+            return None;
+        }
+        let byte = bytes[at];
+        if byte == 34 {
+            return Some((out, at + 1));
+        }
+        if byte == 92 {
+            at = at + 1;
+            if at >= bytes.len() {
+                return None;
+            }
+            let escape = bytes[at];
+            if escape == 34 {
+                out.push(34);
+                at = at + 1;
+            } else if escape == 92 {
+                out.push(92);
+                at = at + 1;
+            } else if escape == 47 {
+                out.push(47);
+                at = at + 1;
+            } else if escape == 98 {
+                out.push(8);
+                at = at + 1;
+            } else if escape == 102 {
+                out.push(12);
+                at = at + 1;
+            } else if escape == 110 {
+                out.push(10);
+                at = at + 1;
+            } else if escape == 114 {
+                out.push(13);
+                at = at + 1;
+            } else if escape == 116 {
+                out.push(9);
+                at = at + 1;
+            } else if escape == 117 {
+                let point = match json_hex4(bytes, at + 1) {
+                    Some(point) => point,
+                    None => return None,
+                };
+                at = at + 5;
+                if point >= 55296 && point <= 56319 {
+                    // A high surrogate: only a low one may follow.
+                    if at + 1 < bytes.len() && bytes[at] == 92 && bytes[at + 1] == 117 {
+                        let low = match json_hex4(bytes, at + 2) {
+                            Some(low) => low,
+                            None => return None,
+                        };
+                        if low < 56320 || low > 57343 {
+                            return None;
+                        }
+                        let combined = 65536 + (point - 55296) * 1024 + (low - 56320);
+                        out = utf8_push(out, combined);
+                        at = at + 6;
+                    } else {
+                        return None;
+                    }
+                } else if point >= 56320 && point <= 57343 {
+                    return None;
+                } else {
+                    out = utf8_push(out, point);
+                }
+            } else {
+                return None;
+            }
+        } else if byte < 32 {
+            return None;
+        } else {
+            out.push(byte);
+            at = at + 1;
+        }
+    }
+}
+
+/// Validates the number at `at`: the index just past it. The
+/// grammar is JSON's (a minus, an integer part with no leading
+/// zero, an optional fraction, an optional exponent).
+fn json_number_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut at = at;
+    if at < bytes.len() && bytes[at] == 45 {
+        at = at + 1;
+    }
+    if at >= bytes.len() {
+        return None;
+    }
+    if bytes[at] == 48 {
+        at = at + 1;
+    } else if bytes[at] >= 49 && bytes[at] <= 57 {
+        while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
+            at = at + 1;
+        }
+    } else {
+        return None;
+    }
+    if at < bytes.len() && bytes[at] == 46 {
+        at = at + 1;
+        if at >= bytes.len() || bytes[at] < 48 || bytes[at] > 57 {
+            return None;
+        }
+        while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
+            at = at + 1;
+        }
+    }
+    if at < bytes.len() && (bytes[at] == 101 || bytes[at] == 69) {
+        at = at + 1;
+        if at < bytes.len() && (bytes[at] == 43 || bytes[at] == 45) {
+            at = at + 1;
+        }
+        if at >= bytes.len() || bytes[at] < 48 || bytes[at] > 57 {
+            return None;
+        }
+        while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
+            at = at + 1;
+        }
+    }
+    Some(at)
+}
+
+/// Whether the bytes at `at` are exactly `word`, followed by a
+/// value boundary (whitespace, a comma, a closer, or the end).
+fn json_literal(bytes: &[u8], at: usize, word: &[u8]) -> Option<usize> {
+    if at + word.len() > bytes.len() {
+        return None;
+    }
+    for i in 0..word.len() {
+        if bytes[at + i] != word[i] {
+            return None;
+        }
+    }
+    let end = at + word.len();
+    if end < bytes.len() {
+        let byte = bytes[end];
+        if !(byte == 32 || byte == 9 || byte == 10 || byte == 13 || byte == 44
+            || byte == 125 || byte == 93)
+        {
+            return None;
+        }
+    }
+    Some(end)
+}
+
+/// Parses one JSON value at or after `at`: the value and its span.
+/// `fuel` bounds the nesting (see `JSON_MAX_DEPTH`); every nested
+/// value spends one. Objects and arrays are validated member by
+/// member and carried by span.
+fn json_value(bytes: &[u8], at: usize, fuel: u32) -> Option<(JsonValue, usize, usize)> {
+    if fuel == 0 {
+        return None;
+    }
+    let start = json_ws(bytes, at);
+    if start >= bytes.len() {
+        return None;
+    }
+    let byte = bytes[start];
+    if byte == 34 {
+        let (text, end) = match json_string(bytes, start) {
+            Some(parsed) => parsed,
+            None => return None,
+        };
+        return Some((JsonValue::Text(text), start, end));
+    }
+    if byte == 123 {
+        let end = match json_object_end(bytes, start, fuel) {
+            Some(end) => end,
+            None => return None,
+        };
+        return Some((JsonValue::Other, start, end));
+    }
+    if byte == 91 {
+        let end = match json_array_end(bytes, start, fuel) {
+            Some(end) => end,
+            None => return None,
+        };
+        return Some((JsonValue::Other, start, end));
+    }
+    if byte == 116 {
+        let end = match json_literal(bytes, start, b"true") {
+            Some(end) => end,
+            None => return None,
+        };
+        return Some((JsonValue::Bool(true), start, end));
+    }
+    if byte == 102 {
+        let end = match json_literal(bytes, start, b"false") {
+            Some(end) => end,
+            None => return None,
+        };
+        return Some((JsonValue::Bool(false), start, end));
+    }
+    if byte == 110 {
+        let end = match json_literal(bytes, start, b"null") {
+            Some(end) => end,
+            None => return None,
+        };
+        return Some((JsonValue::Null, start, end));
+    }
+    let end = match json_number_end(bytes, start) {
+        Some(end) => end,
+        None => return None,
+    };
+    Some((JsonValue::Other, start, end))
+}
+
+/// Validates the object at `at` (its opening brace): the index
+/// just past its closing brace.
+fn json_object_end(bytes: &[u8], at: usize, fuel: u32) -> Option<usize> {
+    let mut at = at + 1;
+    at = json_ws(bytes, at);
+    if at < bytes.len() && bytes[at] == 125 {
+        return Some(at + 1);
+    }
+    loop {
+        at = json_ws(bytes, at);
+        if at >= bytes.len() || bytes[at] != 34 {
+            return None;
+        }
+        let (_, next) = match json_string(bytes, at) {
+            Some(parsed) => parsed,
+            None => return None,
+        };
+        at = json_ws(bytes, next);
+        if at >= bytes.len() || bytes[at] != 58 {
+            return None;
+        }
+        let (_, _, end) = match json_value(bytes, at + 1, fuel - 1) {
+            Some(parsed) => parsed,
+            None => return None,
+        };
+        at = json_ws(bytes, end);
+        if at >= bytes.len() {
+            return None;
+        }
+        if bytes[at] == 44 {
+            at = at + 1;
+        } else if bytes[at] == 125 {
+            return Some(at + 1);
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Validates the array at `at` (its opening bracket): the index
+/// just past its closing bracket.
+fn json_array_end(bytes: &[u8], at: usize, fuel: u32) -> Option<usize> {
+    let mut at = at + 1;
+    at = json_ws(bytes, at);
+    if at < bytes.len() && bytes[at] == 93 {
+        return Some(at + 1);
+    }
+    loop {
+        let (_, _, end) = match json_value(bytes, at, fuel - 1) {
+            Some(parsed) => parsed,
+            None => return None,
+        };
+        at = json_ws(bytes, end);
+        if at >= bytes.len() {
+            return None;
+        }
+        if bytes[at] == 44 {
+            at = at + 1;
+        } else if bytes[at] == 93 {
+            return Some(at + 1);
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Parses the object at `at` (its opening brace) into its members,
+/// in document order.
+fn json_members(bytes: &[u8], at: usize, fuel: u32) -> Option<(Vec<Member>, usize)> {
+    let mut members = Vec::new();
+    let mut at = at + 1;
+    at = json_ws(bytes, at);
+    if at < bytes.len() && bytes[at] == 125 {
+        return Some((members, at + 1));
+    }
+    loop {
+        at = json_ws(bytes, at);
+        if at >= bytes.len() || bytes[at] != 34 {
+            return None;
+        }
+        let (key, next) = match json_string(bytes, at) {
+            Some(parsed) => parsed,
+            None => return None,
+        };
+        at = json_ws(bytes, next);
+        if at >= bytes.len() || bytes[at] != 58 {
+            return None;
+        }
+        let (value, start, end) = match json_value(bytes, at + 1, fuel - 1) {
+            Some(parsed) => parsed,
+            None => return None,
+        };
+        members.push(Member {
+            key: key,
+            value: value,
+            start: start,
+            end: end,
+        });
+        at = json_ws(bytes, end);
+        if at >= bytes.len() {
+            return None;
+        }
+        if bytes[at] == 44 {
+            at = at + 1;
+        } else if bytes[at] == 125 {
+            return Some((members, at + 1));
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Finds a member by key; a duplicated known key is refused by the
+/// caller before this is consulted (see `decode_persisted`).
+fn find_member<'m>(members: &'m [Member], key: &[u8]) -> Option<&'m Member> {
+    let mut found: Option<&Member> = None;
+    for i in 0..members.len() {
+        if shim::bytes_eq(&members[i].key, key) {
+            found = Some(&members[i]);
+        }
+    }
+    found
+}
+
+/// Whether any known field appears twice in the member list:
+/// serde's reader refuses a duplicate field, and so does this one.
+/// Unknown fields may repeat — serde ignores them wholesale.
+fn has_duplicate_known(members: &[Member]) -> bool {
+    let known: [&[u8]; 8] = [
+        b"sandbox_type",
+        b"resource",
+        b"hypervisor",
+        b"vmm_exit_confirmed",
+        b"config_path",
+        b"created_netns",
+        b"bootstrap",
+        b"keep_abnormal",
+    ];
+    for k in 0..known.len() {
+        let mut count = 0;
+        for i in 0..members.len() {
+            if shim::bytes_eq(&members[i].key, known[k]) {
+                count = count + 1;
+            }
+        }
+        if count > 1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// A required boolean field: present, and a boolean.
+fn member_bool(members: &[Member], key: &[u8]) -> Option<bool> {
+    let member = match find_member(members, key) {
+        Some(member) => member,
+        None => return None,
+    };
+    match member.value {
+        JsonValue::Bool(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// An optional string field: absent or null reads as `None` (the
+/// §9 compatibility rule); a string reads as its text; anything
+/// else refuses.
+fn member_opt_text(members: &[Member], key: &[u8]) -> Option<Option<Vec<u8>>> {
+    let member = match find_member(members, key) {
+        Some(member) => member,
+        None => return Some(None),
+    };
+    match &member.value {
+        JsonValue::Null => Some(None),
+        JsonValue::Text(text) => Some(Some(text.clone())),
+        _ => None,
+    }
+}
+
+/// An optional pass-through field: absent or null reads as `None`;
+/// any other value reads as its exact recorded span.
+fn member_opt_span(bytes: &[u8], members: &[Member], key: &[u8]) -> Option<Option<Vec<u8>>> {
+    let member = match find_member(members, key) {
+        Some(member) => member,
+        None => return Some(None),
+    };
+    match member.value {
+        JsonValue::Null => Some(None),
+        _ => Some(Some(copy_span(bytes, member.start, member.end))),
+    }
+}
+
+/// An optional boolean field: absent or null reads as `None`.
+fn member_opt_bool(members: &[Member], key: &[u8]) -> Option<Option<bool>> {
+    let member = match find_member(members, key) {
+        Some(member) => member,
+        None => return Some(None),
+    };
+    match member.value {
+        JsonValue::Null => Some(None),
+        JsonValue::Bool(value) => Some(Some(value)),
+        _ => None,
+    }
+}
+
+/// Decodes a persisted record, totally: the record, or `None` for
+/// the refusal the caller names `Malformed`. The whole input must
+/// be the record — trailing bytes refuse, as serde's reader
+/// refuses them.
+pub fn decode_persisted(bytes: &[u8]) -> Option<PersistedState> {
+    let start = json_ws(bytes, 0);
+    if start >= bytes.len() || bytes[start] != 123 {
+        return None;
+    }
+    let (members, end) = match json_members(bytes, start, JSON_MAX_DEPTH) {
+        Some(parsed) => parsed,
+        None => return None,
+    };
+    if json_ws(bytes, end) != bytes.len() {
+        return None;
+    }
+    if has_duplicate_known(&members) {
+        return None;
+    }
+    let sandbox_type = match find_member(&members, b"sandbox_type") {
+        Some(member) => match &member.value {
+            JsonValue::Text(text) => text.clone(),
+            _ => return None,
+        },
+        None => return None,
+    };
+    let vmm_exit_confirmed = match member_bool(&members, b"vmm_exit_confirmed") {
+        Some(value) => value,
+        None => return None,
+    };
+    let bootstrap = match member_bool(&members, b"bootstrap") {
+        Some(value) => value,
+        None => return None,
+    };
+    let resource = match member_opt_span(bytes, &members, b"resource") {
+        Some(value) => value,
+        None => return None,
+    };
+    let hypervisor = match member_opt_span(bytes, &members, b"hypervisor") {
+        Some(value) => value,
+        None => return None,
+    };
+    let config_path = match member_opt_text(&members, b"config_path") {
+        Some(value) => value,
+        None => return None,
+    };
+    let created_netns = match member_opt_text(&members, b"created_netns") {
+        Some(value) => value,
+        None => return None,
+    };
+    let keep_abnormal = match member_opt_bool(&members, b"keep_abnormal") {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(PersistedState {
+        sandbox_type: sandbox_type,
+        resource: resource,
+        hypervisor: hypervisor,
+        vmm_exit_confirmed: vmm_exit_confirmed,
+        config_path: config_path,
+        created_netns: created_netns,
+        bootstrap: bootstrap,
+        keep_abnormal: keep_abnormal,
+    })
+}
+
+/// Appends `text` to `out` as a quoted, escaped JSON string: the
+/// escapes serde's writer makes (quote, backslash, the named
+/// control escapes, `\u` for the rest of the control range).
+fn json_escaped(out: Vec<u8>, text: &[u8]) -> Vec<u8> {
+    let mut out = out;
+    out.push(34);
+    for i in 0..text.len() {
+        let byte = text[i];
+        if byte == 34 {
+            out = shim::put_raw(out, b"\\\"");
+        } else if byte == 92 {
+            out = shim::put_raw(out, b"\\\\");
+        } else if byte == 10 {
+            out = shim::put_raw(out, b"\\n");
+        } else if byte == 13 {
+            out = shim::put_raw(out, b"\\r");
+        } else if byte == 9 {
+            out = shim::put_raw(out, b"\\t");
+        } else if byte == 8 {
+            out = shim::put_raw(out, b"\\b");
+        } else if byte == 12 {
+            out = shim::put_raw(out, b"\\f");
+        } else if byte < 32 {
+            out = shim::put_raw(out, b"\\u00");
+            let digits: &[u8] = b"0123456789abcdef";
+            out.push(digits[(byte / 16) as usize]);
+            out.push(digits[(byte % 16) as usize]);
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(34);
+    out
+}
+
+/// Appends an optional string field's value: null, or the string.
+fn opt_text_json(out: Vec<u8>, value: &Option<Vec<u8>>) -> Vec<u8> {
+    match value {
+        Some(text) => json_escaped(out, text),
+        None => shim::put_raw(out, b"null"),
+    }
+}
+
+/// Appends an optional pass-through field's value: null, or the
+/// recorded span exactly as recorded.
+fn opt_span_json(out: Vec<u8>, value: &Option<Vec<u8>>) -> Vec<u8> {
+    match value {
+        Some(span) => shim::put_raw(out, span),
+        None => shim::put_raw(out, b"null"),
+    }
+}
+
+/// Appends a boolean as its JSON literal.
+fn bool_json(out: Vec<u8>, value: bool) -> Vec<u8> {
+    if value {
+        shim::put_raw(out, b"true")
+    } else {
+        shim::put_raw(out, b"false")
+    }
+}
+
+/// Appends an optional boolean's value: null, or the literal.
+fn opt_bool_json(out: Vec<u8>, value: &Option<bool>) -> Vec<u8> {
+    match value {
+        Some(inner) => bool_json(out, *inner),
+        None => shim::put_raw(out, b"null"),
+    }
+}
+
+/// Encodes the record in the kept format: §9's fields in §9's
+/// order, pretty-printed as the baseline's writer prints them
+/// (two-space indent). The pass-through sub-records are written
+/// exactly as recorded — a reader parses values, not whitespace,
+/// and the shape is the fields and their types.
+pub fn encode_persisted(state: &PersistedState) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = shim::put_raw(out, b"{\n  \"sandbox_type\": ");
+    out = json_escaped(out, &state.sandbox_type);
+    out = shim::put_raw(out, b",\n  \"resource\": ");
+    out = opt_span_json(out, &state.resource);
+    out = shim::put_raw(out, b",\n  \"hypervisor\": ");
+    out = opt_span_json(out, &state.hypervisor);
+    out = shim::put_raw(out, b",\n  \"vmm_exit_confirmed\": ");
+    out = bool_json(out, state.vmm_exit_confirmed);
+    out = shim::put_raw(out, b",\n  \"config_path\": ");
+    out = opt_text_json(out, &state.config_path);
+    out = shim::put_raw(out, b",\n  \"created_netns\": ");
+    out = opt_text_json(out, &state.created_netns);
+    out = shim::put_raw(out, b",\n  \"bootstrap\": ");
+    out = bool_json(out, state.bootstrap);
+    out = shim::put_raw(out, b",\n  \"keep_abnormal\": ");
+    out = opt_bool_json(out, &state.keep_abnormal);
+    out = shim::put_raw(out, b"\n}");
+    out
+}
+
+// ---------------------------------------------------------------------
+// Intents: the outward acts a decision calls for. The core performs
+// none of them; the shell carries them out through the Phase 16
+// layer, and a decision that names an act the layer cannot yet
+// carry is still the correct decision — the shell's inability is a
+// Phase 16 gap, recorded at §14, not a reason to decide less.
+
+/// An outward act, named for the layer operation that carries it.
+#[derive(Clone, Drop)]
+pub enum Intent {
+    /// Start a helper process (the VMM, the agent bridge): the
+    /// layer's listed `spawn` (§14, FFI-LIST). The admission
+    /// verifier's spawn is the shell's fact-gathering for the gate,
+    /// not an intent of any transition.
+    SpawnHelper,
+    /// Reap a child: the layer's listed `wait`.
+    WaitChild,
+    /// Close a handle: the layer's listed `close`.
+    CloseHandle,
+    /// Pass descriptors to the agent or the VMM: the layer's listed
+    /// `send_fds`.
+    SendFds,
+    /// Receive descriptors: the layer's listed `recv_fds`.
+    RecvFds,
+    /// Signal the VMM process. FILED, NOT LISTED: `pidfd_send_signal`
+    /// is Phase 16 unit 16-08's addition (inventory §14, delta D2);
+    /// until it lands the shell cannot carry this intent.
+    SignalVmm,
+    /// Mount inside the sandbox's namespaces. FILED, NOT LISTED:
+    /// the mount family is Phase 16 unit 16-07's addition (§14, D1).
+    Mount,
+    /// Unmount. FILED, NOT LISTED: unit 16-07 (§14, D1).
+    Umount,
+    /// Determine or create the sandbox's network namespace. FILED,
+    /// NOT LISTED: the netns operations are unit 16-07's (§14, D1)
+    /// — the create path's interception (§3) calls for this first.
+    NetnsCreate,
+    /// Persist the created namespace so later starts reuse it.
+    /// FILED, NOT LISTED: unit 16-07 (§14, D1).
+    NetnsPersist,
+    /// One call on the in-guest agent, by method name: the runtime
+    /// client's implemented subset (inventory §12 — 37 Agent methods
+    /// and 2 Health methods; the names this core emits are among
+    /// them). The agent protocol is the seam the shell speaks; the
+    /// call itself is the shell's.
+    AgentCall(Vec<u8>),
+    /// Write the sandbox's persisted record (§9's atomic write).
+    PersistSave,
+    /// Remove the sandbox's persisted record (cleanup, §3.4).
+    PersistRemove,
+}
+
+// ---------------------------------------------------------------------
+// The runtime machine: the manager's one instance (inventory §7.1 —
+// one daemon serves one sandbox; the instance is built once, on
+// the first create, and dispatch is serialised) holding the
+// handler's sandbox and container decisions (§§3, 7.3) and the
+// §3.2 lifecycle's runtime half. The shim core holds the wire half
+// of the same machine; the two cores share its state numbers and
+// its refusal names so a request can never be legal to one and
+// illegal to the other.
+
+/// The manager's instance state: no sandbox has been created.
+pub const INSTANCE_NONE: u32 = 0;
+/// The instance is live: a sandbox exists under it.
+pub const INSTANCE_LIVE: u32 = 1;
+/// The instance has been cleaned up; the daemon is done with it.
+pub const INSTANCE_CLEANED: u32 = 2;
+
+/// One container under the sandbox: its identity, its lifecycle
+/// state (the shim core's `STATUS_*` numbers) and its processes —
+/// the init process (the empty exec id) and the execs.
+#[derive(Clone, Drop)]
+pub struct Container {
+    /// The container's id.
+    pub id: Vec<u8>,
+    /// Its state: `shim::STATUS_CREATED`, `STATUS_RUNNING`,
+    /// `STATUS_STOPPED` or `STATUS_PAUSED`.
+    pub state: u32,
+    /// The init process's pid, assigned at create.
+    pub pid: u32,
+    /// Whether this is the sandbox container (the first created):
+    /// killing it stops the sandbox (§3.1 row 8).
+    pub sandbox_container: bool,
+    /// The init process's exit status, once it has exited.
+    pub exit_status: u32,
+    /// The init process's exit time (seconds, nanoseconds), from
+    /// the facts of the exit's report.
+    pub exited_at_secs: u64,
+    /// The nanoseconds part of the exit time.
+    pub exited_at_nanos: u32,
+    /// The container's exec processes.
+    pub execs: Vec<Process>,
+}
+
+/// One exec process in a container.
+#[derive(Clone, Drop)]
+pub struct Process {
+    /// The exec's id.
+    pub id: Vec<u8>,
+    /// Its state: the shim core's `STATUS_*` numbers.
+    pub state: u32,
+    /// Its pid, assigned at exec.
+    pub pid: u32,
+    /// Its exit status, once it has exited.
+    pub exit_status: u32,
+    /// Its exit time (seconds).
+    pub exited_at_secs: u64,
+    /// The nanoseconds part of its exit time.
+    pub exited_at_nanos: u32,
+}
+
+/// The runtime: one manager instance, its sandbox, its containers.
+#[derive(Clone, Drop)]
+pub struct Runtime {
+    /// The handler this instance serves (chosen at create).
+    pub handler: Handler,
+    /// The instance state: `INSTANCE_NONE`, `INSTANCE_LIVE` or
+    /// `INSTANCE_CLEANED`.
+    pub instance: u32,
+    /// The sandbox's id (empty until create).
+    pub sandbox_id: Vec<u8>,
+    /// The sandbox's state: the shim core's `SANDBOX_*` numbers.
+    pub sandbox: u32,
+    /// The VMM's pid, assigned when the sandbox starts by the
+    /// Start request; 0 until then. (The pid Start *returns* is the
+    /// daemon's own — §3.1 — and is not recorded here.)
+    pub vmm_pid: u32,
+    /// Whether the sandbox's network namespace stands ready: the
+    /// create interception determines or creates it before the
+    /// sandbox starts (§3).
+    pub netns_ready: bool,
+    /// The admission rider's gate for this sandbox.
+    pub gate: Gate,
+    /// The admission watch's state.
+    pub watch: Watch,
+    /// The mirror of the sandbox's persisted record: what a save
+    /// writes, kept current by every transition that changes it.
+    pub persisted: PersistedState,
+    /// The sandbox's containers.
+    pub containers: Vec<Container>,
+}
+
+/// The runtime before any sandbox: no instance, no sandbox.
+pub fn runtime_new() -> Runtime {
+    Runtime {
+        handler: Handler::Unknown,
+        instance: INSTANCE_NONE,
+        sandbox_id: Vec::new(),
+        sandbox: shim::SANDBOX_NONE,
+        vmm_pid: 0,
+        netns_ready: false,
+        gate: Gate {
+            engaged: false,
+            deploy: Vec::new(),
+            images: Vec::new(),
+        },
+        watch: Watch { stop_owed: false },
+        persisted: persisted_new(b""),
+        containers: Vec::new(),
+    }
+}
+
+/// What a transition decided: the new runtime, the refusal if any,
+/// whether a Wait must hold for a process exit, and the outward
+/// acts the decision calls for, in order.
+#[derive(Clone, Drop)]
+pub struct Outcome {
+    /// The runtime after the transition (unchanged on a refusal).
+    pub runtime: Runtime,
+    /// The refusal, when the transition is not one the machine
+    /// lists.
+    pub error: Option<Error>,
+    /// A Wait is holding: the process has not exited, and the
+    /// caller re-asks when an exit is reported.
+    pub wait: bool,
+    /// The outward acts the decision calls for.
+    pub intents: Vec<Intent>,
+}
+
+/// A refusal: the runtime unchanged, no acts called for.
+fn refused(runtime: Runtime, error: Error) -> Outcome {
+    Outcome {
+        runtime: runtime,
+        error: Some(error),
+        wait: false,
+        intents: Vec::new(),
+    }
+}
+
+/// A decision with no outward acts.
+fn decided(runtime: Runtime) -> Outcome {
+    Outcome {
+        runtime: runtime,
+        error: None,
+        wait: false,
+        intents: Vec::new(),
+    }
+}
+
+/// A decision with its outward acts.
+fn acting(runtime: Runtime, intents: Vec<Intent>) -> Outcome {
+    Outcome {
+        runtime: runtime,
+        error: None,
+        wait: false,
+        intents: intents,
+    }
+}
+
+/// A Wait that holds: the runtime unchanged, no acts.
+fn waiting(runtime: Runtime) -> Outcome {
+    Outcome {
+        runtime: runtime,
+        error: None,
+        wait: true,
+        intents: Vec::new(),
+    }
+}
+
+/// Finds a container by id: its index.
+fn find_container(runtime: &Runtime, id: &[u8]) -> Option<usize> {
+    for i in 0..runtime.containers.len() {
+        if shim::bytes_eq(&runtime.containers[i].id, id) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Finds an exec in a container by id: its index.
+fn find_exec(container: &Container, exec_id: &[u8]) -> Option<usize> {
+    for i in 0..container.execs.len() {
+        if shim::bytes_eq(&container.execs[i].id, exec_id) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Removes the container at `index`, preserving order.
+fn remove_container_at(items: Vec<Container>, index: usize) -> Vec<Container> {
+    let mut items = items;
+    let mut out = Vec::new();
+    for i in 0..items.len() {
+        let item = items.remove(0);
+        if i != index {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Removes the exec at `index`, preserving order.
+fn remove_exec_at(items: Vec<Process>, index: usize) -> Vec<Process> {
+    let mut items = items;
+    let mut out = Vec::new();
+    for i in 0..items.len() {
+        let item = items.remove(0);
+        if i != index {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// The sandbox-start transition shared by Start and by the create
+/// interception (§3): the sandbox starts — the helper is spawned —
+/// and the record is saved with the sandbox running. The gate is
+/// NOT re-checked here: call site 1 is Start's own check, done by
+/// `start_sandbox` before it calls this; the create path's
+/// admission is `admit_container`, done by `create_container`.
+fn start_transition(mut runtime: Runtime) -> Outcome {
+    runtime.sandbox = shim::SANDBOX_RUNNING;
+    let mut intents = Vec::new();
+    intents.push(Intent::SpawnHelper);
+    intents.push(Intent::PersistSave);
+    acting(runtime, intents)
+}
+
+/// CreateSandbox's runtime half: handler selection and instance
+/// construction (§3 — `sandbox_init_runtime_instance` under the
+/// manager's lock). One daemon serves one sandbox: a second create
+/// against a live instance is a refusal, and a handler this unit
+/// does not serve is refused by name. The record's first save is
+/// called for; the bootstrap save during setup (§9) is the
+/// manager's own, below in `create_container`'s interception.
+pub fn create_sandbox(
+    runtime: Runtime,
+    handler_name: &[u8],
+    sandbox_id: &[u8],
+    gate: Gate,
+    config_path: Option<Vec<u8>>,
+    keep_abnormal: Option<bool>,
+) -> Outcome {
+    if runtime.instance != INSTANCE_NONE {
+        return refused(runtime, Error::AlreadyExists);
+    }
+    let handler = handler_of(handler_name);
+    if !handler_served(handler) {
+        return refused(runtime, Error::HandlerNotServed);
+    }
+    let mut runtime = runtime;
+    runtime.handler = handler;
+    runtime.instance = INSTANCE_LIVE;
+    runtime.sandbox_id = shim::bytes_of(sandbox_id);
+    runtime.sandbox = shim::SANDBOX_CREATED;
+    runtime.gate = gate;
+    let mut persisted = persisted_new(handler_name);
+    persisted.config_path = config_path;
+    persisted.keep_abnormal = keep_abnormal;
+    runtime.persisted = persisted;
+    let mut intents = Vec::new();
+    intents.push(Intent::PersistSave);
+    acting(runtime, intents)
+}
+
+/// StartSandbox's runtime half (§3.1 row 1, §3): the admission gate
+/// checks FIRST — call site 1 (§8) — and only an admitted sandbox
+/// starts. The VMM's pid is recorded from the facts (the shell
+/// learns it from the spawn); the pid the request returns is the
+/// daemon's own and is the shim core's business, not this one's.
+pub fn start_sandbox(runtime: Runtime, gate_facts: &GateFacts, facts: &shim::Facts) -> Outcome {
+    if runtime.instance != INSTANCE_LIVE {
+        return refused(runtime, Error::SandboxNotFound);
+    }
+    match gate_check(&runtime.gate, gate_facts) {
+        GateDecision::Admit => {}
+        GateDecision::Refuse(error) => return refused(runtime, error),
+    }
+    if runtime.sandbox != shim::SANDBOX_CREATED {
+        return refused(runtime, Error::WrongState);
+    }
+    let mut runtime = runtime;
+    runtime.vmm_pid = facts.fresh_pid;
+    start_transition(runtime)
+}
+
+/// CreateContainer's runtime half — the interception (§3), not the
+/// ordinary dispatch: the instance is consulted before any handler
+/// runs, the container is admitted by the rider (call site 2), and
+/// a sandbox not yet started is started by this request — netns
+/// determination first, the bootstrap record saved as part of
+/// setup (§9), then the start — before the container is created
+/// through the agent. A container in a stopped sandbox, and a
+/// second container with an existing id, are named refusals (§3.2
+/// steps 4 and the stopped-sandbox reading of §3.1).
+pub fn create_container(
+    runtime: Runtime,
+    id: &[u8],
+    image: &[u8],
+    facts: &shim::Facts,
+) -> Outcome {
+    if runtime.instance != INSTANCE_LIVE {
+        return refused(runtime, Error::SandboxNotFound);
+    }
+    if runtime.sandbox == shim::SANDBOX_NONE {
+        return refused(runtime, Error::SandboxNotFound);
+    }
+    if runtime.sandbox == shim::SANDBOX_STOPPED {
+        return refused(runtime, Error::WrongState);
+    }
+    if find_container(&runtime, id).is_some() {
+        return refused(runtime, Error::AlreadyExists);
+    }
+    if !admit_container(&runtime.gate, image) {
+        return refused(runtime, Error::AdmissionRefused);
+    }
+    let mut runtime = runtime;
+    let mut intents = Vec::new();
+    if runtime.sandbox == shim::SANDBOX_CREATED {
+        if !runtime.netns_ready {
+            intents.push(Intent::NetnsCreate);
+            runtime.netns_ready = true;
+        }
+        // The bootstrap save: setup persists the record before the
+        // netns exists (§9, manager.rs's setup save), marked as the
+        // bootstrap record.
+        runtime.persisted.bootstrap = true;
+        intents.push(Intent::PersistSave);
+        runtime.persisted.bootstrap = false;
+        runtime.sandbox = shim::SANDBOX_RUNNING;
+        intents.push(Intent::SpawnHelper);
+        intents.push(Intent::PersistSave);
+    }
+    let sandbox_container = runtime.containers.is_empty();
+    runtime.containers.push(Container {
+        id: shim::bytes_of(id),
+        state: shim::STATUS_CREATED,
+        pid: facts.fresh_pid,
+        sandbox_container: sandbox_container,
+        exit_status: 0,
+        exited_at_secs: 0,
+        exited_at_nanos: 0,
+        execs: Vec::new(),
+    });
+    intents.push(Intent::AgentCall(shim::bytes_of(b"CreateContainer")));
+    acting(runtime, intents)
+}
+
+/// Start's runtime half for a container's init process (the empty
+/// exec id) or one of its execs (§3.2 steps 5–6): created goes to
+/// running, through the agent; anything else is a refusal.
+pub fn start_process(runtime: Runtime, id: &[u8], exec_id: &[u8], facts: &shim::Facts) -> Outcome {
+    let _ = facts;
+    let index = match find_container(&runtime, id) {
+        Some(index) => index,
+        None => return refused(runtime, Error::ContainerNotFound),
+    };
+    let mut runtime = runtime;
+    if exec_id.is_empty() {
+        if runtime.containers[index].state != shim::STATUS_CREATED {
+            return refused(runtime, Error::WrongState);
+        }
+        runtime.containers[index].state = shim::STATUS_RUNNING;
+        let mut intents = Vec::new();
+        intents.push(Intent::AgentCall(shim::bytes_of(b"StartContainer")));
+        return acting(runtime, intents);
+    }
+    let exec_index = match find_exec(&runtime.containers[index], exec_id) {
+        Some(exec_index) => exec_index,
+        None => return refused(runtime, Error::ProcessNotFound),
+    };
+    if runtime.containers[index].execs[exec_index].state != shim::STATUS_CREATED {
+        return refused(runtime, Error::WrongState);
+    }
+    runtime.containers[index].execs[exec_index].state = shim::STATUS_RUNNING;
+    let mut intents = Vec::new();
+    intents.push(Intent::AgentCall(shim::bytes_of(b"StartProcess")));
+    acting(runtime, intents)
+}
+
+/// Exec's runtime half (§3.2 steps 3 and 12, §3.3): a process is
+/// created in a running container, through the agent. Into a
+/// created container (not yet started) and into a stopped one are
+/// the machine's named refusals; a paused container refuses the
+/// same way (the baseline's handler requires the running state).
+pub fn exec_process(runtime: Runtime, id: &[u8], exec_id: &[u8], facts: &shim::Facts) -> Outcome {
+    let index = match find_container(&runtime, id) {
+        Some(index) => index,
+        None => return refused(runtime, Error::ContainerNotFound),
+    };
+    if exec_id.is_empty() {
+        return refused(runtime, Error::Malformed);
+    }
+    if runtime.containers[index].state != shim::STATUS_RUNNING {
+        return refused(runtime, Error::WrongState);
+    }
+    if find_exec(&runtime.containers[index], exec_id).is_some() {
+        return refused(runtime, Error::AlreadyExists);
+    }
+    let mut runtime = runtime;
+    runtime.containers[index].execs.push(Process {
+        id: shim::bytes_of(exec_id),
+        state: shim::STATUS_CREATED,
+        pid: facts.fresh_pid,
+        exit_status: 0,
+        exited_at_secs: 0,
+        exited_at_nanos: 0,
+    });
+    let mut intents = Vec::new();
+    intents.push(Intent::AgentCall(shim::bytes_of(b"ExecProcess")));
+    acting(runtime, intents)
+}
+
+/// The sandbox-stop transition (shared by Stop, Shutdown, the
+/// sandbox container's kill and the watch's demand): the sandbox
+/// stops, its containers go with it, the VMM is signalled, and the
+/// record is saved. Stopping an already-stopped sandbox is the
+/// idempotent decision the baseline's handler makes — no acts, no
+/// refusal.
+fn stop_transition(mut runtime: Runtime) -> Outcome {
+    if runtime.sandbox == shim::SANDBOX_STOPPED {
+        return decided(runtime);
+    }
+    runtime.sandbox = shim::SANDBOX_STOPPED;
+    runtime.containers = Vec::new();
+    runtime.watch = Watch { stop_owed: false };
+    let mut intents = Vec::new();
+    intents.push(Intent::SignalVmm);
+    intents.push(Intent::PersistSave);
+    acting(runtime, intents)
+}
+
+/// StopSandbox's runtime half: stop the sandbox (§3.1). A sandbox
+/// that was created but never started stops without a signal — its
+/// record is saved and that is all.
+pub fn stop_sandbox(runtime: Runtime) -> Outcome {
+    if runtime.instance != INSTANCE_LIVE {
+        return refused(runtime, Error::SandboxNotFound);
+    }
+    if runtime.sandbox == shim::SANDBOX_CREATED {
+        let mut runtime = runtime;
+        runtime.sandbox = shim::SANDBOX_STOPPED;
+        runtime.containers = Vec::new();
+        runtime.watch = Watch { stop_owed: false };
+        let mut intents = Vec::new();
+        intents.push(Intent::PersistSave);
+        return acting(runtime, intents);
+    }
+    stop_transition(runtime)
+}
+
+/// ShutdownSandbox's runtime half: the same stop as Stop (the
+/// baseline's handler shuts down by stopping); the instance stays
+/// for the Delete or cleanup that follows.
+pub fn shutdown_sandbox(runtime: Runtime) -> Outcome {
+    if runtime.instance != INSTANCE_LIVE {
+        return refused(runtime, Error::SandboxNotFound);
+    }
+    stop_transition(runtime)
+}
+
+/// Kill's runtime half (§3.1 row 8, §3.2, §3.3): a signal for the
+/// init process or an exec, through the agent — except the sandbox
+/// container's init process, whose kill stops the sandbox itself
+/// (the shimd stand-in's synthesised exits retire here: processes
+/// are this core's, and an exit is a report, below, not a
+/// synthesis). Killing a process that has already terminated is
+/// the §3.3 NOT_FOUND reading the agent's answer gets.
+pub fn kill_process(runtime: Runtime, id: &[u8], exec_id: &[u8], signal: u32) -> Outcome {
+    let _ = signal;
+    let index = match find_container(&runtime, id) {
+        Some(index) => index,
+        None => return refused(runtime, Error::ContainerNotFound),
+    };
+    if exec_id.is_empty() {
+        if runtime.containers[index].state == shim::STATUS_STOPPED {
+            return refused(runtime, Error::ProcessAlreadyTerminated);
+        }
+        if runtime.containers[index].sandbox_container {
+            return stop_transition(runtime);
+        }
+        let mut intents = Vec::new();
+        intents.push(Intent::AgentCall(shim::bytes_of(b"SignalProcess")));
+        return acting(runtime, intents);
+    }
+    let exec_index = match find_exec(&runtime.containers[index], exec_id) {
+        Some(exec_index) => exec_index,
+        None => return refused(runtime, Error::ProcessNotFound),
+    };
+    if runtime.containers[index].execs[exec_index].state == shim::STATUS_STOPPED {
+        return refused(runtime, Error::ProcessAlreadyTerminated);
+    }
+    let mut intents = Vec::new();
+    intents.push(Intent::AgentCall(shim::bytes_of(b"SignalProcess")));
+    acting(runtime, intents)
+}
+
+/// Delete's runtime half (§3.2 step 8, §3.4): a container is
+/// removed through the agent and the record saved — never a running
+/// or paused one. An exec's delete removes the exec record only:
+/// the agent's implemented subset (§12) has no remove-process call,
+/// so no act is called for. The sandbox itself is untouched here;
+/// whether it should shut down is `need_shutdown_sandbox`'s
+/// separate question, as the baseline's manager asks it.
+pub fn delete_process(runtime: Runtime, id: &[u8], exec_id: &[u8]) -> Outcome {
+    let index = match find_container(&runtime, id) {
+        Some(index) => index,
+        None => return refused(runtime, Error::ContainerNotFound),
+    };
+    let mut runtime = runtime;
+    if !exec_id.is_empty() {
+        let exec_index = match find_exec(&runtime.containers[index], exec_id) {
+            Some(exec_index) => exec_index,
+            None => return refused(runtime, Error::ProcessNotFound),
+        };
+        if runtime.containers[index].execs[exec_index].state == shim::STATUS_RUNNING {
+            return refused(runtime, Error::WrongState);
+        }
+        let execs = runtime.containers[index].execs.clone();
+        runtime.containers[index].execs = remove_exec_at(execs, exec_index);
+        return decided(runtime);
+    }
+    if runtime.containers[index].state == shim::STATUS_RUNNING
+        || runtime.containers[index].state == shim::STATUS_PAUSED
+    {
+        return refused(runtime, Error::WrongState);
+    }
+    let containers = runtime.containers.clone();
+    runtime.containers = remove_container_at(containers, index);
+    let mut intents = Vec::new();
+    intents.push(Intent::AgentCall(shim::bytes_of(b"RemoveContainer")));
+    intents.push(Intent::PersistSave);
+    acting(runtime, intents)
+}
+
+/// Wait's runtime half (§3.2): the wait holds while the process
+/// runs and completes with its recorded exit once it has stopped —
+/// the caller reads the exit from the container or exec state
+/// (`container_exit`, `exec_exit`). The baseline blocks on the
+/// process's exit channel; the core's reading is the same decision
+/// without the block.
+pub fn wait_process(runtime: Runtime, id: &[u8], exec_id: &[u8]) -> Outcome {
+    let index = match find_container(&runtime, id) {
+        Some(index) => index,
+        None => return refused(runtime, Error::ContainerNotFound),
+    };
+    if exec_id.is_empty() {
+        if runtime.containers[index].state == shim::STATUS_STOPPED {
+            return decided(runtime);
+        }
+        return waiting(runtime);
+    }
+    let exec_index = match find_exec(&runtime.containers[index], exec_id) {
+        Some(exec_index) => exec_index,
+        None => return refused(runtime, Error::ProcessNotFound),
+    };
+    if runtime.containers[index].execs[exec_index].state == shim::STATUS_STOPPED {
+        return decided(runtime);
+    }
+    waiting(runtime)
+}
+
+/// The init process's recorded exit: its status and exit time,
+/// once stopped.
+pub fn container_exit(runtime: &Runtime, id: &[u8]) -> Option<(u32, u64, u32)> {
+    let index = match find_container(runtime, id) {
+        Some(index) => index,
+        None => return None,
+    };
+    let container = &runtime.containers[index];
+    if container.state != shim::STATUS_STOPPED {
+        return None;
+    }
+    Some((container.exit_status, container.exited_at_secs, container.exited_at_nanos))
+}
+
+/// An exec's recorded exit: its status and exit time, once stopped.
+pub fn exec_exit(runtime: &Runtime, id: &[u8], exec_id: &[u8]) -> Option<(u32, u64, u32)> {
+    let index = match find_container(runtime, id) {
+        Some(index) => index,
+        None => return None,
+    };
+    let exec_index = match find_exec(&runtime.containers[index], exec_id) {
+        Some(exec_index) => exec_index,
+        None => return None,
+    };
+    let process = &runtime.containers[index].execs[exec_index];
+    if process.state != shim::STATUS_STOPPED {
+        return None;
+    }
+    Some((process.exit_status, process.exited_at_secs, process.exited_at_nanos))
+}
+
+/// An exit, reported: the reaper's half of process ownership (the
+/// real reaper the shimd stand-in's header names — a waitpid
+/// monitor over the Phase 16 layer — reports exits here; the layer
+/// op is the listed `wait`). The process the pid names stops, with
+/// its status and the facts' time. The VMM's own exit confirms the
+/// exit in the record and stops the sandbox (§9's
+/// `vmm_exit_confirmed`). A pid nothing owns changes nothing — the
+/// shim core's reading of an unknown exit, kept.
+pub fn report_exit(runtime: Runtime, pid: u32, exit_status: u32, facts: &shim::Facts) -> Outcome {
+    let mut runtime = runtime;
+    if runtime.vmm_pid != 0 && pid == runtime.vmm_pid {
+        runtime.persisted.vmm_exit_confirmed = true;
+        runtime.sandbox = shim::SANDBOX_STOPPED;
+        runtime.containers = Vec::new();
+        runtime.watch = Watch { stop_owed: false };
+        let mut intents = Vec::new();
+        intents.push(Intent::PersistSave);
+        return acting(runtime, intents);
+    }
+    for index in 0..runtime.containers.len() {
+        if runtime.containers[index].pid == pid
+            && runtime.containers[index].state != shim::STATUS_STOPPED
+        {
+            runtime.containers[index].state = shim::STATUS_STOPPED;
+            runtime.containers[index].exit_status = exit_status;
+            runtime.containers[index].exited_at_secs = facts.now_secs;
+            runtime.containers[index].exited_at_nanos = facts.now_nanos;
+            return decided(runtime);
+        }
+        for exec_index in 0..runtime.containers[index].execs.len() {
+            if runtime.containers[index].execs[exec_index].pid == pid
+                && runtime.containers[index].execs[exec_index].state != shim::STATUS_STOPPED
+            {
+                runtime.containers[index].execs[exec_index].state = shim::STATUS_STOPPED;
+                runtime.containers[index].execs[exec_index].exit_status = exit_status;
+                runtime.containers[index].execs[exec_index].exited_at_secs = facts.now_secs;
+                runtime.containers[index].execs[exec_index].exited_at_nanos = facts.now_nanos;
+                return decided(runtime);
+            }
+        }
+    }
+    decided(runtime)
+}
+
+/// Whether the sandbox should shut down: no containers remain
+/// (the baseline manager's `need_shutdown_sandbox`, asked after a
+/// delete).
+pub fn need_shutdown_sandbox(runtime: &Runtime) -> bool {
+    runtime.containers.is_empty()
+}
+
+/// Whether the container named is the sandbox container.
+pub fn is_sandbox_container(runtime: &Runtime, id: &[u8]) -> bool {
+    let index = match find_container(runtime, id) {
+        Some(index) => index,
+        None => return false,
+    };
+    runtime.containers[index].sandbox_container
+}
+
+/// The record a save writes: the runtime's mirror, current.
+pub fn save_state(runtime: &Runtime) -> PersistedState {
+    runtime.persisted.clone()
+}
+
+/// The netns the interception created, recorded (§9's
+/// `created_netns`): later starts and cleanup read it from the
+/// record. Called by the shell once the filed netns act lands and
+/// the namespace stands.
+pub fn note_netns_created(runtime: Runtime, name: &[u8]) -> Outcome {
+    let mut runtime = runtime;
+    runtime.netns_ready = true;
+    runtime.persisted.created_netns = Some(shim::bytes_of(name));
+    let mut intents = Vec::new();
+    intents.push(Intent::PersistSave);
+    acting(runtime, intents)
+}
+
+/// Cleanup's decision (§3.4): the daemon, possibly cold, reads the
+/// persisted record and decides the sandbox's remains. A record
+/// that does not decode is a named refusal — nothing is removed on
+/// a guess. A record whose sandbox was marked keep-abnormal is
+/// kept, whole, for inspection; any other record is removed. (The
+/// VMM's exit confirmation on the cold path is read by the seam
+/// helper from its own sub-record — the record this core carries
+/// untouched — before the removal this decides is carried out.)
+/// With no record, there is nothing to decide: the instance, if
+/// any, is simply done.
+pub fn cleanup(runtime: Runtime, record: Option<&[u8]>) -> Outcome {
+    let mut runtime = runtime;
+    match record {
+        Some(bytes) => {
+            let state = match decode_persisted(bytes) {
+                Some(state) => state,
+                None => return refused(runtime, Error::Malformed),
+            };
+            if runtime.instance == INSTANCE_LIVE {
+                runtime.instance = INSTANCE_CLEANED;
+            }
+            match state.keep_abnormal {
+                Some(true) => decided(runtime),
+                _ => {
+                    let mut intents = Vec::new();
+                    intents.push(Intent::PersistRemove);
+                    acting(runtime, intents)
+                }
+            }
+        }
+        None => {
+            if runtime.instance == INSTANCE_LIVE {
+                runtime.instance = INSTANCE_CLEANED;
+            }
+            decided(runtime)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Tests. The lifecycle refusals are the §6 CI leg "the §3.2
+// machine's named refusals as unit tests against the core, runnable
+// without a guest"; the admission table pins §8's decisions and
+// bounds; the persistence tests pin the kept format, including the
+// exact bytes the shim core's bootstrap record writes.
+
+#[test]
+fn facts(fresh_pid: u32) -> shim::Facts {
+    shim::Facts {
+        now_secs: 1_700_000_000,
+        now_nanos: 5,
+        fresh_pid: fresh_pid,
+    }
+}
+
+#[test]
+fn gate_unengaged() -> Gate {
+    Gate {
+        engaged: false,
+        deploy: Vec::new(),
+        images: Vec::new(),
+    }
+}
+
+#[test]
+fn gate_engaged() -> Gate {
+    let mut images = Vec::new();
+    images.push(shim::bytes_of(b"registry/app:1"));
+    Gate {
+        engaged: true,
+        deploy: shim::bytes_of(b"deploy-digest"),
+        images: images,
+    }
+}
+
+#[test]
+fn facts_admit() -> GateFacts {
+    GateFacts {
+        ownership_ok: true,
+        solana_age: Some(12),
+        icp_age: Some(30),
+        verifier: VerifierOutcome::Admitted,
+    }
+}
+
+#[test]
+fn has_agent_call(outcome: &Outcome, name: &[u8]) -> bool {
+    for i in 0..outcome.intents.len() {
+        match &outcome.intents[i] {
+            Intent::AgentCall(method) => {
+                if shim::bytes_eq(method, name) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[test]
+fn has_netns_create(outcome: &Outcome) -> bool {
+    for i in 0..outcome.intents.len() {
+        if matches!(outcome.intents[i], Intent::NetnsCreate) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn has_signal_vmm(outcome: &Outcome) -> bool {
+    for i in 0..outcome.intents.len() {
+        if matches!(outcome.intents[i], Intent::SignalVmm) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn has_persist_remove(outcome: &Outcome) -> bool {
+    for i in 0..outcome.intents.len() {
+        if matches!(outcome.intents[i], Intent::PersistRemove) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn error_codes_match_the_shared_table() {
+    assert!(status_code(Error::ContainerNotFound) == shim::CODE_NOT_FOUND);
+    assert!(status_code(Error::ProcessNotFound) == shim::CODE_NOT_FOUND);
+    assert!(status_code(Error::ProcessAlreadyTerminated) == shim::CODE_NOT_FOUND);
+    assert!(status_code(Error::SandboxNotFound) == shim::CODE_NOT_FOUND);
+    assert!(status_code(Error::AlreadyExists) == shim::CODE_UNKNOWN);
+    assert!(status_code(Error::WrongState) == shim::CODE_UNKNOWN);
+    assert!(status_code(Error::Malformed) == shim::CODE_UNKNOWN);
+    assert!(status_code(Error::Unsupported) == shim::CODE_UNKNOWN);
+    assert!(status_code(Error::HandlerNotServed) == shim::CODE_UNKNOWN);
+    assert!(status_code(Error::AdmissionRefused) == shim::CODE_UNKNOWN);
+    assert!(status_code(Error::AdmissionUntrusted) == shim::CODE_UNKNOWN);
+    // The shared kinds carry the shim core's codes exactly.
+    assert!(status_code(Error::ContainerNotFound) == shim::status_code(shim::Error::ContainerNotFound));
+    assert!(status_code(Error::WrongState) == shim::status_code(shim::Error::WrongState));
+    assert!(status_code(Error::AlreadyExists) == shim::status_code(shim::Error::AlreadyExists));
+}
+
+#[test]
+fn handler_selection_and_instance_lifecycle() {
+    assert!(matches!(handler_of(b"virt_container"), Handler::Virt));
+    assert!(matches!(handler_of(b"linux_container"), Handler::Linux));
+    assert!(matches!(handler_of(b"wasm_container"), Handler::Wasm));
+    assert!(matches!(handler_of(b"other"), Handler::Unknown));
+    // The deferred handlers are refused by name, never substituted.
+    let outcome = create_sandbox(runtime_new(), b"linux_container", b"sb", gate_unengaged(), None, None);
+    assert!(matches!(outcome.error, Some(Error::HandlerNotServed)));
+    let outcome = create_sandbox(runtime_new(), b"wasm_container", b"sb", gate_unengaged(), None, None);
+    assert!(matches!(outcome.error, Some(Error::HandlerNotServed)));
+    let outcome = create_sandbox(runtime_new(), b"nope", b"sb", gate_unengaged(), None, None);
+    assert!(matches!(outcome.error, Some(Error::HandlerNotServed)));
+    // Start before any create: no sandbox.
+    let outcome = start_sandbox(runtime_new(), &facts_admit(), &facts(1));
+    assert!(matches!(outcome.error, Some(Error::SandboxNotFound)));
+    // The instance is built once: a second create refuses.
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_unengaged(),
+        None,
+        None,
+    );
+    assert!(outcome.error.is_none());
+    assert!(outcome.runtime.instance == INSTANCE_LIVE);
+    assert!(outcome.runtime.sandbox == shim::SANDBOX_CREATED);
+    let outcome = create_sandbox(
+        outcome.runtime,
+        b"virt_container",
+        b"sb2",
+        gate_unengaged(),
+        None,
+        None,
+    );
+    assert!(matches!(outcome.error, Some(Error::AlreadyExists)));
+}
+
+#[test]
+fn lifecycle_and_the_named_refusals() {
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_unengaged(),
+        None,
+        None,
+    );
+    let runtime = outcome.runtime;
+    let outcome = start_sandbox(runtime, &facts_admit(), &facts(4242));
+    assert!(outcome.error.is_none());
+    assert!(outcome.runtime.sandbox == shim::SANDBOX_RUNNING);
+    assert!(outcome.runtime.vmm_pid == 4242);
+    let runtime = outcome.runtime;
+    // Create a container; it is the sandbox container.
+    let outcome = create_container(runtime, b"c1", b"img", &facts(100));
+    assert!(outcome.error.is_none());
+    assert!(has_agent_call(&outcome, b"CreateContainer"));
+    assert!(is_sandbox_container(&outcome.runtime, b"c1"));
+    let runtime = outcome.runtime;
+    // §3.2 step 3: exec into a created (not yet started) container.
+    let outcome = exec_process(runtime.clone(), b"c1", b"e1", &facts(101));
+    assert!(matches!(outcome.error, Some(Error::WrongState)));
+    // §3.2 step 4: a duplicate create.
+    let outcome = create_container(runtime.clone(), b"c1", b"img", &facts(102));
+    assert!(matches!(outcome.error, Some(Error::AlreadyExists)));
+    // Start the container, then exec into it.
+    let outcome = start_process(runtime, b"c1", b"", &facts(0));
+    assert!(outcome.error.is_none());
+    assert!(has_agent_call(&outcome, b"StartContainer"));
+    let outcome = exec_process(outcome.runtime, b"c1", b"e1", &facts(101));
+    assert!(outcome.error.is_none());
+    assert!(has_agent_call(&outcome, b"ExecProcess"));
+    let outcome = start_process(outcome.runtime, b"c1", b"e1", &facts(0));
+    assert!(outcome.error.is_none());
+    let runtime = outcome.runtime;
+    // §3.2 step 8: delete of a running container.
+    let outcome = delete_process(runtime.clone(), b"c1", b"");
+    assert!(matches!(outcome.error, Some(Error::WrongState)));
+    // A wait on the running exec holds.
+    let outcome = wait_process(runtime.clone(), b"c1", b"e1");
+    assert!(outcome.error.is_none() && outcome.wait);
+    // Kill the exec, report its exit, and the wait completes with it.
+    let outcome = kill_process(runtime, b"c1", b"e1", 9);
+    assert!(outcome.error.is_none());
+    assert!(has_agent_call(&outcome, b"SignalProcess"));
+    let outcome = report_exit(outcome.runtime, 101, 7, &facts(0));
+    let runtime = outcome.runtime;
+    let exit = exec_exit(&runtime, b"c1", b"e1");
+    assert!(matches!(exit, Some((7, 1_700_000_000, 5))));
+    let outcome = wait_process(runtime.clone(), b"c1", b"e1");
+    assert!(outcome.error.is_none() && !outcome.wait);
+    // Killing the terminated exec is the §3.3 already-terminated.
+    let outcome = kill_process(runtime.clone(), b"c1", b"e1", 9);
+    assert!(matches!(outcome.error, Some(Error::ProcessAlreadyTerminated)));
+    // Deleting the stopped exec removes its record, with no agent call.
+    let outcome = delete_process(runtime, b"c1", b"e1");
+    assert!(outcome.error.is_none());
+    assert!(outcome.intents.is_empty());
+    let runtime = outcome.runtime;
+    // A second container, stopped, for §3.2 step 12.
+    let outcome = create_container(runtime, b"c2", b"img", &facts(200));
+    let outcome = start_process(outcome.runtime, b"c2", b"", &facts(0));
+    let outcome = kill_process(outcome.runtime, b"c2", b"", 15);
+    assert!(outcome.error.is_none());
+    let outcome = report_exit(outcome.runtime, 200, 0, &facts(0));
+    let runtime = outcome.runtime;
+    // §3.2 step 12: exec into a stopped container.
+    let outcome = exec_process(runtime.clone(), b"c2", b"e9", &facts(201));
+    assert!(matches!(outcome.error, Some(Error::WrongState)));
+    // Deleting the stopped container goes through the agent.
+    let outcome = delete_process(runtime, b"c2", b"");
+    assert!(outcome.error.is_none());
+    assert!(has_agent_call(&outcome, b"RemoveContainer"));
+    // Missing things are their own refusals.
+    let outcome = exec_process(outcome.runtime.clone(), b"ghost", b"e1", &facts(1));
+    assert!(matches!(outcome.error, Some(Error::ContainerNotFound)));
+    let outcome = wait_process(outcome.runtime, b"c1", b"ghost");
+    assert!(matches!(outcome.error, Some(Error::ProcessNotFound)));
+}
+
+#[test]
+fn the_intercepted_create_path() {
+    // A container created against a created-but-unstarted sandbox
+    // starts the sandbox first (§3): netns, bootstrap save, spawn.
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_unengaged(),
+        None,
+        None,
+    );
+    let outcome = create_container(outcome.runtime, b"c1", b"img", &facts(100));
+    assert!(outcome.error.is_none());
+    assert!(outcome.runtime.sandbox == shim::SANDBOX_RUNNING);
+    assert!(has_netns_create(&outcome));
+    assert!(has_agent_call(&outcome, b"CreateContainer"));
+    // The record's standing state after the interception is the
+    // running save, not the bootstrap one.
+    assert!(!outcome.runtime.persisted.bootstrap);
+    // The second container needs no second netns.
+    let outcome = create_container(outcome.runtime, b"c2", b"img", &facts(200));
+    assert!(outcome.error.is_none());
+    assert!(!has_netns_create(&outcome));
+    // The rider binds the interception too: an unnamed image is
+    // refused before anything starts.
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_engaged(),
+        None,
+        None,
+    );
+    let outcome = create_container(outcome.runtime, b"c1", b"other/image:9", &facts(100));
+    assert!(matches!(outcome.error, Some(Error::AdmissionRefused)));
+    assert!(outcome.runtime.sandbox == shim::SANDBOX_CREATED);
+    // And the named image is admitted through the same path.
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_engaged(),
+        None,
+        None,
+    );
+    let outcome = create_container(outcome.runtime, b"c1", b"registry/app:1", &facts(100));
+    assert!(outcome.error.is_none());
+    assert!(outcome.runtime.sandbox == shim::SANDBOX_RUNNING);
+}
+
+#[test]
+fn admission_rider_decisions() {
+    // The freshness bound itself.
+    assert!(statement_fresh(0));
+    assert!(statement_fresh(ADMISSION_MAX_AGE_SECS));
+    assert!(!statement_fresh(ADMISSION_MAX_AGE_SECS + 1));
+    // An unengaged gate binds nothing.
+    let mut facts = facts_admit();
+    facts.ownership_ok = false;
+    facts.solana_age = None;
+    assert!(matches!(gate_check(&gate_unengaged(), &facts), GateDecision::Admit));
+    // Fresh statements and an admitting verifier admit.
+    assert!(matches!(gate_check(&gate_engaged(), &facts_admit()), GateDecision::Admit));
+    // A stale or silent required chain refuses.
+    let mut facts = facts_admit();
+    facts.solana_age = Some(ADMISSION_MAX_AGE_SECS + 1);
+    assert!(matches!(
+        gate_check(&gate_engaged(), &facts),
+        GateDecision::Refuse(Error::AdmissionRefused)
+    ));
+    let mut facts = facts_admit();
+    facts.icp_age = None;
+    assert!(matches!(
+        gate_check(&gate_engaged(), &facts),
+        GateDecision::Refuse(Error::AdmissionRefused)
+    ));
+    // The verifier's refusal, timeout and unavailability all
+    // refuse, fail-closed.
+    let mut facts = facts_admit();
+    facts.verifier = VerifierOutcome::Refused;
+    assert!(matches!(
+        gate_check(&gate_engaged(), &facts),
+        GateDecision::Refuse(Error::AdmissionRefused)
+    ));
+    facts.verifier = VerifierOutcome::TimedOut;
+    assert!(matches!(
+        gate_check(&gate_engaged(), &facts),
+        GateDecision::Refuse(Error::AdmissionRefused)
+    ));
+    facts.verifier = VerifierOutcome::Unavailable;
+    assert!(matches!(
+        gate_check(&gate_engaged(), &facts),
+        GateDecision::Refuse(Error::AdmissionRefused)
+    ));
+    // An untrusted statement tree refuses as its own kind.
+    let mut facts = facts_admit();
+    facts.ownership_ok = false;
+    assert!(matches!(
+        gate_check(&gate_engaged(), &facts),
+        GateDecision::Refuse(Error::AdmissionUntrusted)
+    ));
+    // Start itself is gated: the same refusal reaches start_sandbox.
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_engaged(),
+        None,
+        None,
+    );
+    let mut facts = facts_admit();
+    facts.solana_age = Some(9999);
+    let outcome = start_sandbox(outcome.runtime, &facts, &facts(1));
+    assert!(matches!(outcome.error, Some(Error::AdmissionRefused)));
+    assert!(outcome.runtime.sandbox == shim::SANDBOX_CREATED);
+    // Container admission is per named image.
+    assert!(admit_container(&gate_engaged(), b"registry/app:1"));
+    assert!(!admit_container(&gate_engaged(), b"registry/app:2"));
+    assert!(admit_container(&gate_unengaged(), b"anything"));
+    // The watch: revocation while running demands the stop; the
+    // debt survives later good facts until the stop completes.
+    let watch = Watch { stop_owed: false };
+    let mut revoked = facts_admit();
+    revoked.verifier = VerifierOutcome::Refused;
+    let (watch, action) = watch_tick(watch, &gate_engaged(), &revoked, true);
+    assert!(matches!(action, WatchAction::StopSandbox));
+    assert!(watch.stop_owed);
+    let (watch, action) = watch_tick(watch, &gate_engaged(), &facts_admit(), true);
+    assert!(matches!(action, WatchAction::RetryStop));
+    assert!(watch.stop_owed);
+    let watch = watch_stop_done(watch);
+    assert!(!watch.stop_owed);
+    let (_, action) = watch_tick(watch, &gate_engaged(), &facts_admit(), true);
+    assert!(matches!(action, WatchAction::None));
+    // No running sandbox, no demand, however bad the facts.
+    let (_, action) = watch_tick(
+        Watch { stop_owed: false },
+        &gate_engaged(),
+        &revoked,
+        false,
+    );
+    assert!(matches!(action, WatchAction::None));
+}
+
+#[test]
+fn persistence_round_trip_and_refusals() {
+    // The all-default record, encoded, is the kept format exactly.
+    let mut state = persisted_new(b"virt_container");
+    state.bootstrap = true;
+    let encoded = encode_persisted(&state);
+    let expected = shim::bytes_of(
+        b"{\n  \"sandbox_type\": \"virt_container\",\n  \"resource\": null,\n  \"hypervisor\": null,\n  \"vmm_exit_confirmed\": false,\n  \"config_path\": null,\n  \"created_netns\": null,\n  \"bootstrap\": true,\n  \"keep_abnormal\": null\n}",
+    );
+    assert!(shim::bytes_eq(&encoded, &expected));
+    // A full record round-trips byte-exactly, sub-record spans and
+    // escaped strings included.
+    let mut state = persisted_new(b"virt_container");
+    state.resource = Some(shim::bytes_of(b"{\"numa\":[{\"id\":0}],\"note\":\"a\\\"b\"}"));
+    state.hypervisor = Some(shim::bytes_of(b"{\"kind\":\"cloud-hypervisor\",\"pid\":4242}"));
+    state.vmm_exit_confirmed = true;
+    state.config_path = Some(shim::bytes_of(b"/run/kata/config.toml"));
+    state.created_netns = Some(shim::bytes_of(b"/run/netns/sb"));
+    state.keep_abnormal = Some(false);
+    let encoded = encode_persisted(&state);
+    let decoded = decode_persisted(&encoded);
+    assert!(decoded.is_some());
+    let decoded = match decoded {
+        Some(decoded) => decoded,
+        None => return,
+    };
+    assert!(shim::bytes_eq(&encode_persisted(&decoded), &encoded));
+    assert!(decoded.vmm_exit_confirmed);
+    assert!(matches!(decoded.keep_abnormal, Some(false)));
+    // The shim core's own bootstrap record (its compact shape)
+    // decodes here: the two cores write one format.
+    let shim_record = shim::bytes_of(
+        b"{\"sandbox_type\":\"virt_container\",\"resource\":null,\"hypervisor\":null,\"vmm_exit_confirmed\":false,\"config_path\":null,\"created_netns\":null,\"bootstrap\":true,\"keep_abnormal\":null}",
+    );
+    let decoded = decode_persisted(&shim_record);
+    assert!(decoded.is_some());
+    let decoded = match decoded {
+        Some(decoded) => decoded,
+        None => return,
+    };
+    assert!(decoded.bootstrap);
+    assert!(shim::bytes_eq(&decoded.sandbox_type, b"virt_container"));
+    assert!(decoded.resource.is_none());
+    // Missing Option fields read as None (§9's rule).
+    let sparse = shim::bytes_of(
+        b"{\"sandbox_type\":\"virt_container\",\"vmm_exit_confirmed\":true,\"bootstrap\":false}",
+    );
+    let decoded = decode_persisted(&sparse);
+    assert!(decoded.is_some());
+    let decoded = match decoded {
+        Some(decoded) => decoded,
+        None => return,
+    };
+    assert!(decoded.vmm_exit_confirmed);
+    assert!(decoded.config_path.is_none());
+    assert!(decoded.keep_abnormal.is_none());
+    // Refusals: a missing required field, a wrong type, a
+    // duplicated field, trailing bytes, and plain garbage.
+    assert!(decode_persisted(b"{\"vmm_exit_confirmed\":false,\"bootstrap\":false}").is_none());
+    assert!(decode_persisted(
+        b"{\"sandbox_type\":3,\"vmm_exit_confirmed\":false,\"bootstrap\":false}"
+    )
+    .is_none());
+    assert!(decode_persisted(
+        b"{\"sandbox_type\":\"virt_container\",\"sandbox_type\":\"virt_container\",\"vmm_exit_confirmed\":false,\"bootstrap\":false}"
+    )
+    .is_none());
+    assert!(decode_persisted(
+        b"{\"sandbox_type\":\"virt_container\",\"vmm_exit_confirmed\":false,\"bootstrap\":false} extra"
+    )
+    .is_none());
+    assert!(decode_persisted(b"not json").is_none());
+    assert!(decode_persisted(b"").is_none());
+}
+
+#[test]
+fn cleanup_decides_from_the_record() {
+    // keep_abnormal keeps the record whole.
+    let mut state = persisted_new(b"virt_container");
+    state.keep_abnormal = Some(true);
+    let record = encode_persisted(&state);
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_unengaged(),
+        None,
+        None,
+    );
+    let outcome = cleanup(outcome.runtime, Some(&record));
+    assert!(outcome.error.is_none());
+    assert!(!has_persist_remove(&outcome));
+    assert!(outcome.runtime.instance == INSTANCE_CLEANED);
+    // An ordinary record is removed.
+    let state = persisted_new(b"virt_container");
+    let record = encode_persisted(&state);
+    let outcome = cleanup(runtime_new(), Some(&record));
+    assert!(outcome.error.is_none());
+    assert!(has_persist_remove(&outcome));
+    // A record that does not decode refuses, and nothing is decided.
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_unengaged(),
+        None,
+        None,
+    );
+    let outcome = cleanup(outcome.runtime, Some(b"{broken"));
+    assert!(matches!(outcome.error, Some(Error::Malformed)));
+    assert!(outcome.runtime.instance == INSTANCE_LIVE);
+    // No record: nothing to decide, the instance is done.
+    let outcome = cleanup(runtime_new(), None);
+    assert!(outcome.error.is_none());
+    assert!(outcome.intents.is_empty());
+}
+
+#[test]
+fn sandbox_stop_and_the_vmm_exit() {
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_unengaged(),
+        None,
+        None,
+    );
+    let outcome = start_sandbox(outcome.runtime, &facts_admit(), &facts(4242));
+    let outcome = create_container(outcome.runtime, b"c1", b"img", &facts(100));
+    let runtime = outcome.runtime;
+    // Killing the sandbox container stops the sandbox (§3.1 row 8).
+    let outcome = kill_process(runtime, b"c1", b"", 9);
+    assert!(outcome.error.is_none());
+    assert!(outcome.runtime.sandbox == shim::SANDBOX_STOPPED);
+    assert!(outcome.runtime.containers.is_empty());
+    assert!(has_signal_vmm(&outcome));
+    // Stopping a stopped sandbox is the idempotent decision.
+    let outcome = stop_sandbox(outcome.runtime);
+    assert!(outcome.error.is_none());
+    assert!(outcome.intents.is_empty());
+    // The VMM's own exit confirms itself in the record.
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_unengaged(),
+        None,
+        None,
+    );
+    let outcome = start_sandbox(outcome.runtime, &facts_admit(), &facts(4242));
+    let outcome = report_exit(outcome.runtime, 4242, 0, &facts(0));
+    assert!(outcome.error.is_none());
+    assert!(outcome.runtime.persisted.vmm_exit_confirmed);
+    assert!(outcome.runtime.sandbox == shim::SANDBOX_STOPPED);
+    // An unknown pid changes nothing.
+    let outcome = report_exit(outcome.runtime, 99999, 0, &facts(0));
+    assert!(outcome.error.is_none());
+    assert!(outcome.intents.is_empty());
+}
+
+#[test]
+fn intents_name_their_layer_status() {
+    // Stop calls for the VMM signal — the intent Phase 16 unit
+    // 16-08 files (§14, D2). The decision is complete now; the
+    // shell carries it when the layer lists the operation.
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_unengaged(),
+        None,
+        None,
+    );
+    let outcome = start_sandbox(outcome.runtime, &facts_admit(), &facts(4242));
+    let outcome = stop_sandbox(outcome.runtime);
+    assert!(outcome.error.is_none());
+    assert!(has_signal_vmm(&outcome));
+    // The create interception calls for the netns — unit 16-07's
+    // filed family (§14, D1).
+    let outcome = create_sandbox(
+        runtime_new(),
+        b"virt_container",
+        b"sb",
+        gate_unengaged(),
+        None,
+        None,
+    );
+    let outcome = create_container(outcome.runtime, b"c1", b"img", &facts(100));
+    assert!(has_netns_create(&outcome));
+    // And the namespace, once created, is recorded for the record.
+    let outcome = note_netns_created(outcome.runtime, b"/run/netns/sb");
+    assert!(outcome.error.is_none());
+    let saved = save_state(&outcome.runtime);
+    assert!(matches!(saved.created_netns, Some(_)));
+    assert!(!need_shutdown_sandbox(&outcome.runtime));
+}
