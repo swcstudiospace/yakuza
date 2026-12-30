@@ -1,0 +1,19 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.ffi.crate.needs use spawn_path_valid-returns-goal
+from Rattle.ffi.specs use spawn_path_ok
+from native.List use get_elem?-eq-get_or
+
+pub ruleset default_tactic = (auto)
+
+-- spawn_path_valid, returns goal (ffi/src/lib.rt:247): in the branch that
+-- reaches the final return, the path is known non-empty and at most 4096
+-- bytes, so the spec's cond takes its true branch and its get_or at the
+-- last index is the element the code compares against zero.
+pub spawn_path_valid-returns {𝓁} : spawn_path_valid-returns-goal {𝓁}
+unfolding spawn_path_ok
+spawn_path_valid-returns known = grind (get_elem?-eq-get_or)

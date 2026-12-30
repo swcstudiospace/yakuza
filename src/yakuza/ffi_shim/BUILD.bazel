@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+# The foreign side itself: the smallest C that can perform the listed
+# operations. It is linked only through the declarations in src/lib.rt.
+cc_library(
+    name = "ffi_shim_c",
+    srcs = ["ffi_shim.c"],
+    visibility = ["//visibility:private"],
+)
+
+rattle_library(
+    name = "ffi_shim",
+    visibility = ["//visibility:public"],
+    cc_deps = [":ffi_shim_c"],
+    deps = ["@rattle//library/std"],
+)
+
+# No rattle_test here: ffi_shim has no #[test] functions (rattle_test on a
+# testless crate is a build error). The shim is exercised against the real
+# foreign side by ffi_selftest, run by toolchain/test-ffi.sh in CI.

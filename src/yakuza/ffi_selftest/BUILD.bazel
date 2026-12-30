@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The unproved shell that runs the real foreign operations end to end
+# (the verdictd shape). It is a test driver, not a shipped binary.
+rattle_binary(
+    name = "ffi_selftest",
+    cc_deps = [],
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ffi",
+        "//ffi_shim",
+        "@rattle//library/std",
+    ],
+)
+
+# No rattle_test here: this crate has no #[test] functions. It is run
+# directly as a program by toolchain/test-ffi.sh in CI (plan §5.2).
