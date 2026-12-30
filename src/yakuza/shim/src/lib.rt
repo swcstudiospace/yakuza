@@ -1113,8 +1113,9 @@ fn task_start(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
     if machine.containers[index].execs[exec_index].state != STATUS_CREATED {
         return refused(machine, Error::WrongState);
     }
-    machine.containers[index].execs[exec_index].state = STATUS_RUNNING;
-    let pid = machine.containers[index].execs[exec_index].pid;
+    let exec = &mut machine.containers[index].execs[exec_index];
+    exec.state = STATUS_RUNNING;
+    let pid = exec.pid;
     let mut reply = Vec::new();
     reply = put_varint_field(reply, 1, pid as u64);
     answered(machine, reply)
@@ -1718,11 +1719,12 @@ pub fn report_exit(machine: Machine, pid: u32, exit_status: u32, facts: Facts) -
         let exec_index = find_exec_by_pid(&machine.containers[index], pid);
         if let Some(exec_index) = exec_index {
             if machine.containers[index].execs[exec_index].state != STATUS_STOPPED {
-                machine.containers[index].execs[exec_index].state = STATUS_STOPPED;
-                machine.containers[index].execs[exec_index].exit_status = exit_status;
-                machine.containers[index].execs[exec_index].exited_at = facts.now_secs;
                 let id = machine.containers[index].id.clone();
-                let exec_id = machine.containers[index].execs[exec_index].id.clone();
+                let exec = &mut machine.containers[index].execs[exec_index];
+                exec.state = STATUS_STOPPED;
+                exec.exit_status = exit_status;
+                exec.exited_at = facts.now_secs;
+                let exec_id = exec.id.clone();
                 let mut event = Vec::new();
                 event = put_bytes_field(event, 1, &id);
                 event = put_bytes_field(event, 2, &exec_id);
@@ -2206,7 +2208,7 @@ fn wire_round_trip()
     assert!(field_varint(&fields, 9) == Some(18446744073709551615));
     assert!(field_bytes(&fields, 3).is_none());
     // Truncations and bad wire types refuse, never trap.
-    assert!(parse_fields(&msg[0..3]).is_none());
+    assert!(parse_fields(msg.get(0..3).unwrap()).is_none());
     assert!(parse_fields(&[0]).is_none());
     assert!(parse_fields(&[3]).is_none());
     assert!(parse_fields(&[255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]).is_none());
@@ -2470,7 +2472,7 @@ fn create_decodes_flat_request_and_exec_refuses_empty_id()
     create = put_bytes_field(create, 7, b"/err");
     let outcome = dispatch(machine.clone(), task_request(b"Create", create), facts);
     assert!(matches!(outcome.reply, Reply::Payload(_)));
-    let container = &outcome.machine.containers[0];
+    let container = outcome.machine.containers.first().unwrap();
     assert!(bytes_eq(&container.stdin, b"/in"));
     assert!(bytes_eq(&container.stdout, b"/out"));
     assert!(bytes_eq(&container.stderr, b"/err"));
@@ -2560,7 +2562,7 @@ fn round_two_findings()
     let outcome = dispatch(machine, task_request(b"Create", create), facts);
     assert!(matches!(outcome.reply, Reply::Payload(_)));
     // The create event's TaskIO carries the terminal flag (field 4).
-    let env_fields = parse_fields(&outcome.events[0]).unwrap();
+    let env_fields = parse_fields(outcome.events.first().unwrap()).unwrap();
     let any_fields = parse_fields(&field_bytes(&env_fields, 4).unwrap()).unwrap();
     let event_fields = parse_fields(&field_bytes(&any_fields, 2).unwrap()).unwrap();
     let io_fields = parse_fields(&field_bytes(&event_fields, 4).unwrap()).unwrap();
