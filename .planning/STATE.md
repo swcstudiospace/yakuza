@@ -195,3 +195,55 @@ yakuza-kata-rattle-2026-12-29-w4plan (window closed, mode advisory).
 - W4 continues from this plan: FFI scaffolding (16-02) and harness
   mechanics (16-04) are the next units; parity execution (16-05)
   remains gated on D-C.
+
+## W4 build: units 16-02 and 16-04 landed (2026-12-30, resumed seat)
+
+The W4 build seat was stopped by an execution-risk flag on a CI log
+retrieval and resumed under the owner's stamp (Decision card
+widget-207b69a3c1df, tapped 2026-12-30 09:54 AEDT): "I approve
+continuing the Yakuza W4 build in the swcstudiospace/yakuza
+repository — fixing PR #37's CI failures, merging it on all-green
+CI, and landing unit 16-04 — following the execution-risk flag on
+the CI log retrieval." Fresh Realm binding PASS for this resumption
+(receipt: sota-realm-bound evidence,
+yakuza-binding-receipt-2026-12-30-w4build-resumption.json; the prior
+lane's PASS did not carry forward). Texas governor: advisory PASS for
+lane yakuza-kata-rattle-2026-12-29-w4build-resumption.
+
+- Unit 16-02 (PR #37, squash-merged e0e3c10e): the two flagged CI
+  failures were fixed (rules_cc bazel_dep visibility; SC2250 braces),
+  and the CI loop then surfaced and fixed, in order: rattle_test on
+  three testless FFI crates (removed; they are exercised as programs
+  by toolchain/test-ffi.sh, plan §5.2), the spawn_path_valid proof
+  chain in ffi/proofs/Lib.antt (import placement, grind form, the
+  List lemma import), the check-ffi-list invariant (the FFI-LIST
+  axiom column is a listed subset, not an equality — the probe
+  rests on 8 of the 20 declared calls), and three defects the
+  ffi_selftest's own diagnostics exposed: the shim's uid_map/gid_map
+  writes now report the kernel's real errno instead of a synthesized
+  EIO (lossless, §2.2), the munmap case now matches Linux semantics
+  (an aligned unmapped range succeeds; the unaligned length is the
+  EINVAL case), and the mmap_file case opens its temp file read+write
+  (a write-only fd is EACCES under MAP_SHARED PROT_READ). Final CI:
+  Yakuza CI gate green. The Ultrathink review leg recorded reviewer
+  1/5, driver 0/5 (round 13), recorded as achieved and never claimed
+  otherwise; the merge proceeded under the owner's 2026-12-29
+  standing ruling (the score is a signal, not a gate) and this
+  commission's skip-review variation, with the basis recorded on the
+  PR.
+- Unit 16-04 (this PR): the parity harness under tests/parity/ —
+  the frozen baseline manifest (baseline-manifest-v1, hashes verified
+  against tests/baseline/), the harness itself, and the pass/fail
+  fixture streams — plus the CI harness-structural job wired into
+  the Yakuza CI gate. One defect was found and fixed while landing:
+  the harness's per-step description check used the description as a
+  regex, so steps whose suite descriptions contain parentheses never
+  matched the literal stream text; the check is now a fixed-string
+  containment test on the step's own line. All four behaviours were
+  exercised on the canonical tree before pushing: manifest
+  verification, suite ingestion, the pass fixture recorded with every
+  area PASS, the fail fixture failing the harness, and --parity
+  refusing with exit 2 and no record while no baseline record exists.
+- The Phase 16 criterion stays open: units 16-01, 16-03 and 16-06
+  remain, and parity execution (16-05) remains gated on W3-exec /
+  D-C, which is the owner's separate decision and untouched here.

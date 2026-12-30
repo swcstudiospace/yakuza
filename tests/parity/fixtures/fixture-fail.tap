@@ -1,0 +1,16 @@
+# fixture-fail: a recorded fixture TAP stream with one failing step, so
+# the harness's failure recording is exercised. No guest ran.
+ok 1 - pull pinned image
+ok 2 - create container in a Kata sandbox
+ok 3 - exec into a created (not started) container is refused (refused as required)
+ok 4 - create with a duplicate name is refused (refused as required)
+ok 5 - start container (guest boots)
+ok 6 - workload runs inside a KVM guest (guest kernel 6.12.0-fixture != host 6.8.0-fixture)
+not ok 7 - exec runs a command in the guest
+ok 8 - delete of a running container (no force) is refused (refused as required)
+ok 9 - run with an unregistered runtime is refused (refused as required)
+ok 10 - guest agent refuses a policy change from inside the workload (SetPolicy) # SKIP recorded expectation; stock Kata agent carries no policy gate (probed in gated guests, Phases 6/18)
+ok 11 - stop container within 30s
+ok 12 - exec into a stopped container is refused (refused as required)
+ok 13 - delete container
+# baseline suite complete: 1 pass(es), 1 failure(s)

@@ -1,0 +1,26 @@
+# The frozen baseline manifest for the Phase 16 parity harness (plan §3.1).
+# The harness runs the Phase 2 baseline suite itself, as an artefact,
+# identified by this manifest. If the suite changes, its hashes change,
+# this manifest's version must change with it, and every parity claim
+# made against the earlier version is re-opened (plan §3.1/§6).
+# The step table below is the suite's own divisions: the step numbers
+# and descriptions are the suite's TAP steps (tests/baseline/README.md),
+# grouped into the areas results are recorded per (plan §3.3). The
+# harness invents no areas and no steps.
+manifest-version: baseline-manifest-v1
+suite-sha256: c4a97a5e387e657a05f693cb7b773aee073df8adb5d531b311c1e9f95ff479fd
+suite-readme-sha256: b3fe7a2400955635a4513af25592f0ac3ef738411109941179718cd09d87c4ba
+guest-image: docker.io/library/alpine:3.22.1@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1
+step 1 lifecycle pull pinned image
+step 2 lifecycle create container in a Kata sandbox
+step 3 refusals exec into a created (not started) container is refused
+step 4 refusals create with a duplicate name is refused
+step 5 lifecycle start container (guest boots)
+step 6 guest-proof workload runs inside a KVM guest
+step 7 exec exec runs a command in the guest
+step 8 refusals delete of a running container (no force) is refused
+step 9 refusals run with an unregistered runtime is refused
+step 10 policy guest agent refuses a policy change from inside the workload (SetPolicy)
+step 11 lifecycle stop container within
+step 12 refusals exec into a stopped container is refused
+step 13 lifecycle delete container
