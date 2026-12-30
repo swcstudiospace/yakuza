@@ -381,3 +381,23 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
 - Next unit: 17-04 (the hypervisor seam) — the next build unit in the
   Phase 17 sequence; 17-05 and 17-07 ungated; 17-06 still gated on D-C
   plus the 16-06 boundary freeze.
+
+## Wave 0: main green again (2026-12-31, Plane YAKUZA-17)
+
+- PR #43 merged (merge commit 2f4569a3b) on all-green CI; Muse Review skipped
+  at the owner's request and no score is claimed. It discharges the debt
+  carried by #41 and #42: the `//shim` and `//runtime` theorems prove, the
+  shim protocol fixtures run and pass, the runtime test list builds, and zbus
+  is at 6.10 (RUSTSEC-2026-0740).
+- Two defects the fixtures exposed are fixed there: Start passed the daemon its
+  own path as the action, and a spawned process held its parent's pipes. The
+  layer's spawn now gives the child null standard streams (boundary change,
+  ahead of the v1 freeze in 16-06).
+- Shim shell hardening (YAKUZA-22): sandbox ids are checked in the proved core
+  before any path is built, and the socket, inherited descriptor, state file
+  and Kill synthesis are tightened (its own pull request).
+- Open follow-up: the daemon logs to a null stderr; route it to the bundle's
+  log (with the concurrent daemon work, YAKUZA-30).
+- Next units: 16-01, 16-08, 16-07, 16-03, then 17-04 and 17-05. 16-05 and 17-06
+  stay gated on D-C.
+
