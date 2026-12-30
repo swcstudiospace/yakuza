@@ -405,7 +405,7 @@ pub fn put_raw(mut out: Vec<u8>, bytes: &[u8]) -> Vec<u8> {
 /// first, every group but the last carrying the continuation bit. A
 /// value is at most ten groups; the tenth never continues.
 pub fn put_varint(out: Vec<u8>, value: u64) -> Vec<u8>
-    ensures { result ≡ specs.put_varint out.now value }
+    ensures { result ≡ specs.put_varint out value }
 {
     let mut out = out;
     for k in 0..10u32 {
