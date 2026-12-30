@@ -5,6 +5,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.ffi.crate.needs use spawn_path_valid-returns-goal
+from Rattle.ffi.specs use spawn_path_ok
 
 pub ruleset default_tactic = (auto)
 
