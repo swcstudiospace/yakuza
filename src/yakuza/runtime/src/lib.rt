@@ -2212,9 +2212,9 @@ fn admission_rider_decisions() {
         None,
         None,
     );
-    let mut facts = facts_admit();
-    facts.solana_age = Some(9999);
-    let outcome = start_sandbox(outcome.runtime, &facts, &facts(1));
+    let mut stale = facts_admit();
+    stale.solana_age = Some(9999);
+    let outcome = start_sandbox(outcome.runtime, &stale, &facts(1));
     assert!(matches!(outcome.error, Some(Error::AdmissionRefused)));
     assert!(outcome.runtime.sandbox == shim::SANDBOX_CREATED);
     // Container admission is per named image.
