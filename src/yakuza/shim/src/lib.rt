@@ -632,6 +632,33 @@ pub fn error_name(error: Error) -> Vec<u8> {
     }
 }
 
+/// The longest sandbox or container id containerd accepts.
+pub const MAX_ID_LEN: usize = 76;
+
+/// Whether `id` is an id containerd could have issued: ASCII letters
+/// and digits, with a single `.`, `_` or `-` between runs of them.
+/// The shell builds filesystem paths from the sandbox id, so nothing
+/// else may reach a path: no separator, no `..`, no empty id (which
+/// would name the whole state root).
+pub fn valid_id(id: &[u8]) -> bool {
+    if id.len() == 0 || id.len() > MAX_ID_LEN {
+        return false;
+    }
+    let mut valid = true;
+    let mut after_separator = true;
+    for i in 0..id.len() {
+        let c = id[i];
+        if (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') {
+            after_separator = false;
+        } else if (c == b'.' || c == b'_' || c == b'-') && !after_separator {
+            after_separator = true;
+        } else {
+            valid = false;
+        }
+    }
+    valid && !after_separator
+}
+
 /// A byte string as an owned buffer.
 pub fn bytes_of(bytes: &[u8]) -> Vec<u8> {
     put_raw(Vec::new(), bytes)
@@ -2616,4 +2643,28 @@ fn round_two_findings()
     msg = put_bytes_field(msg, 1, &big);
     let fields = parse_fields(&msg).unwrap();
     assert!(field_bytes(&fields, 1).unwrap().len() == 200000);
+}
+
+#[test]
+fn ids_that_name_one_directory_are_accepted() {
+    assert!(valid_id(b"sandbox-1"));
+    assert!(valid_id(b"a"));
+    assert!(valid_id(b"k8s.io_pod-9f"));
+    assert!(valid_id(b"0123456789012345678901234567890123456789012345678901234567890123456789012345"));
+}
+
+#[test]
+fn ids_that_could_leave_the_state_root_are_refused() {
+    assert!(!valid_id(b""));
+    assert!(!valid_id(b"."));
+    assert!(!valid_id(b".."));
+    assert!(!valid_id(b"../etc"));
+    assert!(!valid_id(b"a/b"));
+    assert!(!valid_id(b"/abs"));
+    assert!(!valid_id(b"a..b"));
+    assert!(!valid_id(b"-a"));
+    assert!(!valid_id(b"a-"));
+    assert!(!valid_id(b"a b"));
+    assert!(!valid_id(b"a\0b"));
+    assert!(!valid_id(b"01234567890123456789012345678901234567890123456789012345678901234567890123456"));
 }
