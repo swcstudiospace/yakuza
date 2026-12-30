@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# The FFI list leg (Phase 16 plan §5.2): FFI-LIST.txt, the extern
-# declarations in ffi_shim/src/lib.rt and the .axioms output of the
-# ffi_probe verdict must name exactly the same set of foreign calls.
+# The FFI list leg (Phase 16 plan §5.2): FFI-LIST.txt and the extern
+# declarations in ffi_shim/src/lib.rt must name exactly the same set
+# of foreign calls, and the .axioms output of the ffi_probe verdict
+# must assume nothing outside that set (the probe rests on a subset:
+# the scaffolding smoke; the rest are ffi_selftest's cases).
 # Any drift — a call listed but not declared, declared but not listed,
 # or assumed by the verdict but in neither — fails.
 #
