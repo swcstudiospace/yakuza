@@ -567,7 +567,7 @@ data; the core reads no files for policy. The admission host paths
 `hypervisor` crate stays Rust, hosted in a helper process the Rattle
 runtime spawns through the Phase 16 layer and drives over a stated
 socket protocol. Neither alternative survives this inventory: the
-crate is 61 files including four VMM backends (qemu, cloud-hypervisor,
+crate is 61 files including six VMM backends (qemu, cloud-hypervisor,
 firecracker, dragonball, openvmm, remote) — absorbing its control
 surface into the runtime through the layer's KVM operations would
 import all of Phase 19 into this phase, and hosting it in the shim's
@@ -762,7 +762,7 @@ Method: every outward act found in §§2–13 was checked against
   runtime crates; consumers exist only inside the hypervisor crate
   (guest memory), i.e. inside the §11 seam helper, which stays Rust.
   No Phase 17 delta.
-- `kvm_*` (8 calls) — likewise seam-internal only: nothing in
+- `kvm_*` (9 calls) — likewise seam-internal only: nothing in
   `shim`, `service`, `runtimes` or `resource` opens `/dev/kvm` (the
   one textual reference outside the hypervisor crate is a comment in
   `manager.rs` about device authorisation for rootless mode). No
