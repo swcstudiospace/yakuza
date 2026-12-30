@@ -2159,48 +2159,48 @@ fn admission_rider_decisions() {
     assert!(statement_fresh(ADMISSION_MAX_AGE_SECS));
     assert!(!statement_fresh(ADMISSION_MAX_AGE_SECS + 1));
     // An unengaged gate binds nothing.
-    let mut facts = facts_admit();
-    facts.ownership_ok = false;
-    facts.solana_age = None;
-    assert!(matches!(gate_check(&gate_unengaged(), &facts), GateDecision::Admit));
+    let mut gate_facts = facts_admit();
+    gate_facts.ownership_ok = false;
+    gate_facts.solana_age = None;
+    assert!(matches!(gate_check(&gate_unengaged(), &gate_facts), GateDecision::Admit));
     // Fresh statements and an admitting verifier admit.
     assert!(matches!(gate_check(&gate_engaged(), &facts_admit()), GateDecision::Admit));
     // A stale or silent required chain refuses.
-    let mut facts = facts_admit();
-    facts.solana_age = Some(ADMISSION_MAX_AGE_SECS + 1);
+    let mut gate_facts = facts_admit();
+    gate_facts.solana_age = Some(ADMISSION_MAX_AGE_SECS + 1);
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionRefused)
     ));
-    let mut facts = facts_admit();
-    facts.icp_age = None;
+    let mut gate_facts = facts_admit();
+    gate_facts.icp_age = None;
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionRefused)
     ));
     // The verifier's refusal, timeout and unavailability all
     // refuse, fail-closed.
-    let mut facts = facts_admit();
-    facts.verifier = VerifierOutcome::Refused;
+    let mut gate_facts = facts_admit();
+    gate_facts.verifier = VerifierOutcome::Refused;
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionRefused)
     ));
-    facts.verifier = VerifierOutcome::TimedOut;
+    gate_facts.verifier = VerifierOutcome::TimedOut;
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionRefused)
     ));
-    facts.verifier = VerifierOutcome::Unavailable;
+    gate_facts.verifier = VerifierOutcome::Unavailable;
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionRefused)
     ));
     // An untrusted statement tree refuses as its own kind.
-    let mut facts = facts_admit();
-    facts.ownership_ok = false;
+    let mut gate_facts = facts_admit();
+    gate_facts.ownership_ok = false;
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionUntrusted)
     ));
     // Start itself is gated: the same refusal reaches start_sandbox.
