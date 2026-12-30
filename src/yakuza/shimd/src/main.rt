@@ -1,0 +1,693 @@
+#![dialect(Rust)]
+
+//! The unproved shell of the Phase 17 shim (unit 17-02): the process
+//! installed as `containerd-shim-kata-v2`, around the proved core in
+//! //shim. The split is the plan's §2: everything decidable lives in
+//! the core; this file only moves bytes and processes.
+//!
+//! What the shell does:
+//!   - parses the go-flag-shaped command line the current code's
+//!     `main` accepts (`-address`, `-bundle`, `-debug`, `-id`,
+//!     `-namespace`, `-publish-binary`, `-help`, `-version`,
+//!     `-info`) and its three actions: no argument (run), `start`,
+//!     `delete`;
+//!   - `start`: claims the socket path, spawns the daemon through
+//!     the Phase 16 spawn, waits until it answers, prints the
+//!     address, and exits — the shape containerd's runtime v2
+//!     loader drives;
+//!   - run: serves the socket (a containerd-provided descriptor in
+//!     `ENV_KATA_RUNTIME_BIND_FD` when one is inherited, else the
+//!     `-address` path bound here), reads ttrpc frames, hands each
+//!     request to the core's `dispatch`, writes the reply, forwards
+//!     the outcome's event envelopes to the events address in
+//!     `TTRPC_ADDRESS`, and persists the core's state record after
+//!     every dispatch;
+//!   - `delete`: the current code's Delete action — reads the
+//!     persisted record, lets the core plan the response, removes
+//!     the record, and writes the response protobuf raw to stdout.
+//!
+//! Two structural stands-in, named here so 17-03's work is visible:
+//!   - Process exits are synthesised from Kill: after an accepted
+//!     Kill with SIGKILL or SIGTERM the shell asks the core for the
+//!     target's pid (an internal State dispatch) and reports the
+//!     exit `128 + signal` through the core's `report_exit`. The
+//!     real reaper — a waitpid monitor over the Phase 16 layer —
+//!     replaces this in 17-03, which owns processes.
+//!   - Start cannot hand the daemon a pre-bound descriptor: the
+//!     Phase 16 layer has no descriptor-passing call and std's
+//!     sockets are close-on-exec, so Start claims the path (refusing
+//!     a live instance, unlinking a stale socket) and the daemon
+//!     binds it itself. A daemon that inherits
+//!     `ENV_KATA_RUNTIME_BIND_FD` from containerd serves that
+//!     descriptor directly, as the current code does.
+
+use std::io::Read;
+use std::io::Write;
+use std::os::unix::io::FromRawFd;
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+/// The project line of the current code's config (inventory §3.7).
+const PROJECT_NAME: &str = "Kata Containers";
+/// The runtime id the registration names.
+const RUNTIME_ID: &str = "io.containerd.kata.v2";
+/// The runtime name: this binary's installed name.
+const RUNTIME_NAME: &str = "containerd-shim-kata-v2";
+/// The baseline version this unit replaces.
+const RUNTIME_VERSION: &str = "4.5.0";
+/// The baseline commit this unit replaces.
+const RUNTIME_GIT_COMMIT: &str = "883079d182b4f291cfe759d533405b7959f3dce7";
+/// The one annotation the current code's Info carries.
+const ANNOTATION_KEY: &[u8] = b"containerd.io/runtime-allow-mounts";
+/// Its value.
+const ANNOTATION_VALUE: &[u8] = b"mkdir/*,format/*,erofs";
+/// The first pid the structural counter hands out.
+const FIRST_PID: u32 = 5000;
+/// The events method name.
+const METHOD_FORWARD: &[u8] = b"Forward";
+
+/// The parsed command line.
+struct Args {
+    /// The ttrpc address of containerd (the `-address` flag).
+    address: String,
+    /// The bundle path (`-bundle`).
+    bundle: String,
+    /// The debug flag.
+    debug: bool,
+    /// The sandbox id (`-id`).
+    id: String,
+    /// The namespace (`-namespace`).
+    namespace: String,
+    /// The binary containerd publishes events through
+    /// (`-publish-binary`).
+    publish_binary: String,
+    /// The action: "", "start" or "delete".
+    action: String,
+}
+
+/// Prints the usage text the current code's flag package prints.
+fn usage() {
+    eprintln!("Usage of {}:", RUNTIME_NAME);
+    eprintln!("  -address string");
+    eprintln!("        containerd's ttrpc address");
+    eprintln!("  -bundle string");
+    eprintln!("        the bundle path");
+    eprintln!("  -debug");
+    eprintln!("        enable debug output");
+    eprintln!("  -id string");
+    eprintln!("        the sandbox id");
+    eprintln!("  -namespace string");
+    eprintln!("        the namespace");
+    eprintln!("  -publish-binary string");
+    eprintln!("        the binary events are published through");
+}
+
+/// Parses the command line the way Go's flag package does for this
+/// flag set: flags until the first non-flag word (the action),
+/// `-name value`, `-name=value` and `--name` all accepted, a bare
+/// `--` ending the flags. Returns None (after printing the error)
+/// for a line the flag package would reject.
+fn parse_args(argv: &[String]) -> Option<Args> {
+    let mut args = Args {
+        address: String::new(),
+        bundle: String::new(),
+        debug: false,
+        id: String::new(),
+        namespace: String::new(),
+        publish_binary: String::new(),
+        action: String::new(),
+    };
+    let mut i = 1;
+    let mut flags_done = false;
+    while i < argv.len() {
+        let token = &argv[i];
+        if flags_done || !token.starts_with('-') || token.as_str() == "-" {
+            args.action = token.clone();
+            return Some(args);
+        }
+        let body = token.trim_start_matches('-');
+        if body.is_empty() {
+            flags_done = true;
+            i += 1;
+            continue;
+        }
+        let (name, inline) = match body.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (body, None),
+        };
+        let mut take_value = |i: &mut usize| -> Option<String> {
+            if let Some(value) = &inline {
+                return Some(value.clone());
+            }
+            *i += 1;
+            if *i >= argv.len() {
+                eprintln!("flag needs an argument: -{}", name);
+                usage();
+                return None;
+            }
+            Some(argv[*i].clone())
+        };
+        match name {
+            "address" => args.address = take_value(&mut i)?,
+            "bundle" => args.bundle = take_value(&mut i)?,
+            "id" => args.id = take_value(&mut i)?,
+            "namespace" => args.namespace = take_value(&mut i)?,
+            "publish-binary" => args.publish_binary = take_value(&mut i)?,
+            "debug" => args.debug = inline.as_deref() != Some("false"),
+            "help" | "h" => {
+                usage();
+                std::process::exit(2);
+            }
+            "version" => {
+                println!(
+                    "{} containerd shim (Rust): id: {}, version: {}, commit: {}",
+                    PROJECT_NAME, RUNTIME_ID, RUNTIME_VERSION, RUNTIME_GIT_COMMIT
+                );
+                std::process::exit(0);
+            }
+            "info" => {
+                let info = shim::encode_runtime_info(
+                    RUNTIME_ID.as_bytes(),
+                    RUNTIME_VERSION.as_bytes(),
+                    RUNTIME_GIT_COMMIT.as_bytes(),
+                    ANNOTATION_KEY,
+                    ANNOTATION_VALUE,
+                );
+                let stdout = std::io::stdout();
+                let mut lock = stdout.lock();
+                let _ = lock.write_all(&info);
+                let _ = lock.flush();
+                std::process::exit(0);
+            }
+            _ => {
+                eprintln!("flag provided but not defined: -{}", name);
+                usage();
+                return None;
+            }
+        }
+        i += 1;
+    }
+    Some(args)
+}
+
+/// The socket path inside an address: strips a `unix://` scheme.
+fn socket_path(address: &str) -> String {
+    match address.strip_prefix("unix://") {
+        Some(rest) => rest.to_string(),
+        None => address.to_string(),
+    }
+}
+
+/// The address the daemon serves for this invocation: the `-address`
+/// flag when given, else the bundle's shim socket, as the current
+/// code computes it.
+fn serve_address(args: &Args) -> String {
+    if !args.address.is_empty() {
+        return args.address.clone();
+    }
+    format!("unix://{}/shim.sock", args.bundle)
+}
+
+/// The state directory for a sandbox id: `$KATA_PATH/<id>`, default
+/// root /run/kata (inventory §3.6: the kept persist location).
+fn state_dir(id: &str) -> String {
+    let root = std::env::var("KATA_PATH").unwrap_or_else(|_| "/run/kata".to_string());
+    format!("{}/{}", root, id)
+}
+
+/// The wall clock as the core's facts want it.
+fn now_parts() -> (u64, u32) {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs(), d.subsec_nanos()),
+        Err(_) => (0, 0),
+    }
+}
+
+/// The `start` action: claim the socket path, spawn the daemon,
+/// wait for it to answer, print the address.
+fn start(args: &Args) -> i32 {
+    if args.id.is_empty() || args.namespace.is_empty() {
+        eprintln!("shim start requires -id and -namespace");
+        return 1;
+    }
+    let address = serve_address(args);
+    let path = socket_path(&address);
+    if std::path::Path::new(&path).exists() {
+        if UnixStream::connect(&path).is_ok() {
+            eprintln!("shim instance already exists: {}", path);
+            return 1;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => {
+            eprintln!("cannot name this binary: {}", e);
+            return 1;
+        }
+    };
+    // The spawn layer's argument block: NUL-terminated strings end
+    // to end, the executable first.
+    let mut block: Vec<u8> = Vec::new();
+    let mut push_arg = |text: &str| {
+        block.extend_from_slice(text.as_bytes());
+        block.push(0);
+    };
+    push_arg(&exe);
+    push_arg("-namespace");
+    push_arg(&args.namespace);
+    push_arg("-id");
+    push_arg(&args.id);
+    push_arg("-bundle");
+    push_arg(&args.bundle);
+    push_arg("-address");
+    push_arg(&address);
+    if args.debug {
+        push_arg("-debug");
+    }
+    if !args.publish_binary.is_empty() {
+        push_arg("-publish-binary");
+        push_arg(&args.publish_binary);
+    }
+    let mut exe_nul = exe.clone().into_bytes();
+    exe_nul.push(0);
+    let mut pidfd: i32 = -1;
+    let rc = ffi_shim::yakuza_ffi_spawn(&exe_nul, &block, &mut pidfd);
+    if rc != 0 {
+        eprintln!("spawning the shim daemon failed: errno {}", rc);
+        return 1;
+    }
+    // The daemon is claimed by its socket now; the pidfd handle is
+    // this process's to close by exiting.
+    for _ in 0..100 {
+        if UnixStream::connect(&path).is_ok() {
+            println!("{}", address);
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("the shim daemon did not answer on {}", path);
+    1
+}
+
+/// One connection's frame reader.
+struct Conn {
+    /// The stream.
+    stream: UnixStream,
+    /// Bytes read but not yet consumed.
+    buffer: Vec<u8>,
+}
+
+impl Conn {
+    /// The next complete frame's header and payload, or None when
+    /// the peer has gone or the stream is malformed.
+    fn next_frame(&mut self) -> Option<(shim::Header, Vec<u8>)> {
+        loop {
+            if self.buffer.len() >= shim::HEADER_LEN {
+                let header = shim::parse_header(&self.buffer)?;
+                let total = shim::HEADER_LEN + header.length as usize;
+                if self.buffer.len() >= total {
+                    let payload = self.buffer[shim::HEADER_LEN..total].to_vec();
+                    self.buffer.drain(..total);
+                    return Some((header, payload));
+                }
+            }
+            let mut chunk = [0u8; 16384];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Writes one frame.
+    fn write_frame(&mut self, stream_id: u32, kind: u8, payload: &[u8]) -> bool {
+        let mut frame = shim::header_bytes(payload.len() as u32, stream_id, kind, 0);
+        frame.extend_from_slice(payload);
+        self.stream.write_all(&frame).is_ok()
+    }
+
+    /// Writes one ttrpc Response frame.
+    fn write_response(&mut self, stream_id: u32, code: u32, message: &[u8], payload: &[u8]) -> bool {
+        let body = shim::encode_response(code, message, payload);
+        self.write_frame(stream_id, shim::TYPE_RESPONSE, &body)
+    }
+}
+
+/// The daemon: the core's machine, the structural pid counter, and
+/// the waits parked on the current connection.
+struct Daemon {
+    /// The core's state.
+    machine: shim::Machine,
+    /// The next structural pid.
+    next_pid: u32,
+    /// Parked waits: stream id and the request to ask again.
+    waits: Vec<(u32, shim::Request)>,
+    /// The sandbox id (the state directory's name).
+    id: String,
+}
+
+impl Daemon {
+    /// The facts for one dispatch, consuming one structural pid.
+    fn facts(&mut self) -> shim::Facts {
+        let (secs, nanos) = now_parts();
+        let fresh = self.next_pid;
+        self.next_pid += 1;
+        shim::Facts {
+            now_secs: secs,
+            now_nanos: nanos,
+            fresh_pid: fresh,
+        }
+    }
+
+    /// Persists the core's state record; failures are logged, never
+    /// fatal (the current code logs and continues the same way).
+    fn persist(&self) {
+        let dir = state_dir(&self.id);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("persist: cannot create {}: {}", dir, e);
+            return;
+        }
+        let bytes = shim::encode_state(&self.machine);
+        if let Err(e) = std::fs::write(format!("{}/state.json", dir), &bytes) {
+            eprintln!("persist: cannot write {}/state.json: {}", dir, e);
+        }
+    }
+
+    /// Forwards one encoded event envelope to the events address;
+    /// with no address configured, the envelope is logged instead
+    /// (the current code's LogForwarder fallback).
+    fn forward_event(&self, envelope: &[u8]) {
+        let address = std::env::var("TTRPC_ADDRESS").unwrap_or_default();
+        if address.is_empty() {
+            eprintln!("event (no TTRPC_ADDRESS, logged): {} bytes", envelope.len());
+            return;
+        }
+        let path = socket_path(&address);
+        let mut stream = match UnixStream::connect(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("event forward: cannot connect {}: {}", path, e);
+                return;
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut payload = Vec::new();
+        payload = shim::put_bytes_field(payload, 1, envelope);
+        let body = shim::encode_request(shim::SERVICE_EVENTS, METHOD_FORWARD, &payload);
+        let mut frame = shim::header_bytes(body.len() as u32, 1, shim::TYPE_REQUEST, 0);
+        frame.extend_from_slice(&body);
+        if stream.write_all(&frame).is_err() {
+            eprintln!("event forward: write failed");
+            return;
+        }
+        let mut sink = [0u8; 4096];
+        let _ = stream.read(&mut sink);
+    }
+
+    /// Applies an outcome: adopts the machine, forwards its events,
+    /// persists, and answers its reply on the connection. Returns
+    /// true when the daemon should shut down.
+    fn apply(&mut self, conn: &mut Conn, stream_id: u32, outcome: shim::Outcome) -> bool {
+        self.machine = outcome.machine;
+        for envelope in &outcome.events {
+            self.forward_event(envelope);
+        }
+        self.persist();
+        match outcome.reply {
+            shim::Reply::Payload(payload) => {
+                conn.write_response(stream_id, shim::CODE_OK, b"", &payload);
+                false
+            }
+            shim::Reply::Refused(code, message) => {
+                conn.write_response(stream_id, code, &message, b"");
+                false
+            }
+            shim::Reply::Wait => {
+                // apply() is only called for requests the caller has
+                // decided not to park; a Wait here answers nothing.
+                false
+            }
+            shim::Reply::Shutdown(payload) => {
+                conn.write_response(stream_id, shim::CODE_OK, b"", &payload);
+                true
+            }
+        }
+    }
+
+    /// Dispatches one request through the core. Handles parking,
+    /// the kill-driven exit synthesis, and parked-wait retries.
+    /// Returns true when the daemon should shut down.
+    fn dispatch(&mut self, conn: &mut Conn, stream_id: u32, request: shim::Request) -> bool {
+        let kill = kill_target(&request);
+        let facts = self.facts();
+        let outcome = shim::dispatch(std::mem::replace(&mut self.machine, empty_machine()), request.clone(), facts);
+        let reply_is_wait = matches!(outcome.reply, shim::Reply::Wait);
+        if reply_is_wait {
+            self.machine = outcome.machine;
+            self.waits.push((stream_id, request));
+            return false;
+        }
+        if self.apply(conn, stream_id, outcome) {
+            return true;
+        }
+        // The kill synthesis: an accepted Kill ends the process in
+        // this unit's structural world (17-03 owns the real one).
+        if let Some((id, signal)) = kill {
+            if signal == 9 || signal == 15 {
+                if let Some(pid) = self.pid_of(&id) {
+                    let facts = self.facts();
+                    let outcome = shim::report_exit(
+                        std::mem::replace(&mut self.machine, empty_machine()),
+                        pid,
+                        128 + signal,
+                        facts,
+                    );
+                    self.machine = outcome.machine;
+                    for envelope in &outcome.events {
+                        self.forward_event(envelope);
+                    }
+                    self.persist();
+                }
+            }
+        }
+        self.retry_waits(conn)
+    }
+
+    /// The pid the core currently records for a container or exec
+    /// id, learned through an internal State dispatch.
+    fn pid_of(&mut self, id: &[u8]) -> Option<u32> {
+        let mut payload = Vec::new();
+        payload = shim::put_bytes_field(payload, 1, id);
+        let probe = shim::Request {
+            service: shim::SERVICE_TASK.to_vec(),
+            method: b"State".to_vec(),
+            payload,
+        };
+        let facts = self.facts();
+        let outcome = shim::dispatch(std::mem::replace(&mut self.machine, empty_machine()), probe, facts);
+        self.machine = outcome.machine;
+        if let shim::Reply::Payload(body) = &outcome.reply {
+            let fields = shim::parse_fields(body)?;
+            return shim::field_varint(&fields, 3).map(|v| v as u32);
+        }
+        None
+    }
+
+    /// Asks every parked wait again; answers the ones that now
+    /// complete. Returns true on a shutdown reply.
+    fn retry_waits(&mut self, conn: &mut Conn) -> bool {
+        let mut parked = std::mem::take(&mut self.waits);
+        let mut i = 0;
+        while i < parked.len() {
+            let (stream_id, request) = parked[i].clone();
+            let facts = self.facts();
+            let outcome = shim::dispatch(
+                std::mem::replace(&mut self.machine, empty_machine()),
+                request,
+                facts,
+            );
+            if matches!(outcome.reply, shim::Reply::Wait) {
+                self.machine = outcome.machine;
+                i += 1;
+                continue;
+            }
+            parked.remove(i);
+            if self.apply(conn, stream_id, outcome) {
+                self.waits = parked;
+                return true;
+            }
+        }
+        self.waits = parked;
+        false
+    }
+
+    /// Serves one connection until it closes or a Shutdown lands.
+    /// Returns true when the daemon should exit.
+    fn serve(&mut self, stream: UnixStream) -> bool {
+        let mut conn = Conn {
+            stream,
+            buffer: Vec::new(),
+        };
+        loop {
+            let (header, payload) = match conn.next_frame() {
+                Some(frame) => frame,
+                None => return false,
+            };
+            if header.kind != shim::TYPE_REQUEST {
+                continue;
+            }
+            let request = match shim::decode_request(&payload) {
+                Some(r) => r,
+                None => {
+                    conn.write_response(header.stream_id, shim::CODE_UNKNOWN, b"malformed request", b"");
+                    continue;
+                }
+            };
+            if self.dispatch(&mut conn, header.stream_id, request) {
+                return true;
+            }
+        }
+    }
+}
+
+/// A placeholder machine for the by-value hand-off; never observed,
+/// always replaced by the outcome's machine before anything reads
+/// it.
+fn empty_machine() -> shim::Machine {
+    shim::Machine {
+        namespace: Vec::new(),
+        shim_pid: 0,
+        version: Vec::new(),
+        sandbox: shim::SANDBOX_NONE,
+        sandbox_id: Vec::new(),
+        sandbox_pid: 0,
+        sandbox_created_at: 0,
+        sandbox_exited_at: 0,
+        containers: Vec::new(),
+    }
+}
+
+/// For a Task Kill request, the target id and signal; else None.
+fn kill_target(request: &shim::Request) -> Option<(Vec<u8>, u32)> {
+    if !shim::bytes_eq(&request.service, shim::SERVICE_TASK) {
+        return None;
+    }
+    if !shim::bytes_eq(&request.method, b"Kill") {
+        return None;
+    }
+    let fields = shim::parse_fields(&request.payload)?;
+    let id = shim::field_bytes(&fields, 1)?;
+    let signal = shim::field_varint(&fields, 3)? as u32;
+    Some((id, signal))
+}
+
+/// The run action: bind (or adopt the inherited descriptor) and
+/// serve connections until a Shutdown lands.
+fn run(args: &Args) -> i32 {
+    let listener = match std::env::var("ENV_KATA_RUNTIME_BIND_FD") {
+        Ok(raw) => match raw.parse::<i32>() {
+            Ok(fd) => unsafe { UnixListener::from_raw_fd(fd) },
+            Err(_) => {
+                eprintln!("ENV_KATA_RUNTIME_BIND_FD is not a descriptor: {}", raw);
+                return 1;
+            }
+        },
+        Err(_) => {
+            let address = serve_address(args);
+            let path = socket_path(&address);
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match UnixListener::bind(&path) {
+                Ok(l) => l,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&path);
+                    match UnixListener::bind(&path) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            eprintln!("cannot bind {}: {}", path, e);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let mut daemon = Daemon {
+        machine: shim::Machine {
+            namespace: args.namespace.clone().into_bytes(),
+            shim_pid: std::process::id(),
+            version: RUNTIME_VERSION.as_bytes().to_vec(),
+            sandbox: shim::SANDBOX_NONE,
+            sandbox_id: args.id.clone().into_bytes(),
+            sandbox_pid: 0,
+            sandbox_created_at: 0,
+            sandbox_exited_at: 0,
+            containers: Vec::new(),
+        },
+        next_pid: FIRST_PID,
+        waits: Vec::new(),
+        id: args.id.clone(),
+    };
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if daemon.serve(stream) {
+                    return 0;
+                }
+                // Parked waits belonged to that connection; they
+                // die with it, as the current code's stream state
+                // does.
+                daemon.waits.clear();
+            }
+            Err(e) => {
+                eprintln!("accept failed: {}", e);
+                return 1;
+            }
+        }
+    }
+}
+
+/// The `delete` action (the current code's shim_delete): plan from
+/// the persisted record, clean up, write the response to stdout.
+fn delete(args: &Args) -> i32 {
+    let dir = state_dir(&args.id);
+    let state = std::fs::read(format!("{}/state.json", dir)).unwrap_or_default();
+    let (secs, nanos) = now_parts();
+    let plan = shim::plan_delete(&state, secs, nanos);
+    if plan.found {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    if !args.bundle.is_empty() {
+        let _ = std::fs::remove_file(format!("{}/shim.sock", args.bundle));
+    }
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    let _ = lock.write_all(&plan.response);
+    let _ = lock.flush();
+    0
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    let args = match parse_args(&argv) {
+        Some(a) => a,
+        None => std::process::exit(2),
+    };
+    let code = match args.action.as_str() {
+        "" => run(&args),
+        "start" => start(&args),
+        "delete" => delete(&args),
+        other => {
+            eprintln!("unknown action: {}", other);
+            usage();
+            2
+        }
+    };
+    std::process::exit(code);
+}

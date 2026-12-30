@@ -115,7 +115,7 @@ pub fn header_bytes(length: u32, stream_id: u32, kind: u8, flags: u8) -> Vec<u8>
 // a message that ends mid-field is a refusal.
 
 /// One field's value, by wire type.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub enum Field {
     /// Wire type 0: a varint.
     Varint(u64),
@@ -129,7 +129,7 @@ pub enum Field {
 }
 
 /// One decoded field: its number and its value.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub struct WireField {
     /// The field number from the tag.
     pub number: u32,
@@ -140,7 +140,7 @@ pub struct WireField {
 /// Where the wire reader stands. The varint states carry the value so
 /// far and how many bytes of it have been read; a varint is at most
 /// ten bytes, and its tenth byte carries one bit.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub enum Wire {
     /// Reading a tag.
     Tag(u64, u32),
@@ -159,7 +159,7 @@ pub enum Wire {
 }
 
 /// The wire reader: the fields read so far and where it stands.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub struct Parser {
     /// The fields completed so far, in wire order.
     pub fields: Vec<WireField>,
@@ -484,7 +484,7 @@ pub const CODE_NOT_FOUND: u32 = 5;
 pub const CODE_UNIMPLEMENTED: u32 = 12;
 
 /// One decoded request.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub struct Request {
     /// The service named.
     pub service: Vec<u8>,
@@ -667,7 +667,7 @@ pub const SANDBOX_RUNNING: u32 = 2;
 pub const SANDBOX_STOPPED: u32 = 3;
 
 /// One exec process of a container.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub struct Exec {
     /// The exec's id within its container.
     pub id: Vec<u8>,
@@ -682,7 +682,7 @@ pub struct Exec {
 }
 
 /// One container.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub struct Container {
     /// The container's id.
     pub id: Vec<u8>,
@@ -713,7 +713,7 @@ pub struct Container {
 /// namespace, the sandbox id containerd gave the invocation, this
 /// process's own pid, the runtime version string) and hands it to
 /// `dispatch` with every request.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub struct Machine {
     /// The namespace this shim serves.
     pub namespace: Vec<u8>,
@@ -750,7 +750,7 @@ pub struct Facts {
 }
 
 /// What the shell does with a dispatch's answer.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub enum Reply {
     /// Send this payload with a success status.
     Payload(Vec<u8>),
@@ -766,7 +766,7 @@ pub enum Reply {
 
 /// A dispatch's whole result: the state after it, what to answer,
 /// and the event envelopes to publish, already encoded.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub struct Outcome {
     /// The state after the dispatch.
     pub machine: Machine,
@@ -2056,7 +2056,7 @@ pub fn encode_state(machine: &Machine) -> Vec<u8> {
 }
 
 /// What the Delete action does with a state file.
-#[derive(Clone)]
+#[derive(Clone, Drop)]
 pub struct DeletePlan {
     /// Whether a state record was found at all.
     pub found: bool,
@@ -2111,14 +2111,26 @@ pub fn plan_delete(state_json: &[u8], now_secs: u64, now_nanos: u32) -> DeletePl
 // (version, revision), and no options in this unit.
 
 /// Encodes one `RuntimeInfo` message from the strings the shell
-/// supplies.
-pub fn encode_runtime_info(name: &[u8], version: &[u8], revision: &[u8]) -> Vec<u8> {
+/// supplies: the name, the version and revision, and the one
+/// annotation the current code's Info carries — a map entry at
+/// field 4, itself a message of key 1 and value 2.
+pub fn encode_runtime_info(
+    name: &[u8],
+    version: &[u8],
+    revision: &[u8],
+    annotation_key: &[u8],
+    annotation_value: &[u8],
+) -> Vec<u8> {
     let mut inner = Vec::new();
     inner = put_bytes_field(inner, 1, version);
     inner = put_bytes_field(inner, 2, revision);
+    let mut entry = Vec::new();
+    entry = put_bytes_field(entry, 1, annotation_key);
+    entry = put_bytes_field(entry, 2, annotation_value);
     let mut out = Vec::new();
     out = put_bytes_field(out, 1, name);
     out = put_bytes_field(out, 2, &inner);
+    out = put_bytes_field(out, 4, &entry);
     out
 }
 

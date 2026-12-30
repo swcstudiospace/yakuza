@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The unproved shell around //shim (the verdictd shape): argv, the
+# Start/Run/Delete actions, the socket serve and the events client.
+# Installed under the name the registration points at,
+# containerd-shim-kata-v2.
+rattle_binary(
+    name = "shimd",
+    cc_deps = [],
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ffi_shim",
+        "//shim",
+        "@rattle//library/std",
+    ],
+)
