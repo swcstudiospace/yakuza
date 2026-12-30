@@ -1749,23 +1749,27 @@ pub fn report_exit(runtime: Runtime, pid: u32, exit_status: u32, facts: &shim::F
         intents.push(Intent::PersistSave);
         return acting(runtime, intents);
     }
+    // `get_mut` over the positions: the walk writes as it goes, and no
+    // index has to be shown in range after a write.
     for index in 0..runtime.containers.len() {
-        let container = &mut runtime.containers[index];
-        if container.pid == pid && container.state != shim::STATUS_STOPPED {
-            container.state = shim::STATUS_STOPPED;
-            container.exit_status = exit_status;
-            container.exited_at_secs = facts.now_secs;
-            container.exited_at_nanos = facts.now_nanos;
-            return decided(runtime);
-        }
-        for exec_index in 0..runtime.containers[index].execs.len() {
-            let process = &mut runtime.containers[index].execs[exec_index];
-            if process.pid == pid && process.state != shim::STATUS_STOPPED {
-                process.state = shim::STATUS_STOPPED;
-                process.exit_status = exit_status;
-                process.exited_at_secs = facts.now_secs;
-                process.exited_at_nanos = facts.now_nanos;
+        if let Some(container) = runtime.containers.get_mut(index) {
+            if container.pid == pid && container.state != shim::STATUS_STOPPED {
+                container.state = shim::STATUS_STOPPED;
+                container.exit_status = exit_status;
+                container.exited_at_secs = facts.now_secs;
+                container.exited_at_nanos = facts.now_nanos;
                 return decided(runtime);
+            }
+            for exec_index in 0..container.execs.len() {
+                if let Some(process) = container.execs.get_mut(exec_index) {
+                    if process.pid == pid && process.state != shim::STATUS_STOPPED {
+                        process.state = shim::STATUS_STOPPED;
+                        process.exit_status = exit_status;
+                        process.exited_at_secs = facts.now_secs;
+                        process.exited_at_nanos = facts.now_nanos;
+                        return decided(runtime);
+                    }
+                }
             }
         }
     }
