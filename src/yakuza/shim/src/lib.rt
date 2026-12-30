@@ -973,28 +973,23 @@ fn task_create(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
         Some(bundle) => bundle,
         None => Vec::new(),
     };
-    // Field 4 is the nested TaskIO message: stdin 1, stdout 2,
-    // stderr 3, terminal 4.
-    let io_fields = match field_bytes(&fields, 4) {
-        Some(io_bytes) => match parse_fields(&io_bytes) {
-            Some(io_fields) => io_fields,
-            None => return refused(machine, Error::Malformed),
-        },
-        None => Vec::new(),
-    };
-    let terminal = match field_varint(&io_fields, 4) {
+    // CreateTaskRequest is flat (api/runtime/task/v2/shim.proto):
+    // terminal 4 (a bool), stdin 5, stdout 6, stderr 7. The nested
+    // TaskIO message — stdin 1, stdout 2, stderr 3, terminal 4 —
+    // belongs to the TaskCreate event below, not to this request.
+    let terminal = match field_varint(&fields, 4) {
         Some(value) => value != 0,
         None => false,
     };
-    let stdin = match field_bytes(&io_fields, 1) {
+    let stdin = match field_bytes(&fields, 5) {
         Some(path) => path,
         None => Vec::new(),
     };
-    let stdout = match field_bytes(&io_fields, 2) {
+    let stdout = match field_bytes(&fields, 6) {
         Some(path) => path,
         None => Vec::new(),
     };
-    let stderr = match field_bytes(&io_fields, 3) {
+    let stderr = match field_bytes(&fields, 7) {
         Some(path) => path,
         None => Vec::new(),
     };
@@ -2397,22 +2392,20 @@ fn delete_plans_from_the_kept_format() {
 }
 
 #[test]
-fn create_decodes_nested_task_io_and_exec_refuses_empty_id() {
+fn create_decodes_flat_request_and_exec_refuses_empty_id() {
     let facts = Facts {
         now_secs: 2000,
         now_nanos: 0,
         fresh_pid: 5002,
     };
     let machine = running_machine();
-    let mut io = Vec::new();
-    io = put_bytes_field(io, 1, b"/in");
-    io = put_bytes_field(io, 2, b"/out");
-    io = put_bytes_field(io, 3, b"/err");
-    io = put_varint_field(io, 4, 1);
     let mut create = Vec::new();
     create = put_bytes_field(create, 1, b"container-1");
     create = put_bytes_field(create, 2, b"/bundle");
-    create = put_bytes_field(create, 4, &io);
+    create = put_varint_field(create, 4, 1);
+    create = put_bytes_field(create, 5, b"/in");
+    create = put_bytes_field(create, 6, b"/out");
+    create = put_bytes_field(create, 7, b"/err");
     let outcome = dispatch(machine.clone(), task_request(b"Create", create), facts);
     assert!(matches!(outcome.reply, Reply::Payload(_)));
     let container = &outcome.machine.containers[0];
@@ -2493,13 +2486,11 @@ fn round_two_findings() {
         Reply::Refused(code, _) => assert!(code == CODE_UNKNOWN),
         _ => panic!(),
     }
-    let mut io = Vec::new();
-    io = put_bytes_field(io, 1, b"/in");
-    io = put_varint_field(io, 4, 1);
     let mut create = Vec::new();
     create = put_bytes_field(create, 1, b"container-1");
     create = put_bytes_field(create, 2, b"/bundle");
-    create = put_bytes_field(create, 4, &io);
+    create = put_varint_field(create, 4, 1);
+    create = put_bytes_field(create, 5, b"/in");
     let outcome = dispatch(machine, task_request(b"Create", create), facts);
     assert!(matches!(outcome.reply, Reply::Payload(_)));
     // The create event's TaskIO carries the terminal flag (field 4).

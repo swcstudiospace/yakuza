@@ -299,16 +299,25 @@ def main():
     code, _, _ = client.call_sync(SANDBOX, b"CreateSandbox", sid)
     check("a second CreateSandbox refuses", code == CODE_UNKNOWN, f"code={code}")
 
-    create = field_bytes(1, b"container-1") + field_bytes(2, bundle.encode())
+    # CreateTaskRequest is flat (shim.proto): terminal 4, stdin 5,
+    # stdout 6, stderr 7. The event's TaskIO is the nested message.
+    create = (field_bytes(1, b"container-1") + field_bytes(2, bundle.encode())
+              + field_varint(4, 1) + field_bytes(5, b"/in")
+              + field_bytes(6, b"/out") + field_bytes(7, b"/err"))
     code, _, body = client.call_sync(TASK, b"Create", create)
     container_pid = get_varint(parse_fields(body), 1)
     check("Task Create answers the container pid", code == CODE_OK and container_pid > 0,
           f"code={code} body={body!r}")
     event = sink.wait_for(b"/tasks/create")
+    event_io = parse_fields(get_bytes(parse_fields(event[2]), 4)) if event else []
     check("TaskCreate is published with the container pid",
           event is not None and get_varint(parse_fields(event[2]), 6) == container_pid
           and event[1] == b"containerd.events.TaskCreate",
           f"event={event!r}")
+    check("the event's nested TaskIO carries the flat request's io",
+          get_bytes(event_io, 1) == b"/in" and get_bytes(event_io, 2) == b"/out"
+          and get_bytes(event_io, 3) == b"/err" and get_varint(event_io, 4) == 1,
+          f"io={event_io!r}")
     code, _, _ = client.call_sync(TASK, b"Create", create)
     check("duplicate Create refuses", code == CODE_UNKNOWN, f"code={code}")
 
