@@ -3,7 +3,7 @@
 - Milestone: v1.0 Foundation. Its code is landed; the phases that follow it in
   ROADMAP.md have landed as code too, and a phase is marked complete there only
   when its own success criteria are evidenced.
-- Current position (2026-12-30): main carries PRs #1 to #39 (PR #35,
+- Current position (2026-12-30): main carries PRs #1 to #41 (PR #35,
   the Phase 16 phase plan; PR #36, the W3-prep write-back; PR #37, unit
   16-02; PR #38, unit 16-04; PR #39, the Phase 17 phase plan). Unit
   17-01 (the Phase 17 replacement inventory) is in flight as this
@@ -334,3 +334,29 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   `yakuza-kata-rattle-2026-12-29-w5build`. D-C untouched: W3-exec,
   16-05 and 17-06 remain gated; 17-06 also waits on the 16-06
   boundary freeze.
+
+## W5 build: unit 17-02 landed under the owner's CI waiver (2026-12-31)
+
+- Unit 17-02 (PR #41, recorded head `a2b9eccb1`) merged into main on the
+  owner's direct directive (2026-12-31 04:17 AEDT, verbatim: "for the PRs
+  we can just merge into main without all Green CI's"). The waiver removes
+  CI as a merge precondition; the check state is recorded, not green:
+  run 52678923466 attempt 8 (the first attempt to receive runners after
+  the org-wide provisioning outage; six sibling workflows green) closed
+  at 42 pass, 4 fail, 7 skipping. "Rattle build and proofs" FAILED at
+  theorem checking of `//shim:shim.tests` with 28 unproved-goal errors
+  (first: `varint_step`, goal `overflow_add-result`,
+  shim/src/lib.rt:182/190); "Shim protocol fixtures" was SKIPPED behind
+  it and has never run; the "Yakuza CI" gate failed consequently.
+  Review recorded as achieved: reviewer 2/5, driver 0/5; no 5/5 claimed.
+  Merge basis comment on PR #41: issuecomment-8228790971.
+- DEBT carried past this merge: the 28 `//shim:shim.tests` theorem
+  obligations remain owed by the originating W5 build lane as fix-up
+  work — discharge or correct them, then re-run CI until the Rattle leg
+  and the Shim protocol fixtures leg actually run green. The full list
+  of 28 is recorded on PR #41 and in the programme's W5-BUILD-RECORD.md.
+  This unit's ROADMAP tick records the landing under the waiver, not a
+  green proof leg.
+- Next: unit 17-03 lands via PR #42 (retargeted to main after this
+  merge); unit 17-04 is the next build unit after that. D-C untouched:
+  W3-exec, 16-05 and 17-06 remain gated.
