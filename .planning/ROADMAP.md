@@ -244,7 +244,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   every management-server operation/message type and outbound event envelope (beyond the 24
   ttrpc methods), the hypervisor-seam decision, the agent-method subset, the persist format and
   the config defaults — plus the FFI delta filed as Phase 16 units. Docs and data only
-- [ ] 17-02: The shim: `containerd-shim-kata-v2` as a Rattle process in the plan's §2 shape —
+- [x] 17-02: The shim: `containerd-shim-kata-v2` as a Rattle process in the plan's §2 shape —
   proved protocol core (ttrpc framing, total protobuf decode, the lifecycle state machine,
   lossless error mapping) behind a thin shell (argv, spawn-daemon start, socket serve, events
   client) — with the protocol fixture leg and the refusal leg green in CI
