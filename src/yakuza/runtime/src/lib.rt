@@ -454,51 +454,13 @@ pub struct Member {
     pub end: usize,
 }
 
-/// Skips JSON whitespace (space, tab, LF, CR) from `at`.
-fn json_ws(bytes: &[u8], at: usize) -> usize {
-    let mut at = at;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
-            at = at + 1;
-        } else {
-            return at;
-        }
-    }
-    at
-}
-
-/// Copies the source span `start..end` into a fresh buffer.
+/// Copies the source span `start..end` into a fresh buffer; a span
+/// outside the source is empty.
 fn copy_span(bytes: &[u8], start: usize, end: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut at = start;
-    while at < end {
-        out.push(bytes[at]);
-        at = at + 1;
+    match bytes.get(start..end) {
+        Some(span) => shim::bytes_of(span),
+        None => Vec::new(),
     }
-    out
-}
-
-/// Four hexadecimal digits at `at`, as a value.
-fn json_hex4(bytes: &[u8], at: usize) -> Option<u64> {
-    if at + 4 > bytes.len() {
-        return None;
-    }
-    let mut value: u64 = 0;
-    for i in 0..4 {
-        let byte = bytes[at + i];
-        let digit: u64 = if byte >= 48 && byte <= 57 {
-            (byte - 48) as u64
-        } else if byte >= 97 && byte <= 102 {
-            (byte - 97 + 10) as u64
-        } else if byte >= 65 && byte <= 70 {
-            (byte - 65 + 10) as u64
-        } else {
-            return None;
-        };
-        value = value * 16 + digit;
-    }
-    Some(value)
 }
 
 /// Appends a code point to `out` as UTF-8.
@@ -513,11 +475,14 @@ fn utf8_push(out: Vec<u8>, point: u64) -> Vec<u8> {
         out.push((224 + point / 4096) as u8);
         out.push((128 + (point / 64) % 64) as u8);
         out.push((128 + point % 64) as u8);
-    } else {
+    } else if point <= 1114111 {
         out.push((240 + point / 262144) as u8);
         out.push((128 + (point / 4096) % 64) as u8);
         out.push((128 + (point / 64) % 64) as u8);
         out.push((128 + point % 64) as u8);
+    } else {
+        // Above the last code point: never decoded, kept visible.
+        out.push(63);
     }
     out
 }
@@ -534,7 +499,7 @@ fn json_string(bytes: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
     }
     let mut out = Vec::new();
     let mut at = at + 1;
-    loop {
+    for _ in 0..bytes.len() {
         if at >= bytes.len() {
             return None;
         }
@@ -573,7 +538,7 @@ fn json_string(bytes: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
                 out.push(9);
                 at = at + 1;
             } else if escape == 117 {
-                let point = match json_hex4(bytes, at + 1) {
+                let point = match shim::json_hex4(bytes, at + 1) {
                     Some(point) => point,
                     None => return None,
                 };
@@ -581,7 +546,7 @@ fn json_string(bytes: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
                 if point >= 55296 && point <= 56319 {
                     // A high surrogate: only a low one may follow.
                     if at + 1 < bytes.len() && bytes[at] == 92 && bytes[at + 1] == 117 {
-                        let low = match json_hex4(bytes, at + 2) {
+                        let low = match shim::json_hex4(bytes, at + 2) {
                             Some(low) => low,
                             None => return None,
                         };
@@ -609,6 +574,17 @@ fn json_string(bytes: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
             at = at + 1;
         }
     }
+    None
+}
+
+/// The index just past the run of digits that starts at `at`.
+fn digits_end(bytes: &[u8], at: usize) -> usize {
+    for i in at..bytes.len() {
+        if bytes[i] < 48 || bytes[i] > 57 {
+            return i;
+        }
+    }
+    if at < bytes.len() { bytes.len() } else { at }
 }
 
 /// Validates the number at `at`: the index just past it. The
@@ -625,9 +601,7 @@ fn json_number_end(bytes: &[u8], at: usize) -> Option<usize> {
     if bytes[at] == 48 {
         at = at + 1;
     } else if bytes[at] >= 49 && bytes[at] <= 57 {
-        while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
-            at = at + 1;
-        }
+        at = digits_end(bytes, at);
     } else {
         return None;
     }
@@ -636,9 +610,7 @@ fn json_number_end(bytes: &[u8], at: usize) -> Option<usize> {
         if at >= bytes.len() || bytes[at] < 48 || bytes[at] > 57 {
             return None;
         }
-        while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
-            at = at + 1;
-        }
+        at = digits_end(bytes, at);
     }
     if at < bytes.len() && (bytes[at] == 101 || bytes[at] == 69) {
         at = at + 1;
@@ -648,9 +620,7 @@ fn json_number_end(bytes: &[u8], at: usize) -> Option<usize> {
         if at >= bytes.len() || bytes[at] < 48 || bytes[at] > 57 {
             return None;
         }
-        while at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
-            at = at + 1;
-        }
+        at = digits_end(bytes, at);
     }
     Some(at)
 }
@@ -658,7 +628,7 @@ fn json_number_end(bytes: &[u8], at: usize) -> Option<usize> {
 /// Whether the bytes at `at` are exactly `word`, followed by a
 /// value boundary (whitespace, a comma, a closer, or the end).
 fn json_literal(bytes: &[u8], at: usize, word: &[u8]) -> Option<usize> {
-    if at + word.len() > bytes.len() {
+    if word.len() > bytes.len() || at > bytes.len() - word.len() {
         return None;
     }
     for i in 0..word.len() {
@@ -686,7 +656,7 @@ fn json_value(bytes: &[u8], at: usize, fuel: u32) -> Option<(JsonValue, usize, u
     if fuel == 0 {
         return None;
     }
-    let start = json_ws(bytes, at);
+    let start = shim::json_skip_ws(bytes, at);
     if start >= bytes.len() {
         return None;
     }
@@ -743,13 +713,16 @@ fn json_value(bytes: &[u8], at: usize, fuel: u32) -> Option<(JsonValue, usize, u
 /// Validates the object at `at` (its opening brace): the index
 /// just past its closing brace.
 fn json_object_end(bytes: &[u8], at: usize, fuel: u32) -> Option<usize> {
+    if fuel == 0 || at >= bytes.len() {
+        return None;
+    }
     let mut at = at + 1;
-    at = json_ws(bytes, at);
+    at = shim::json_skip_ws(bytes, at);
     if at < bytes.len() && bytes[at] == 125 {
         return Some(at + 1);
     }
-    loop {
-        at = json_ws(bytes, at);
+    for _ in 0..bytes.len() {
+        at = shim::json_skip_ws(bytes, at);
         if at >= bytes.len() || bytes[at] != 34 {
             return None;
         }
@@ -757,7 +730,7 @@ fn json_object_end(bytes: &[u8], at: usize, fuel: u32) -> Option<usize> {
             Some(parsed) => parsed,
             None => return None,
         };
-        at = json_ws(bytes, next);
+        at = shim::json_skip_ws(bytes, next);
         if at >= bytes.len() || bytes[at] != 58 {
             return None;
         }
@@ -765,7 +738,7 @@ fn json_object_end(bytes: &[u8], at: usize, fuel: u32) -> Option<usize> {
             Some(parsed) => parsed,
             None => return None,
         };
-        at = json_ws(bytes, end);
+        at = shim::json_skip_ws(bytes, end);
         if at >= bytes.len() {
             return None;
         }
@@ -777,22 +750,26 @@ fn json_object_end(bytes: &[u8], at: usize, fuel: u32) -> Option<usize> {
             return None;
         }
     }
+    None
 }
 
 /// Validates the array at `at` (its opening bracket): the index
 /// just past its closing bracket.
 fn json_array_end(bytes: &[u8], at: usize, fuel: u32) -> Option<usize> {
+    if fuel == 0 || at >= bytes.len() {
+        return None;
+    }
     let mut at = at + 1;
-    at = json_ws(bytes, at);
+    at = shim::json_skip_ws(bytes, at);
     if at < bytes.len() && bytes[at] == 93 {
         return Some(at + 1);
     }
-    loop {
+    for _ in 0..bytes.len() {
         let (_, _, end) = match json_value(bytes, at, fuel - 1) {
             Some(parsed) => parsed,
             None => return None,
         };
-        at = json_ws(bytes, end);
+        at = shim::json_skip_ws(bytes, end);
         if at >= bytes.len() {
             return None;
         }
@@ -804,19 +781,23 @@ fn json_array_end(bytes: &[u8], at: usize, fuel: u32) -> Option<usize> {
             return None;
         }
     }
+    None
 }
 
 /// Parses the object at `at` (its opening brace) into its members,
 /// in document order.
 fn json_members(bytes: &[u8], at: usize, fuel: u32) -> Option<(Vec<Member>, usize)> {
     let mut members = Vec::new();
+    if fuel == 0 || at >= bytes.len() {
+        return None;
+    }
     let mut at = at + 1;
-    at = json_ws(bytes, at);
+    at = shim::json_skip_ws(bytes, at);
     if at < bytes.len() && bytes[at] == 125 {
         return Some((members, at + 1));
     }
-    loop {
-        at = json_ws(bytes, at);
+    for _ in 0..bytes.len() {
+        at = shim::json_skip_ws(bytes, at);
         if at >= bytes.len() || bytes[at] != 34 {
             return None;
         }
@@ -824,7 +805,7 @@ fn json_members(bytes: &[u8], at: usize, fuel: u32) -> Option<(Vec<Member>, usiz
             Some(parsed) => parsed,
             None => return None,
         };
-        at = json_ws(bytes, next);
+        at = shim::json_skip_ws(bytes, next);
         if at >= bytes.len() || bytes[at] != 58 {
             return None;
         }
@@ -838,7 +819,7 @@ fn json_members(bytes: &[u8], at: usize, fuel: u32) -> Option<(Vec<Member>, usiz
             start: start,
             end: end,
         });
-        at = json_ws(bytes, end);
+        at = shim::json_skip_ws(bytes, end);
         if at >= bytes.len() {
             return None;
         }
@@ -850,6 +831,7 @@ fn json_members(bytes: &[u8], at: usize, fuel: u32) -> Option<(Vec<Member>, usiz
             return None;
         }
     }
+    None
 }
 
 /// Finds a member by key; a duplicated known key is refused by the
@@ -879,14 +861,14 @@ fn has_duplicate_known(members: &[Member]) -> bool {
         b"keep_abnormal",
     ];
     for k in 0..known.len() {
-        let mut count = 0;
+        let mut seen = false;
         for i in 0..members.len() {
             if shim::bytes_eq(&members[i].key, known[k]) {
-                count = count + 1;
+                if seen {
+                    return true;
+                }
+                seen = true;
             }
-        }
-        if count > 1 {
-            return true;
         }
     }
     false
@@ -950,7 +932,7 @@ fn member_opt_bool(members: &[Member], key: &[u8]) -> Option<Option<bool>> {
 /// be the record — trailing bytes refuse, as serde's reader
 /// refuses them.
 pub fn decode_persisted(bytes: &[u8]) -> Option<PersistedState> {
-    let start = json_ws(bytes, 0);
+    let start = shim::json_skip_ws(bytes, 0);
     if start >= bytes.len() || bytes[start] != 123 {
         return None;
     }
@@ -958,7 +940,7 @@ pub fn decode_persisted(bytes: &[u8]) -> Option<PersistedState> {
         Some(parsed) => parsed,
         None => return None,
     };
-    if json_ws(bytes, end) != bytes.len() {
+    if shim::json_skip_ws(bytes, end) != bytes.len() {
         return None;
     }
     if has_duplicate_known(&members) {
@@ -1328,7 +1310,9 @@ fn waiting(runtime: Runtime) -> Outcome {
 }
 
 /// Finds a container by id: its index.
-fn find_container(runtime: &Runtime, id: &[u8]) -> Option<usize> {
+fn find_container(runtime: &Runtime, id: &[u8]) -> Option<usize>
+    ensures { elim result [ Some index ↦ index < length runtime.now.containers | None ↦ ⊤ ] }
+{
     for i in 0..runtime.containers.len() {
         if shim::bytes_eq(&runtime.containers[i].id, id) {
             return Some(i);
@@ -1338,7 +1322,9 @@ fn find_container(runtime: &Runtime, id: &[u8]) -> Option<usize> {
 }
 
 /// Finds an exec in a container by id: its index.
-fn find_exec(container: &Container, exec_id: &[u8]) -> Option<usize> {
+fn find_exec(container: &Container, exec_id: &[u8]) -> Option<usize>
+    ensures { elim result [ Some index ↦ index < length container.now.execs | None ↦ ⊤ ] }
+{
     for i in 0..container.execs.len() {
         if shim::bytes_eq(&container.execs[i].id, exec_id) {
             return Some(i);
@@ -1350,27 +1336,19 @@ fn find_exec(container: &Container, exec_id: &[u8]) -> Option<usize> {
 /// Removes the container at `index`, preserving order.
 fn remove_container_at(items: Vec<Container>, index: usize) -> Vec<Container> {
     let mut items = items;
-    let mut out = Vec::new();
-    for i in 0..items.len() {
-        let item = items.remove(0);
-        if i != index {
-            out.push(item);
-        }
+    if index < items.len() {
+        items.remove(index);
     }
-    out
+    items
 }
 
 /// Removes the exec at `index`, preserving order.
 fn remove_exec_at(items: Vec<Process>, index: usize) -> Vec<Process> {
     let mut items = items;
-    let mut out = Vec::new();
-    for i in 0..items.len() {
-        let item = items.remove(0);
-        if i != index {
-            out.push(item);
-        }
+    if index < items.len() {
+        items.remove(index);
     }
-    out
+    items
 }
 
 /// The sandbox-start transition shared by Start and by the create
@@ -1771,25 +1749,27 @@ pub fn report_exit(runtime: Runtime, pid: u32, exit_status: u32, facts: &shim::F
         intents.push(Intent::PersistSave);
         return acting(runtime, intents);
     }
+    // `get_mut` over the positions: the walk writes as it goes, and no
+    // index has to be shown in range after a write.
     for index in 0..runtime.containers.len() {
-        if runtime.containers[index].pid == pid
-            && runtime.containers[index].state != shim::STATUS_STOPPED
-        {
-            runtime.containers[index].state = shim::STATUS_STOPPED;
-            runtime.containers[index].exit_status = exit_status;
-            runtime.containers[index].exited_at_secs = facts.now_secs;
-            runtime.containers[index].exited_at_nanos = facts.now_nanos;
-            return decided(runtime);
-        }
-        for exec_index in 0..runtime.containers[index].execs.len() {
-            if runtime.containers[index].execs[exec_index].pid == pid
-                && runtime.containers[index].execs[exec_index].state != shim::STATUS_STOPPED
-            {
-                runtime.containers[index].execs[exec_index].state = shim::STATUS_STOPPED;
-                runtime.containers[index].execs[exec_index].exit_status = exit_status;
-                runtime.containers[index].execs[exec_index].exited_at_secs = facts.now_secs;
-                runtime.containers[index].execs[exec_index].exited_at_nanos = facts.now_nanos;
+        if let Some(container) = runtime.containers.get_mut(index) {
+            if container.pid == pid && container.state != shim::STATUS_STOPPED {
+                container.state = shim::STATUS_STOPPED;
+                container.exit_status = exit_status;
+                container.exited_at_secs = facts.now_secs;
+                container.exited_at_nanos = facts.now_nanos;
                 return decided(runtime);
+            }
+            for exec_index in 0..container.execs.len() {
+                if let Some(process) = container.execs.get_mut(exec_index) {
+                    if process.pid == pid && process.state != shim::STATUS_STOPPED {
+                        process.state = shim::STATUS_STOPPED;
+                        process.exit_status = exit_status;
+                        process.exited_at_secs = facts.now_secs;
+                        process.exited_at_nanos = facts.now_nanos;
+                        return decided(runtime);
+                    }
+                }
             }
         }
     }
@@ -1876,7 +1856,7 @@ pub fn cleanup(runtime: Runtime, record: Option<&[u8]>) -> Outcome {
 // bounds; the persistence tests pin the kept format, including the
 // exact bytes the shim core's bootstrap record writes.
 
-#[test]
+#[cfg(test)]
 fn facts(fresh_pid: u32) -> shim::Facts {
     shim::Facts {
         now_secs: 1_700_000_000,
@@ -1885,7 +1865,7 @@ fn facts(fresh_pid: u32) -> shim::Facts {
     }
 }
 
-#[test]
+#[cfg(test)]
 fn gate_unengaged() -> Gate {
     Gate {
         engaged: false,
@@ -1894,7 +1874,7 @@ fn gate_unengaged() -> Gate {
     }
 }
 
-#[test]
+#[cfg(test)]
 fn gate_engaged() -> Gate {
     let mut images = Vec::new();
     images.push(shim::bytes_of(b"registry/app:1"));
@@ -1905,7 +1885,7 @@ fn gate_engaged() -> Gate {
     }
 }
 
-#[test]
+#[cfg(test)]
 fn facts_admit() -> GateFacts {
     GateFacts {
         ownership_ok: true,
@@ -1915,7 +1895,7 @@ fn facts_admit() -> GateFacts {
     }
 }
 
-#[test]
+#[cfg(test)]
 fn has_agent_call(outcome: &Outcome, name: &[u8]) -> bool {
     for i in 0..outcome.intents.len() {
         match &outcome.intents[i] {
@@ -1930,7 +1910,7 @@ fn has_agent_call(outcome: &Outcome, name: &[u8]) -> bool {
     false
 }
 
-#[test]
+#[cfg(test)]
 fn has_netns_create(outcome: &Outcome) -> bool {
     for i in 0..outcome.intents.len() {
         if matches!(outcome.intents[i], Intent::NetnsCreate) {
@@ -1940,7 +1920,7 @@ fn has_netns_create(outcome: &Outcome) -> bool {
     false
 }
 
-#[test]
+#[cfg(test)]
 fn has_signal_vmm(outcome: &Outcome) -> bool {
     for i in 0..outcome.intents.len() {
         if matches!(outcome.intents[i], Intent::SignalVmm) {
@@ -1950,7 +1930,7 @@ fn has_signal_vmm(outcome: &Outcome) -> bool {
     false
 }
 
-#[test]
+#[cfg(test)]
 fn has_persist_remove(outcome: &Outcome) -> bool {
     for i in 0..outcome.intents.len() {
         if matches!(outcome.intents[i], Intent::PersistRemove) {
@@ -1961,7 +1941,9 @@ fn has_persist_remove(outcome: &Outcome) -> bool {
 }
 
 #[test]
-fn error_codes_match_the_shared_table() {
+fn error_codes_match_the_shared_table()
+    panics_only_if { ⊤ }
+{
     assert!(status_code(Error::ContainerNotFound) == shim::CODE_NOT_FOUND);
     assert!(status_code(Error::ProcessNotFound) == shim::CODE_NOT_FOUND);
     assert!(status_code(Error::ProcessAlreadyTerminated) == shim::CODE_NOT_FOUND);
@@ -1980,7 +1962,9 @@ fn error_codes_match_the_shared_table() {
 }
 
 #[test]
-fn handler_selection_and_instance_lifecycle() {
+fn handler_selection_and_instance_lifecycle()
+    panics_only_if { ⊤ }
+{
     assert!(matches!(handler_of(b"virt_container"), Handler::Virt));
     assert!(matches!(handler_of(b"linux_container"), Handler::Linux));
     assert!(matches!(handler_of(b"wasm_container"), Handler::Wasm));
@@ -2019,7 +2003,9 @@ fn handler_selection_and_instance_lifecycle() {
 }
 
 #[test]
-fn lifecycle_and_the_named_refusals() {
+fn lifecycle_and_the_named_refusals()
+    panics_only_if { ⊤ }
+{
     let outcome = create_sandbox(
         runtime_new(),
         b"virt_container",
@@ -2102,7 +2088,9 @@ fn lifecycle_and_the_named_refusals() {
 }
 
 #[test]
-fn the_intercepted_create_path() {
+fn the_intercepted_create_path()
+    panics_only_if { ⊤ }
+{
     // A container created against a created-but-unstarted sandbox
     // starts the sandbox first (§3): netns, bootstrap save, spawn.
     let outcome = create_sandbox(
@@ -2153,54 +2141,56 @@ fn the_intercepted_create_path() {
 }
 
 #[test]
-fn admission_rider_decisions() {
+fn admission_rider_decisions()
+    panics_only_if { ⊤ }
+{
     // The freshness bound itself.
     assert!(statement_fresh(0));
     assert!(statement_fresh(ADMISSION_MAX_AGE_SECS));
     assert!(!statement_fresh(ADMISSION_MAX_AGE_SECS + 1));
     // An unengaged gate binds nothing.
-    let mut facts = facts_admit();
-    facts.ownership_ok = false;
-    facts.solana_age = None;
-    assert!(matches!(gate_check(&gate_unengaged(), &facts), GateDecision::Admit));
+    let mut gate_facts = facts_admit();
+    gate_facts.ownership_ok = false;
+    gate_facts.solana_age = None;
+    assert!(matches!(gate_check(&gate_unengaged(), &gate_facts), GateDecision::Admit));
     // Fresh statements and an admitting verifier admit.
     assert!(matches!(gate_check(&gate_engaged(), &facts_admit()), GateDecision::Admit));
     // A stale or silent required chain refuses.
-    let mut facts = facts_admit();
-    facts.solana_age = Some(ADMISSION_MAX_AGE_SECS + 1);
+    let mut gate_facts = facts_admit();
+    gate_facts.solana_age = Some(ADMISSION_MAX_AGE_SECS + 1);
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionRefused)
     ));
-    let mut facts = facts_admit();
-    facts.icp_age = None;
+    let mut gate_facts = facts_admit();
+    gate_facts.icp_age = None;
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionRefused)
     ));
     // The verifier's refusal, timeout and unavailability all
     // refuse, fail-closed.
-    let mut facts = facts_admit();
-    facts.verifier = VerifierOutcome::Refused;
+    let mut gate_facts = facts_admit();
+    gate_facts.verifier = VerifierOutcome::Refused;
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionRefused)
     ));
-    facts.verifier = VerifierOutcome::TimedOut;
+    gate_facts.verifier = VerifierOutcome::TimedOut;
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionRefused)
     ));
-    facts.verifier = VerifierOutcome::Unavailable;
+    gate_facts.verifier = VerifierOutcome::Unavailable;
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionRefused)
     ));
     // An untrusted statement tree refuses as its own kind.
-    let mut facts = facts_admit();
-    facts.ownership_ok = false;
+    let mut gate_facts = facts_admit();
+    gate_facts.ownership_ok = false;
     assert!(matches!(
-        gate_check(&gate_engaged(), &facts),
+        gate_check(&gate_engaged(), &gate_facts),
         GateDecision::Refuse(Error::AdmissionUntrusted)
     ));
     // Start itself is gated: the same refusal reaches start_sandbox.
@@ -2212,9 +2202,9 @@ fn admission_rider_decisions() {
         None,
         None,
     );
-    let mut facts = facts_admit();
-    facts.solana_age = Some(9999);
-    let outcome = start_sandbox(outcome.runtime, &facts, &facts(1));
+    let mut stale = facts_admit();
+    stale.solana_age = Some(9999);
+    let outcome = start_sandbox(outcome.runtime, &stale, &facts(1));
     assert!(matches!(outcome.error, Some(Error::AdmissionRefused)));
     assert!(outcome.runtime.sandbox == shim::SANDBOX_CREATED);
     // Container admission is per named image.
@@ -2247,7 +2237,9 @@ fn admission_rider_decisions() {
 }
 
 #[test]
-fn persistence_round_trip_and_refusals() {
+fn persistence_round_trip_and_refusals()
+    panics_only_if { ⊤ }
+{
     // The all-default record, encoded, is the kept format exactly.
     let mut state = persisted_new(b"virt_container");
     state.bootstrap = true;
@@ -2322,7 +2314,9 @@ fn persistence_round_trip_and_refusals() {
 }
 
 #[test]
-fn cleanup_decides_from_the_record() {
+fn cleanup_decides_from_the_record()
+    panics_only_if { ⊤ }
+{
     // keep_abnormal keeps the record whole.
     let mut state = persisted_new(b"virt_container");
     state.keep_abnormal = Some(true);
@@ -2364,7 +2358,9 @@ fn cleanup_decides_from_the_record() {
 }
 
 #[test]
-fn sandbox_stop_and_the_vmm_exit() {
+fn sandbox_stop_and_the_vmm_exit()
+    panics_only_if { ⊤ }
+{
     let outcome = create_sandbox(
         runtime_new(),
         b"virt_container",
@@ -2407,7 +2403,9 @@ fn sandbox_stop_and_the_vmm_exit() {
 }
 
 #[test]
-fn intents_name_their_layer_status() {
+fn intents_name_their_layer_status()
+    panics_only_if { ⊤ }
+{
     // Stop calls for the VMM signal — the intent Phase 16 unit
     // 16-08 files (§14, D2). The decision is complete now; the
     // shell carries it when the layer lists the operation.

@@ -29,19 +29,19 @@ status_code Unsupported = 2
 
 -- Two byte strings are equal when they have the same length and the same byte at every
 -- position.
-abbrev pub bytes_eq : List ℕ → List ℕ → Bool
-bytes_eq [] [] = true
-bytes_eq [] (_ ∷ _) = false
-bytes_eq (_ ∷ _) [] = false
-bytes_eq (a ∷ rest_a) (b ∷ rest_b) = eqb a b && bytes_eq rest_a rest_b
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes [] (_ ∷ _) = false
+same_bytes (_ ∷ _) [] = false
+same_bytes (a ∷ rest_a) (b ∷ rest_b) = eqb a b && same_bytes rest_a rest_b
 
 -- A varint's bytes: seven bits at a time, least significant group first, every group but the
 -- last with 128 added (the continuation bit). The recursion is counted: a u64 varint is at
 -- most ten bytes, and the counter is the argument that gets smaller, as the checker requires
 -- (division alone is not a pattern). Ten counts suffice for every u64: after nine divisions
 -- the value is below 128 and the last byte goes out plain.
-abbrev varint_bytes_counted : ℕ → ℕ → List ℕ
-varint_bytes_counted zero value = value ∷ []
+abbrev pub varint_bytes_counted : ℕ → ℕ → List ℕ
+varint_bytes_counted zero value = (value % 256) ∷ []
 varint_bytes_counted (suc count) value =
   cond (ltb value 128) (value ∷ [])
     ((value % 128 + 128) ∷ varint_bytes_counted count (value / 128))

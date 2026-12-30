@@ -187,9 +187,9 @@ fn varint_step(value: u64, count: u32, byte: u8) -> Option<(u64, bool)> {
         if byte > 1 {
             return None;
         }
-        return Some((value + ((byte as u64) * 9223372036854775808), true));
+        return Some((value | ((byte as u64) << 63), true));
     }
-    let next = value + (((byte & 127) as u64) * (1 << (7 * count)));
+    let next = value | (((byte & 127) as u64) << (7 * count));
     if byte < 128 {
         Some((next, true))
     } else {
@@ -221,13 +221,14 @@ pub fn parser_feed(parser: Parser, byte: u8) -> Parser {
             },
             Some((next, false)) => Parser {
                 fields: parser.fields,
-                state: Wire::Tag(next, count + 1),
+                state: Wire::Tag(next, count.saturating_add(1)),
             },
             Some((tag, true)) => {
                 let number64 = tag / 8;
-                let number = number64 as u32;
+                // Zero is no field number, and stands for one out of range.
+                let number = if number64 <= 536870911 { number64 as u32 } else { 0 };
                 let wire = tag % 8;
-                if number64 == 0 || number64 > 536870911 {
+                if number == 0 {
                     Parser {
                         fields: parser.fields,
                         state: Wire::Bad,
@@ -274,7 +275,7 @@ pub fn parser_feed(parser: Parser, byte: u8) -> Parser {
                 } else {
                     Parser {
                         fields: parser.fields,
-                        state: Wire::Value(number, next, count + 1),
+                        state: Wire::Value(number, next, count.saturating_add(1)),
                     }
                 }
             }
@@ -288,7 +289,7 @@ pub fn parser_feed(parser: Parser, byte: u8) -> Parser {
                 if !done {
                     Parser {
                         fields: parser.fields,
-                        state: Wire::Len(number, length, count + 1),
+                        state: Wire::Len(number, length, count.saturating_add(1)),
                     }
                 } else if length > (MAX_MESSAGE as u64) {
                     Parser {
@@ -317,17 +318,26 @@ pub fn parser_feed(parser: Parser, byte: u8) -> Parser {
             }
         }
         Wire::Fixed(number, width, value, count) => {
-            let next = value + ((byte as u64) * (1 << (8 * count)));
-            if count + 1 >= width {
-                if width == 4 {
-                    parser_push(parser, number, Field::Fixed32(next as u32))
-                } else {
-                    parser_push(parser, number, Field::Fixed64(next))
-                }
-            } else {
+            if count >= 8 {
+                return Parser {
+                    fields: parser.fields,
+                    state: Wire::Bad,
+                };
+            }
+            let next = value | ((byte as u64) << (8 * count));
+            if count + 1 < width {
                 Parser {
                     fields: parser.fields,
                     state: Wire::Fixed(number, width, next, count + 1),
+                }
+            } else if width != 4 {
+                parser_push(parser, number, Field::Fixed64(next))
+            } else if next <= 4294967295 {
+                parser_push(parser, number, Field::Fixed32(next as u32))
+            } else {
+                Parser {
+                    fields: parser.fields,
+                    state: Wire::Bad,
                 }
             }
         }
@@ -401,26 +411,34 @@ pub fn put_raw(mut out: Vec<u8>, bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Appends one varint: seven bits at a time, least significant group
+/// One varint's bytes: seven bits at a time, least significant group
 /// first, every group but the last carrying the continuation bit. A
-/// value is at most ten groups; the tenth never continues.
+/// u64 is at most ten groups, so the count never runs out on one.
+fn varint_bytes(value: u64, count: u32) -> Vec<u8>
+    ensures { result ≡ specs.varint_bytes_counted count value }
+{
+    if count == 0 {
+        let mut last = Vec::new();
+        last.push((value % 256) as u8);
+        last
+    } else if value < 128 {
+        let mut only = Vec::new();
+        only.push(value as u8);
+        only
+    } else {
+        let mut rest = varint_bytes(value / 128, count - 1);
+        rest.insert(0, (value % 128 + 128) as u8);
+        rest
+    }
+}
+
+/// Appends one varint.
 pub fn put_varint(out: Vec<u8>, value: u64) -> Vec<u8>
     ensures { result ≡ specs.put_varint out value }
 {
     let mut out = out;
-    for k in 0..10u32 {
-        let shift = 7 * k;
-        let chunk = ((value >> shift) & 127) as u8;
-        let more = k < 9 && (value >> (shift + 7)) != 0;
-        let needed = k == 0 || (value >> shift) != 0;
-        if needed {
-            if more {
-                out.push(chunk + 128);
-            } else {
-                out.push(chunk);
-            }
-        }
-    }
+    let mut bytes = varint_bytes(value, 10);
+    out.append(&mut bytes);
     out
 }
 
@@ -621,18 +639,20 @@ pub fn bytes_of(bytes: &[u8]) -> Vec<u8> {
 
 /// Byte equality, for ids, service and method names.
 pub fn bytes_eq(left: &[u8], right: &[u8]) -> bool
-    ensures { result ≡ specs.bytes_eq left.now right.now }
+    ensures { result ≡ specs.same_bytes left.now right.now }
 {
-    if left.len() != right.len() {
-        return false;
-    }
+    let mut rest = right;
     let mut same = true;
-    for i in 0..left.len() {
-        if left[i] != right[i] {
-            same = false;
+    for x in left {
+        match rest.split_first() {
+            Some((y, tail)) => {
+                same = same && *x == *y;
+                rest = tail;
+            }
+            None => same = false,
         }
     }
-    same
+    same && rest.is_empty()
 }
 
 // ---------------------------------------------------------------------
@@ -795,25 +815,39 @@ fn answered(machine: Machine, payload: Vec<u8>) -> Outcome {
 }
 
 /// The index of the container with this id, if there is one.
-pub fn find_container(machine: &Machine, id: &[u8]) -> Option<usize> {
+pub fn find_container(machine: &Machine, id: &[u8]) -> Option<usize>
+    ensures { elim result [ Some index ↦ index < length machine.now.containers | None ↦ ⊤ ] }
+{
     let mut found: Option<usize> = None;
     for i in 0..machine.containers.len() {
         if bytes_eq(&machine.containers[i].id, id) {
             found = Some(i);
         }
     }
-    found
+    if let Some(index) = found {
+        if index < machine.containers.len() {
+            return Some(index);
+        }
+    }
+    None
 }
 
 /// The index of the exec with this id in one container, if there is one.
-pub fn find_exec(container: &Container, id: &[u8]) -> Option<usize> {
+pub fn find_exec(container: &Container, id: &[u8]) -> Option<usize>
+    ensures { elim result [ Some index ↦ index < length container.now.execs | None ↦ ⊤ ] }
+{
     let mut found: Option<usize> = None;
     for i in 0..container.execs.len() {
         if bytes_eq(&container.execs[i].id, id) {
             found = Some(i);
         }
     }
-    found
+    if let Some(index) = found {
+        if index < container.execs.len() {
+            return Some(index);
+        }
+    }
+    None
 }
 
 /// A single event, as an events list.
@@ -824,14 +858,21 @@ fn one_event(envelope: Vec<u8>) -> Vec<Vec<u8>> {
 }
 
 /// The index of the exec with this pid in one container, if there is one.
-pub fn find_exec_by_pid(container: &Container, pid: u32) -> Option<usize> {
+pub fn find_exec_by_pid(container: &Container, pid: u32) -> Option<usize>
+    ensures { elim result [ Some index ↦ index < length container.now.execs | None ↦ ⊤ ] }
+{
     let mut found: Option<usize> = None;
     for i in 0..container.execs.len() {
         if container.execs[i].pid == pid {
             found = Some(i);
         }
     }
-    found
+    if let Some(index) = found {
+        if index < container.execs.len() {
+            return Some(index);
+        }
+    }
+    None
 }
 
 /// One event envelope, encoded: the timestamp, the namespace, the
@@ -1072,8 +1113,9 @@ fn task_start(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
     if machine.containers[index].execs[exec_index].state != STATUS_CREATED {
         return refused(machine, Error::WrongState);
     }
-    machine.containers[index].execs[exec_index].state = STATUS_RUNNING;
-    let pid = machine.containers[index].execs[exec_index].pid;
+    let exec = &mut machine.containers[index].execs[exec_index];
+    exec.state = STATUS_RUNNING;
+    let pid = exec.pid;
     let mut reply = Vec::new();
     reply = put_varint_field(reply, 1, pid as u64);
     answered(machine, reply)
@@ -1677,11 +1719,12 @@ pub fn report_exit(machine: Machine, pid: u32, exit_status: u32, facts: Facts) -
         let exec_index = find_exec_by_pid(&machine.containers[index], pid);
         if let Some(exec_index) = exec_index {
             if machine.containers[index].execs[exec_index].state != STATUS_STOPPED {
-                machine.containers[index].execs[exec_index].state = STATUS_STOPPED;
-                machine.containers[index].execs[exec_index].exit_status = exit_status;
-                machine.containers[index].execs[exec_index].exited_at = facts.now_secs;
                 let id = machine.containers[index].id.clone();
-                let exec_id = machine.containers[index].execs[exec_index].id.clone();
+                let exec = &mut machine.containers[index].execs[exec_index];
+                exec.state = STATUS_STOPPED;
+                exec.exit_status = exit_status;
+                exec.exited_at = facts.now_secs;
+                let exec_id = exec.id.clone();
                 let mut event = Vec::new();
                 event = put_bytes_field(event, 1, &id);
                 event = put_bytes_field(event, 2, &exec_id);
@@ -1805,6 +1848,9 @@ pub fn parse_http_head(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
         Some(end) => end,
         None => return None,
     };
+    if line_end >= bytes.len() {
+        return None;
+    }
     // Two spaces split the request line into method, path, version.
     let mut first_space: Option<usize> = None;
     let mut second_space: Option<usize> = None;
@@ -1825,7 +1871,7 @@ pub fn parse_http_head(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, usize)> {
         Some(at) => at,
         None => return None,
     };
-    if first == 0 || second <= first + 1 {
+    if first >= second || second >= line_end || first == 0 || second == first + 1 {
         return None;
     }
     if !bytes_eq(&bytes[second + 1..line_end], b"HTTP/1.1") {
@@ -1863,20 +1909,21 @@ fn find_after(bytes: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-/// Skips JSON whitespace from an index.
-fn json_skip_ws(bytes: &[u8], at: usize) -> usize {
-    let mut at = at;
-    for _ in 0..bytes.len() {
-        if at < bytes.len() && (bytes[at] == 32 || bytes[at] == 9 || bytes[at] == 10 || bytes[at] == 13) {
-            at += 1;
+/// The index of the first byte at or after `at` that is not JSON
+/// whitespace (space, tab, LF, CR).
+pub fn json_skip_ws(bytes: &[u8], at: usize) -> usize {
+    for i in at..bytes.len() {
+        let byte = bytes[i];
+        if !(byte == 32 || byte == 9 || byte == 10 || byte == 13) {
+            return i;
         }
     }
-    at
+    if at < bytes.len() { bytes.len() } else { at }
 }
 
 /// The four hex digits at `at`, as a number.
-fn json_hex4(bytes: &[u8], at: usize) -> Option<u64> {
-    if at + 3 >= bytes.len() {
+pub fn json_hex4(bytes: &[u8], at: usize) -> Option<u64> {
+    if bytes.len() < 4 || at > bytes.len() - 4 {
         return None;
     }
     let mut value: u64 = 0;
@@ -1891,7 +1938,7 @@ fn json_hex4(bytes: &[u8], at: usize) -> Option<u64> {
         } else {
             return None;
         };
-        value = (value * 16) + digit;
+        value = (value << 4) | digit;
     }
     Some(value)
 }
@@ -1976,11 +2023,13 @@ pub fn json_string(bytes: &[u8], key: &[u8]) -> Option<Vec<u8>> {
                     value.push((224 + (codepoint / 4096)) as u8);
                     value.push((128 + ((codepoint / 64) % 64)) as u8);
                     value.push((128 + (codepoint % 64)) as u8);
-                } else {
+                } else if codepoint <= 1114111 {
                     value.push((240 + (codepoint / 262144)) as u8);
                     value.push((128 + ((codepoint / 4096) % 64)) as u8);
                     value.push((128 + ((codepoint / 64) % 64)) as u8);
                     value.push((128 + (codepoint % 64)) as u8);
+                } else {
+                    value.push(63);
                 }
             } else {
                 value.push(escaped);
@@ -2012,7 +2061,7 @@ pub fn json_u64(bytes: &[u8], key: &[u8]) -> Option<u64> {
     }
     at = json_skip_ws(bytes, at + 1);
     let mut value: u64 = 0;
-    let mut digits = 0;
+    let mut any_digit = false;
     let mut active = true;
     for _ in 0..bytes.len() {
         if active && at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
@@ -2021,13 +2070,13 @@ pub fn json_u64(bytes: &[u8], key: &[u8]) -> Option<u64> {
                 return None;
             }
             value = (value * 10) + digit;
-            digits += 1;
+            any_digit = true;
             at += 1;
         } else {
             active = false;
         }
     }
-    if digits == 0 {
+    if !any_digit {
         return None;
     }
     Some(value)
@@ -2130,7 +2179,9 @@ pub fn encode_runtime_info(
 }
 
 #[test]
-fn headers_round_trip_and_refuse() {
+fn headers_round_trip_and_refuse()
+    panics_only_if { ⊤ }
+{
     let bytes = header_bytes(300, 7, TYPE_REQUEST, 0);
     assert!(bytes.len() == HEADER_LEN);
     let header = parse_header(&bytes).unwrap();
@@ -2143,7 +2194,9 @@ fn headers_round_trip_and_refuse() {
 }
 
 #[test]
-fn wire_round_trip() {
+fn wire_round_trip()
+    panics_only_if { ⊤ }
+{
     // A Create-shaped message: id 1, bundle 2, terminal 4.
     let mut msg = Vec::new();
     msg = put_bytes_field(msg, 1, b"container-1");
@@ -2156,7 +2209,7 @@ fn wire_round_trip() {
     assert!(field_varint(&fields, 9) == Some(18446744073709551615));
     assert!(field_bytes(&fields, 3).is_none());
     // Truncations and bad wire types refuse, never trap.
-    assert!(parse_fields(&msg[0..3]).is_none());
+    assert!(parse_fields(msg.get(0..3).unwrap()).is_none());
     assert!(parse_fields(&[0]).is_none());
     assert!(parse_fields(&[3]).is_none());
     assert!(parse_fields(&[255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]).is_none());
@@ -2165,7 +2218,9 @@ fn wire_round_trip() {
 }
 
 #[test]
-fn request_envelope_round_trip() {
+fn request_envelope_round_trip()
+    panics_only_if { ⊤ }
+{
     let mut payload = Vec::new();
     payload = put_bytes_field(payload, 1, b"sandbox-1");
     let bytes = encode_request(SERVICE_TASK, b"Create", &payload);
@@ -2233,7 +2288,9 @@ fn task_request(method: &[u8], payload: Vec<u8>) -> Request {
 }
 
 #[test]
-fn lifecycle_and_the_named_refusals() {
+fn lifecycle_and_the_named_refusals()
+    panics_only_if { ⊤ }
+{
     let facts = Facts {
         now_secs: 2000,
         now_nanos: 0,
@@ -2313,7 +2370,9 @@ fn lifecycle_and_the_named_refusals() {
 }
 
 #[test]
-fn unserved_methods_and_services_refuse_unimplemented() {
+fn unserved_methods_and_services_refuse_unimplemented()
+    panics_only_if { ⊤ }
+{
     let facts = Facts {
         now_secs: 1,
         now_nanos: 0,
@@ -2349,7 +2408,9 @@ fn unserved_methods_and_services_refuse_unimplemented() {
 }
 
 #[test]
-fn management_routes_are_the_inventory_table() {
+fn management_routes_are_the_inventory_table()
+    panics_only_if { ⊤ }
+{
     assert!(matches!(mgmt_route(b"GET", b"/agent-url"), Mgmt::AgentUrl));
     assert!(matches!(mgmt_route(b"PUT", b"/iptables"), Mgmt::Iptables(false, true)));
     assert!(matches!(mgmt_route(b"GET", b"/ip6tables"), Mgmt::Iptables(true, false)));
@@ -2372,7 +2433,9 @@ fn management_routes_are_the_inventory_table() {
 }
 
 #[test]
-fn delete_plans_from_the_kept_format() {
+fn delete_plans_from_the_kept_format()
+    panics_only_if { ⊤ }
+{
     let machine = running_machine();
     let state = encode_state(&machine);
     assert!(bytes_eq(
@@ -2392,7 +2455,9 @@ fn delete_plans_from_the_kept_format() {
 }
 
 #[test]
-fn create_decodes_flat_request_and_exec_refuses_empty_id() {
+fn create_decodes_flat_request_and_exec_refuses_empty_id()
+    panics_only_if { ⊤ }
+{
     let facts = Facts {
         now_secs: 2000,
         now_nanos: 0,
@@ -2408,7 +2473,7 @@ fn create_decodes_flat_request_and_exec_refuses_empty_id() {
     create = put_bytes_field(create, 7, b"/err");
     let outcome = dispatch(machine.clone(), task_request(b"Create", create), facts);
     assert!(matches!(outcome.reply, Reply::Payload(_)));
-    let container = &outcome.machine.containers[0];
+    let container = outcome.machine.containers.first().unwrap();
     assert!(bytes_eq(&container.stdin, b"/in"));
     assert!(bytes_eq(&container.stdout, b"/out"));
     assert!(bytes_eq(&container.stderr, b"/err"));
@@ -2423,7 +2488,9 @@ fn create_decodes_flat_request_and_exec_refuses_empty_id() {
 }
 
 #[test]
-fn decoder_fuzz_is_total() {
+fn decoder_fuzz_is_total()
+    panics_only_if { ⊤ }
+{
     // The Phase 5 standard, in the verdict core's shape: a fixed
     // splitmix64 stream, so the same inputs are tried on every run.
     let mut state = 0x243F6A8885A308D3u64;
@@ -2473,7 +2540,9 @@ fn decoder_fuzz_is_total() {
 }
 
 #[test]
-fn round_two_findings() {
+fn round_two_findings()
+    panics_only_if { ⊤ }
+{
     let facts = Facts {
         now_secs: 2000,
         now_nanos: 0,
@@ -2494,7 +2563,7 @@ fn round_two_findings() {
     let outcome = dispatch(machine, task_request(b"Create", create), facts);
     assert!(matches!(outcome.reply, Reply::Payload(_)));
     // The create event's TaskIO carries the terminal flag (field 4).
-    let env_fields = parse_fields(&outcome.events[0]).unwrap();
+    let env_fields = parse_fields(outcome.events.first().unwrap()).unwrap();
     let any_fields = parse_fields(&field_bytes(&env_fields, 4).unwrap()).unwrap();
     let event_fields = parse_fields(&field_bytes(&any_fields, 2).unwrap()).unwrap();
     let io_fields = parse_fields(&field_bytes(&event_fields, 4).unwrap()).unwrap();
