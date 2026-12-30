@@ -3,9 +3,10 @@
 - Milestone: v1.0 Foundation. Its code is landed; the phases that follow it in
   ROADMAP.md have landed as code too, and a phase is marked complete there only
   when its own success criteria are evidenced.
-- Current position (2026-12-30): main carries PRs #1 to #35 (PR #35,
-  the Phase 16 phase plan, landed while this write-back was in flight;
-  this branch merged it in before merging). In place: the repository and merge gates (#1, #6, #14), the
+- Current position (2026-12-30): main carries PRs #1 to #38 (PR #35,
+  the Phase 16 phase plan; PR #36, the W3-prep write-back; PR #37, unit
+  16-02; PR #38, unit 16-04). The Phase 17 phase plan (W5 plan-first) is
+  in flight as this write-back's own pull request. In place: the repository and merge gates (#1, #6, #14), the
   threat model (#2), the verdict core and service (#3), the Rattle proof CI
   on GitHub-hosted runners (#5, #22), the guest agent's verdict gate and
   deny-by-default policy (#7, #9), the gated guest image (#8), the
@@ -247,3 +248,47 @@ lane yakuza-kata-rattle-2026-12-29-w4build-resumption.
 - The Phase 16 criterion stays open: units 16-01, 16-03 and 16-06
   remain, and parity execution (16-05) remains gated on W3-exec /
   D-C, which is the owner's separate decision and untouched here.
+
+## W5 plan-first: Phase 17 phase plan (2026-12-30, Kata-in-Rattle continuation)
+
+Executed by the W5 seat under a fresh Realm binding PASS for this
+workspace (receipt: sota-realm-bound evidence,
+yakuza-binding-receipt-2026-12-30-w5plan.json, verdict pass, checked
+2026-12-30T02:25:23Z; the sandbox was already active and the probe that
+followed provisioning passed — the earlier lanes' PASSes did not carry
+forward). Texas governor: advisory PASS for lane
+yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
+
+- Phase 17's phase plan is authored at `.planning/phase-17-plan.md`
+  and the ROADMAP Phase 17 Plans line now names its seven units
+  (17-01 to 17-07). This unit is plan authoring only: no shim code and
+  no runtime code were written.
+- The plan grounds its inventory in the tree as it stands: the
+  `containerd-shim-kata-v2` binary and its Start/Run/Delete shapes, the
+  Task service's 16 methods and the Sandbox service's 8 (the `service`
+  crate's own macro tables), the outbound events channel, the
+  management server, the `runtimes` manager and the three
+  `RuntimeHandler` implementations, the `persist` state, and the
+  Phase 10 admission rider (`runtimes/src/admission.rs`) carried as
+  part of the replacement, not an externality. The D-C registration
+  points the baseline at the runtime-rs shim in both its containerd
+  and Docker forms; the Go `src/runtime` tree is not on that path
+  (17-01 verifies, not assumes).
+- The plan answers the Phase 16 plan's shim shape constraint (gap
+  G2) explicitly: the shim is a Rattle process spoken to in bytes —
+  argv at exec and requests on its ttrpc socket are data the proved
+  core parses totally, on the `verdictd` precedent — never a library
+  foreign code calls into; the daemon is spawned through the Phase 16
+  layer, never forked from Rattle. The fallback (the whole shim
+  recorded unproved) is named in the plan as a decision, not a drift.
+- The plan's central scoping decision is the hypervisor seam: the
+  Rust `hypervisor` crate stays hosted in a helper process behind a
+  stated socket protocol for this phase (Phase 19's substitution
+  point), rather than absorbing hypervisor control into the runtime
+  or hosting the crate inside the shim's shell. 17-01 takes the
+  decision on the inventoried evidence.
+- Two gates are drawn inside the phase: parity and Rust removal
+  (17-06) wait on both a real baseline (FND-04/FND-05, W3-exec,
+  owner-gated on D-C) and the Phase 16 boundary freeze (16-06).
+  Units 17-01 to 17-05 proceed without either; nothing here touches
+  W3-exec, the D-C switch, or unit 16-05 parity.
