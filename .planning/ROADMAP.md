@@ -238,7 +238,34 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Requirements**: [RW-01, RW-02]
 **Success Criteria** (what must be TRUE):
   1. The baseline suite passes with the Rust runtime removed
-**Plans**: TBD
+**Plans**: 7 (`.planning/phase-17-plan.md`)
+- [ ] 17-01: The replacement inventory made exhaustive from the tree — every Task and Sandbox
+  method's path through the manager and handlers to the hypervisor, agent and resource surfaces,
+  every management-server operation/message type and outbound event envelope (beyond the 24
+  ttrpc methods), the hypervisor-seam decision, the agent-method subset, the persist format and
+  the config defaults — plus the FFI delta filed as Phase 16 units. Docs and data only
+- [ ] 17-02: The shim: `containerd-shim-kata-v2` as a Rattle process in the plan's §2 shape —
+  proved protocol core (ttrpc framing, total protobuf decode, the lifecycle state machine,
+  lossless error mapping) behind a thin shell (argv, spawn-daemon start, socket serve, events
+  client) — with the protocol fixture leg and the refusal leg green in CI
+- [ ] 17-03: The runtime core: the manager and handlers' decision logic in Rattle (sandbox and
+  container lifecycle, the Phase 10 admission rider, persistence), outward calls only through
+  the Phase 16 layer; the baseline's virt handler first (the only handler FND-05 exercises),
+  the linux and wasm handlers ported or their deferral recorded and removed from the build
+  by name in 17-06
+- [ ] 17-04: The hypervisor seam: the Rust hypervisor crate behind the plan's §4 socket protocol
+  as a helper process (or the absorbed-calls record if 17-01 moves the seam), structurally
+  tested; Phase 19's substitution point
+- [ ] 17-05: Structural end-to-end: the Rattle shim and runtime registered in a throwaway
+  containerd and Docker config, the suite's dry-run and the harness's structural runs against
+  them; recorded as structural, never as parity
+- [ ] 17-06: Parity execution, behind both gates (a real baseline exists; boundary v1 frozen):
+  the baseline suite run by the harness with the registration pointing at the Rattle shim,
+  recorded per area; then the Rust runtime removed from the build and the suite's pass
+  re-verified against the tree without it
+- [ ] 17-07: Evidence write-back and the downstream freeze: the agent-protocol subset and the
+  hypervisor-seam protocol frozen with their versions; a change to either re-opens this phase's
+  parity (Phases 18-20)
 
 #### Phase 18: Guest agent
 **Goal**: The guest agent is Rattle
