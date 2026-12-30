@@ -20,6 +20,7 @@
 #include <spawn.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -113,9 +114,28 @@ static void free_argv(char **argv) {
   free(argv);
 }
 
+// The three standard streams of a spawned process: /dev/null. A process
+// started here outlives the call, so it must never hold its parent's
+// pipes: containerd reads a shim's Start output until every holder of
+// the pipe has gone.
+static int null_streams(posix_spawn_file_actions_t *actions) {
+  int rc = posix_spawn_file_actions_addopen(actions, STDIN_FILENO, "/dev/null",
+                                            O_RDONLY, 0);
+  if (rc != 0) {
+    return rc;
+  }
+  rc = posix_spawn_file_actions_addopen(actions, STDOUT_FILENO, "/dev/null",
+                                        O_WRONLY, 0);
+  if (rc != 0) {
+    return rc;
+  }
+  return posix_spawn_file_actions_addopen(actions, STDERR_FILENO, "/dev/null",
+                                          O_WRONLY, 0);
+}
+
 // spawn: one process, no confinement, started by posix_spawn (never by
-// a fork that returns into Rattle code, gap G6). The handle returned
-// is a pidfd, never a bare pid.
+// a fork that returns into Rattle code, gap G6), with null standard
+// streams. The handle returned is a pidfd, never a bare pid.
 uint32_t yakuza_ffi_spawn(const uint8_t *path, size_t path_len,
                           const uint8_t *args, size_t args_len,
                           int32_t *out_pidfd) {
@@ -125,7 +145,15 @@ uint32_t yakuza_ffi_spawn(const uint8_t *path, size_t path_len,
     return as_errno(ENOMEM);
   }
   pid_t pid = 0;
-  int rc = posix_spawn(&pid, path_copy, NULL, NULL, argv, environ);
+  posix_spawn_file_actions_t actions;
+  int rc = posix_spawn_file_actions_init(&actions);
+  if (rc == 0) {
+    rc = null_streams(&actions);
+    if (rc == 0) {
+      rc = posix_spawn(&pid, path_copy, &actions, NULL, argv, environ);
+    }
+    posix_spawn_file_actions_destroy(&actions);
+  }
   free_argv(argv);
   if (rc != 0) {
     return as_errno(rc);

@@ -42,7 +42,9 @@ unsafe extern "C" {
 
     /// Spawns one process (posix_spawn on the foreign side) and
     /// returns a pidfd-style handle in `out_pidfd`: a descriptor that
-    /// names this process alone, never a bare pid.
+    /// names this process alone, never a bare pid. `args` holds the
+    /// arguments after argv[0]. The process's standard streams are
+    /// /dev/null, so it never holds the caller's pipes.
     #[total]
     pub safe fn yakuza_ffi_spawn(path: &[u8], args: &[u8], out_pidfd: &mut i32) -> u32
         ensures { result < 4096 };

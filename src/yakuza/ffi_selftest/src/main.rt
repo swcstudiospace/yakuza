@@ -82,6 +82,17 @@ fn run() -> u32 {
         Ok(state) => cases.check("spawn with arguments exits 0", matches!(state, ffi::ExitState::Exited(0))),
         Err(_) => cases.check("spawn with arguments exits 0", false),
     }
+    // The shell's own /proc entry: its streams, not a subshell's pipes.
+    match spawn_and_wait(
+        b"/bin/sh\0",
+        b"-c\0test /proc/$$/fd/0 -ef /dev/null && test /proc/$$/fd/1 -ef /dev/null && test /proc/$$/fd/2 -ef /dev/null\0\0",
+    ) {
+        Ok(state) => cases.check(
+            "a spawned program holds none of the caller's standard streams",
+            matches!(state, ffi::ExitState::Exited(0)),
+        ),
+        Err(_) => cases.check("a spawned program holds none of the caller's standard streams", false),
+    }
     {
         let mut pidfd: i32 = -1;
         let raw = ffi_shim::yakuza_ffi_spawn(b"/yakuza-no-such-program\0", b"", &mut pidfd);
