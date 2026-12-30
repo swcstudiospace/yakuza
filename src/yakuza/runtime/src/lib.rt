@@ -1876,7 +1876,7 @@ pub fn cleanup(runtime: Runtime, record: Option<&[u8]>) -> Outcome {
 // bounds; the persistence tests pin the kept format, including the
 // exact bytes the shim core's bootstrap record writes.
 
-#[test]
+#[cfg(test)]
 fn facts(fresh_pid: u32) -> shim::Facts {
     shim::Facts {
         now_secs: 1_700_000_000,
@@ -1885,7 +1885,7 @@ fn facts(fresh_pid: u32) -> shim::Facts {
     }
 }
 
-#[test]
+#[cfg(test)]
 fn gate_unengaged() -> Gate {
     Gate {
         engaged: false,
@@ -1894,7 +1894,7 @@ fn gate_unengaged() -> Gate {
     }
 }
 
-#[test]
+#[cfg(test)]
 fn gate_engaged() -> Gate {
     let mut images = Vec::new();
     images.push(shim::bytes_of(b"registry/app:1"));
@@ -1905,7 +1905,7 @@ fn gate_engaged() -> Gate {
     }
 }
 
-#[test]
+#[cfg(test)]
 fn facts_admit() -> GateFacts {
     GateFacts {
         ownership_ok: true,
@@ -1915,7 +1915,7 @@ fn facts_admit() -> GateFacts {
     }
 }
 
-#[test]
+#[cfg(test)]
 fn has_agent_call(outcome: &Outcome, name: &[u8]) -> bool {
     for i in 0..outcome.intents.len() {
         match &outcome.intents[i] {
@@ -1930,7 +1930,7 @@ fn has_agent_call(outcome: &Outcome, name: &[u8]) -> bool {
     false
 }
 
-#[test]
+#[cfg(test)]
 fn has_netns_create(outcome: &Outcome) -> bool {
     for i in 0..outcome.intents.len() {
         if matches!(outcome.intents[i], Intent::NetnsCreate) {
@@ -1940,7 +1940,7 @@ fn has_netns_create(outcome: &Outcome) -> bool {
     false
 }
 
-#[test]
+#[cfg(test)]
 fn has_signal_vmm(outcome: &Outcome) -> bool {
     for i in 0..outcome.intents.len() {
         if matches!(outcome.intents[i], Intent::SignalVmm) {
@@ -1950,7 +1950,7 @@ fn has_signal_vmm(outcome: &Outcome) -> bool {
     false
 }
 
-#[test]
+#[cfg(test)]
 fn has_persist_remove(outcome: &Outcome) -> bool {
     for i in 0..outcome.intents.len() {
         if matches!(outcome.intents[i], Intent::PersistRemove) {
