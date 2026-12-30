@@ -210,7 +210,8 @@ fn parser_push(parser: Parser, number: u32, field: Field) -> Parser {
 /// Feeds one byte to the reader. A malformed byte moves the reader to
 /// `Bad`, from which no byte returns it.
 pub fn parser_feed(parser: Parser, byte: u8) -> Parser {
-    let state = parser.state.clone();
+    let mut parser = parser;
+    let state = std::mem::replace(&mut parser.state, Wire::Bad);
     match state {
         Wire::Bad => parser,
         Wire::Tag(value, count) => match varint_step(value, count, byte) {
@@ -923,7 +924,7 @@ fn dispatch_task(machine: Machine, method: &[u8], payload: &[u8], facts: Facts) 
         return task_exists(machine, payload, facts);
     }
     if bytes_eq(method, b"Update") {
-        return task_exists(machine, payload, facts);
+        return task_update(machine, payload, facts);
     }
     if bytes_eq(method, b"Wait") {
         return task_wait(machine, payload, facts);
@@ -959,6 +960,9 @@ fn task_create(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
         Some(id) => id,
         None => Vec::new(),
     };
+    if id.is_empty() {
+        return refused(machine, Error::Malformed);
+    }
     if machine.sandbox != SANDBOX_RUNNING {
         return refused(machine, Error::WrongState);
     }
@@ -1013,6 +1017,9 @@ fn task_create(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
     io = put_bytes_field(io, 1, &stdin);
     io = put_bytes_field(io, 2, &stdout);
     io = put_bytes_field(io, 3, &stderr);
+    if terminal {
+        io = put_varint_field(io, 4, 1);
+    }
     let mut event = Vec::new();
     event = put_bytes_field(event, 1, &id);
     event = put_bytes_field(event, 2, &bundle);
@@ -1064,6 +1071,9 @@ fn task_start(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
         Some(exec_index) => exec_index,
         None => return refused(machine, Error::ProcessNotFound),
     };
+    if machine.containers[index].state != STATUS_RUNNING {
+        return refused(machine, Error::WrongState);
+    }
     if machine.containers[index].execs[exec_index].state != STATUS_CREATED {
         return refused(machine, Error::WrongState);
     }
@@ -1292,10 +1302,23 @@ fn task_exec(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
     answered(machine, Vec::new())
 }
 
+/// Task Update: field 2 is the resources message, not an exec id, so
+/// only the container named in field 1 must exist.
+fn task_update(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
+    let _ = facts;
+    let (id, _) = match request_ids(payload) {
+        Some(ids) => ids,
+        None => return refused(machine, Error::Malformed),
+    };
+    if find_container(&machine, &id).is_none() {
+        return refused(machine, Error::ContainerNotFound);
+    }
+    answered(machine, Vec::new())
+}
+
 /// The methods that change nothing the machine holds and answer an
-/// empty message once the target is known to exist: ResizePty,
-/// CloseIO and Update in this unit (their effects are the runtime
-/// core's, 17-03).
+/// empty message once the target is known to exist: ResizePty and
+/// CloseIO in this unit (their effects are the runtime core's, 17-03).
 fn task_exists(machine: Machine, payload: &[u8], facts: Facts) -> Outcome {
     let _ = facts;
     let (id, exec_id) = match request_ids(payload) {
@@ -1856,12 +1879,33 @@ fn json_skip_ws(bytes: &[u8], at: usize) -> usize {
     at
 }
 
+/// The four hex digits at `at`, as a number.
+fn json_hex4(bytes: &[u8], at: usize) -> Option<u64> {
+    if at + 3 >= bytes.len() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for i in 0..4usize {
+        let byte = bytes[at + i];
+        let digit: u64 = if byte >= 48 && byte <= 57 {
+            (byte - 48) as u64
+        } else if byte >= 65 && byte <= 70 {
+            (byte - 55) as u64
+        } else if byte >= 97 && byte <= 102 {
+            (byte - 87) as u64
+        } else {
+            return None;
+        };
+        value = (value * 16) + digit;
+    }
+    Some(value)
+}
+
 /// The string value of a JSON field: the first `"<key>"` in the
 /// bytes, a colon, and a string. Escapes are read as the characters
-/// they name for the common cases (`\"`, `\\`, `\/`, and the control
-/// letters); a `\u` escape is read as `?`, which no path or type name
-/// the planner consumes can contain. `None` when the field is absent
-/// or its value is not a string.
+/// they name, including `\u` escapes (UTF-8 encoded, surrogate pairs
+/// combined). `None` when the field is absent or its value is not a
+/// string.
 pub fn json_string(bytes: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     let mut quoted = Vec::new();
     quoted.push(34);
@@ -1900,12 +1944,55 @@ pub fn json_string(bytes: &[u8], key: &[u8]) -> Option<Vec<u8>> {
                 value.push(9);
             } else if escaped == 114 {
                 value.push(13);
+            } else if escaped == 98 {
+                value.push(8);
+            } else if escaped == 102 {
+                value.push(12);
             } else if escaped == 117 {
-                value.push(63);
+                let code = match json_hex4(bytes, at + 2) {
+                    Some(code) => code,
+                    None => return None,
+                };
+                at += 6;
+                let mut codepoint = code;
+                if code >= 55296 && code <= 56319 {
+                    let mut paired = false;
+                    if at + 1 < bytes.len() && bytes[at] == 92 && bytes[at + 1] == 117 {
+                        if let Some(low) = json_hex4(bytes, at + 2) {
+                            if low >= 56320 && low <= 57343 {
+                                codepoint = 65536 + ((code - 55296) * 1024) + (low - 56320);
+                                at += 6;
+                                paired = true;
+                            }
+                        }
+                    }
+                    if !paired {
+                        codepoint = 63;
+                    }
+                } else if code >= 56320 && code <= 57343 {
+                    codepoint = 63;
+                }
+                if codepoint < 128 {
+                    value.push(codepoint as u8);
+                } else if codepoint < 2048 {
+                    value.push((192 + (codepoint / 64)) as u8);
+                    value.push((128 + (codepoint % 64)) as u8);
+                } else if codepoint < 65536 {
+                    value.push((224 + (codepoint / 4096)) as u8);
+                    value.push((128 + ((codepoint / 64) % 64)) as u8);
+                    value.push((128 + (codepoint % 64)) as u8);
+                } else {
+                    value.push((240 + (codepoint / 262144)) as u8);
+                    value.push((128 + ((codepoint / 4096) % 64)) as u8);
+                    value.push((128 + ((codepoint / 64) % 64)) as u8);
+                    value.push((128 + (codepoint % 64)) as u8);
+                }
             } else {
                 value.push(escaped);
             }
-            at += 2;
+            if escaped != 117 {
+                at += 2;
+            }
         } else {
             value.push(byte);
             at += 1;
@@ -1934,10 +2021,11 @@ pub fn json_u64(bytes: &[u8], key: &[u8]) -> Option<u64> {
     let mut active = true;
     for _ in 0..bytes.len() {
         if active && at < bytes.len() && bytes[at] >= 48 && bytes[at] <= 57 {
-            if value > 1844674407370955161 {
+            let digit = (bytes[at] - 48) as u64;
+            if value > 1844674407370955161 || (value == 1844674407370955161 && digit > 5) {
                 return None;
             }
-            value = (value * 10) + ((bytes[at] - 48) as u64);
+            value = (value * 10) + digit;
             digits += 1;
             at += 1;
         } else {
@@ -2010,7 +2098,7 @@ pub fn plan_delete(state_json: &[u8], now_secs: u64, now_nanos: u32) -> DeletePl
     response = put_varint_field(response, 2, 137);
     response = put_timestamp(response, 3, now_secs, now_nanos);
     DeletePlan {
-        found: !sandbox_type.is_empty(),
+        found: json_skip_ws(state_json, 0) < state_json.len(),
         sandbox_type,
         config_path,
         response,
@@ -2377,4 +2465,83 @@ fn decoder_fuzz_is_total() {
             }
         }
     }
+}
+
+#[test]
+fn round_two_findings() {
+    let facts = Facts {
+        now_secs: 2000,
+        now_nanos: 0,
+        fresh_pid: 5001,
+    };
+    let machine = running_machine();
+    // An empty container id is malformed, as an empty exec id is.
+    let outcome = dispatch(machine.clone(), task_request(b"Create", Vec::new()), facts);
+    match outcome.reply {
+        Reply::Refused(code, _) => assert!(code == CODE_UNKNOWN),
+        _ => panic!(),
+    }
+    let mut io = Vec::new();
+    io = put_bytes_field(io, 1, b"/in");
+    io = put_varint_field(io, 4, 1);
+    let mut create = Vec::new();
+    create = put_bytes_field(create, 1, b"container-1");
+    create = put_bytes_field(create, 2, b"/bundle");
+    create = put_bytes_field(create, 4, &io);
+    let outcome = dispatch(machine, task_request(b"Create", create), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    // The create event's TaskIO carries the terminal flag (field 4).
+    let env_fields = parse_fields(&outcome.events[0]).unwrap();
+    let any_fields = parse_fields(&field_bytes(&env_fields, 4).unwrap()).unwrap();
+    let event_fields = parse_fields(&field_bytes(&any_fields, 2).unwrap()).unwrap();
+    let io_fields = parse_fields(&field_bytes(&event_fields, 4).unwrap()).unwrap();
+    assert!(field_varint(&io_fields, 4) == Some(1));
+    let mut machine = outcome.machine;
+    // Update's field 2 is resources, not an exec id.
+    let mut upd = Vec::new();
+    upd = put_bytes_field(upd, 1, b"container-1");
+    upd = put_bytes_field(upd, 2, b"resources");
+    let outcome = dispatch(machine, task_request(b"Update", upd), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    machine = outcome.machine;
+    let mut start = Vec::new();
+    start = put_bytes_field(start, 1, b"container-1");
+    let outcome = dispatch(machine, task_request(b"Start", start), facts);
+    machine = outcome.machine;
+    let mut exec = Vec::new();
+    exec = put_bytes_field(exec, 1, b"container-1");
+    exec = put_bytes_field(exec, 2, b"exec-1");
+    let outcome = dispatch(machine, task_request(b"Exec", exec.clone()), facts);
+    assert!(matches!(outcome.reply, Reply::Payload(_)));
+    machine = outcome.machine;
+    let mut pause = Vec::new();
+    pause = put_bytes_field(pause, 1, b"container-1");
+    let outcome = dispatch(machine, task_request(b"Pause", pause), facts);
+    machine = outcome.machine;
+    // Starting the exec while its container is paused refuses.
+    let outcome = dispatch(machine, task_request(b"Start", exec), facts);
+    match outcome.reply {
+        Reply::Refused(code, _) => assert!(code == CODE_UNKNOWN),
+        _ => panic!(),
+    }
+    assert!(bytes_eq(
+        &json_string(b"{\"sandbox_type\":\"a\\u0041\\b\\f\"}", b"sandbox_type").unwrap(),
+        b"aA\x08\x0c"
+    ));
+    assert!(bytes_eq(
+        &json_string(b"{\"config_path\":\"x\\u20acy\"}", b"config_path").unwrap(),
+        b"x\xe2\x82\xacy"
+    ));
+    assert!(json_u64(b"{\"pid\":18446744073709551615}", b"pid") == Some(18446744073709551615));
+    assert!(json_u64(b"{\"pid\":18446744073709551616}", b"pid").is_none());
+    assert!(plan_delete(b"{\"sandbox_type\":null,\"config_path\":\"/cfg\"}", 1, 0).found);
+    assert!(!plan_delete(b"", 1, 0).found);
+    let mut big = Vec::new();
+    for _ in 0..200000u32 {
+        big.push(65);
+    }
+    let mut msg = Vec::new();
+    msg = put_bytes_field(msg, 1, &big);
+    let fields = parse_fields(&msg).unwrap();
+    assert!(field_bytes(&fields, 1).unwrap().len() == 200000);
 }
