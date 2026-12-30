@@ -317,6 +317,42 @@ jobs:
           fi
           cargo test --locked -p runtimes --features yakuza-admission --lib admission -- "${ignored[@]}"
 
+  harness-structural:
+    name: Phase 16 parity harness (structural)
+    # The Phase 16 parity harness's mechanics, exercised without a guest:
+    # manifest verification, suite ingestion, the pass fixture's record,
+    # the fail fixture's failure, and the parity gate's refusal (plan
+    # §3.4/§4). A structural run is never parity evidence.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - name: Checkout the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the frozen baseline manifest
+        run: bash tests/parity/parity_harness.sh --verify-manifest
+      - name: Ingest the baseline suite
+        run: bash tests/parity/parity_harness.sh --ingest-suite
+      - name: Record the pass fixture structurally
+        run: bash tests/parity/parity_harness.sh --structural --fixture tests/parity/fixtures/fixture-pass.tap --out "${RUNNER_TEMP}/structural-pass.md"
+      - name: The fail fixture must fail the harness
+        run: |
+          if bash tests/parity/parity_harness.sh --structural --fixture tests/parity/fixtures/fixture-fail.tap --out "${RUNNER_TEMP}/structural-fail.md"; then
+            echo "::error::the fail fixture was recorded as a pass"
+            exit 1
+          fi
+      - name: Parity stays refused without a baseline record
+        run: |
+          set +e
+          bash tests/parity/parity_harness.sh --parity --baseline-record "${RUNNER_TEMP}/no-baseline-record.md" --tap tests/parity/fixtures/fixture-pass.tap --out "${RUNNER_TEMP}/parity.md"
+          rc=$?
+          set -e
+          [ "$rc" -eq 2 ] || { echo "::error::parity was not refused (exit $rc)"; exit 1; }
+          [ ! -f "${RUNNER_TEMP}/parity.md" ] || { echo "::error::a refused parity run wrote a record"; exit 1; }
+
   baseline-dry-run:
     name: Phase 2 baseline suite (dry-run)
     # The Phase 2 baseline suite's structure, exercised without a guest:
@@ -336,7 +372,7 @@ jobs:
   gate:
     name: Yakuza CI
     needs:
-      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run]
+      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -356,6 +392,7 @@ jobs:
           EVM: ${{ needs.evm-witness.result }}
           RUNTIME: ${{ needs.runtime-gate.result }}
           BASELINE: ${{ needs.baseline-dry-run.result }}
+          PARITY: ${{ needs.harness-structural.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -370,6 +407,7 @@ jobs:
           [[ "$REPO_CHECKS" == success ]] || fail "The policy coverage and protocol binding checks did not pass: $REPO_CHECKS"
           [[ "$RUNTIME" == success ]] || fail "The runtime admission gate did not pass: $RUNTIME"
           [[ "$BASELINE" == success ]] || fail "The Phase 2 baseline suite dry-run did not pass: $BASELINE"
+          [[ "$PARITY" == success ]] || fail "The Phase 16 parity harness structural leg did not pass: $PARITY"
           if [[ "$RATTLE" == success ]]; then
             [[ "$PROOF" == success ]] || fail "The Expander proof of the ledger did not pass: $PROOF"
             [[ "$ANCHOR" == success ]] || fail "The Solana anchor test did not pass: $ANCHOR"
