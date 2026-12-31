@@ -202,7 +202,7 @@ fn kernel_has_sched_core() -> Option<bool> {
             }
         }
     }
-    for program in ["gzip", "zcat"] {
+    for program in ["/bin/gzip", "/usr/bin/gzip", "/bin/zcat", "/usr/bin/zcat"] {
         let identity = match gz_identity {
             Some(identity) => identity,
             None => break,
@@ -219,7 +219,7 @@ fn kernel_has_sched_core() -> Option<bool> {
             Err(_) => continue,
         };
         let mut command = process::Command::new(program);
-        if program == "gzip" {
+        if program == "/bin/gzip" || program == "/usr/bin/gzip" {
             command.arg("-dc");
         }
         // No file argument: gzip/zcat decompress stdin, i.e. the
