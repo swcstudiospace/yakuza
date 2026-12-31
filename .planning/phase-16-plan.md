@@ -335,13 +335,28 @@ baseline in the environment of §3.2.
   `yakuza_ffi_sched_core_get`: PR_SCHED_CORE as three named operations,
   scope words admitted by the shim. Landed with its real-call cases
   in `ffi_selftest`: get/create at every admitted scope (1
-  cross-thread; 0, 2/PGID and 3/SID each in a fresh process
-  with no cookie, where create must succeed — EBUSY on the
-  cookie-holding caller would mask a scope-mapping bug — and
+  cross-thread; 0 and 2/PGID each in a fresh process,
+  where create must succeed and
   share_from succeeding into a fresh process, which adopts the
   source process's cookie), the
   create call's target (pid 0, the calling process) and the
   single-u64 cookie layout are as landed in `ffi_shim.c` / `lib.rt`.
+  **Correction (2027-01-01, the sched_core red-on-main fix):** as
+  originally landed this bullet also claimed a session scope
+  (3/SID) and an EBUSY answer for share_from against a
+  cookie-holding caller. Neither exists in the kernel interface:
+  the kernel answers EINVAL to any PR_SCHED_CORE type word above
+  PIDTYPE_PGID (there is no session scope), GET and SHARE_FROM
+  are defined only at PIDTYPE_PID (the shim now passes the
+  thread type for both; a group scope's cookie is installed on
+  every task in the group, so the caller's task read is the
+  value for every admitted scope), and the documented error set
+  has no EBUSY — sharing from a process whose cookie the caller
+  already holds succeeds and changes nothing. Cookies are also
+  inherited across fork and exec, so the fresh-process probes
+  assert cookie *changes*, never a zero start. The admitted
+  scope set is 0..2; scope 3 is EINVAL from the shim, pinned by
+  new selftest cases.
 - **16-06 Evidence write-back and downstream freeze.** STATE.md and this
   plan updated with what the evidence shows; the boundary version (§6)
   frozen as v1 with its FFI-LIST hash; the ROADMAP Phase 16 criterion

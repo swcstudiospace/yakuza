@@ -185,7 +185,13 @@ uint32_t yakuza_ffi_spawn(const uint8_t *path, size_t path_len,
 #define CONFINE_NO_NEW_PRIVS 16u
 #define CONFINE_DROP_PRIVS 32u
 
-#define SCHED_CORE_SCOPE_LIMIT 4u
+// The kernel's PR_SCHED_CORE scope words are PIDTYPE_PID (0),
+// PIDTYPE_TGID (1) and PIDTYPE_PGID (2) — the PR_SCHED_CORE_SCOPE_*
+// set. PIDTYPE_SID (3) is not a scope the prctl serves: the kernel
+// answers EINVAL to any type word above PIDTYPE_PGID, for every
+// command, so the layer does not admit it either; a scope word at
+// or above the limit is EINVAL from the shim before any syscall.
+#define SCHED_CORE_SCOPE_LIMIT 3u
 
 // What the confinement child does before it execs, in the one audited
 // order: no-new-privs, user namespace and its maps, the other
@@ -683,6 +689,11 @@ uint32_t yakuza_ffi_netns_persist(const uint8_t *source, size_t source_len,
   return result;
 }
 
+// Creates a core-scheduling cookie at `scope` for the calling
+// process: CREATE takes the scope as its type word, with pid 0
+// naming the caller. The kernel installs the one new cookie on
+// every task in the scope (the caller's thread, thread group or
+// process group), replacing any cookie those tasks held.
 uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
@@ -707,12 +718,22 @@ uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
 // from. Any other `pid` is passed through as given. A pid naming
 // no process (ESRCH) or one the caller may not share from (EPERM)
 // is returned as that raw errno, like every other failure here.
+// The kernel defines SHARE_FROM only at PIDTYPE_PID: any other
+// type word is EINVAL, and the adoption lands on the calling task
+// alone — a group-wide adoption is each task's own share_from.
+// The shim therefore always passes PIDTYPE_PID; `scope` is
+// admission-checked like the other operations and names the
+// caller's scope context, never the kernel's type word. No EBUSY
+// exists in this interface (the documented error set is EINVAL,
+// ENOMEM, ESRCH, EPERM, EACCES, ENODEV): sharing from a process
+// whose cookie the caller already holds succeeds and changes
+// nothing.
 uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT || pid > 2147483647u) {
     return as_errno(EINVAL);
   }
   if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_SHARE_FROM, (unsigned long)pid,
-            (unsigned long)scope, 0) != 0) {
+            0 /* PIDTYPE_PID */, 0) != 0) {
     return current_errno();
   }
   return 0;
@@ -726,6 +747,13 @@ uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
 // zero padding today (unused; retained for the 16-byte wire layout;
 // callers must not rely on their contents).
 // A zero cookie means no cookie exists for that scope.
+// The kernel defines GET only at PIDTYPE_PID — any other type
+// word is EINVAL — and returns the named task's own cookie. That
+// is the caller's cookie for every admitted scope, because CREATE
+// installs a group scope's cookie on each task in the group; the
+// shim reads it with pid 0 and PIDTYPE_PID always, exactly as the
+// consumer's own core_sched code reads it. `scope` is
+// admission-checked and names the caller's scope context.
 uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
                                    size_t out_len) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
@@ -736,7 +764,7 @@ uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
   }
   uint64_t cookie = 0;
   if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, 0,
-            (unsigned long)scope, (unsigned long)&cookie) != 0) {
+            0 /* PIDTYPE_PID */, (unsigned long)&cookie) != 0) {
     return current_errno();
   }
   uint64_t cookie64[2] = {cookie, 0};
