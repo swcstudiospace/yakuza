@@ -3320,10 +3320,7 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
         };
         let parent_fd = walk_dir_chain_pinned(parent_path, false).map_err(fail_text)?;
         let Some(segment_name) = segment.file_name() else {
-            return Err(AppendFail::NotRecorded(format!(
-                "{} has no file name",
-                segment.display()
-            )));
+            return Err(format!("{} has no file name", segment.display()));
         };
         let pinned_segment = proc_fd_path(&parent_fd).join(segment_name);
         // Read as well as append, like the preflighted existing-segment
@@ -3486,6 +3483,7 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
                         ));
                     }
                     Err(sync_error) => {
+                        may_be_present = true;
                         return Err(format!(
                             "appending the rollback record: {error}; the segment was truncated back but the truncation could not be synced: {sync_error}"
                         ));
@@ -3570,7 +3568,10 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
                 // unverified record (F-115).
                 Ok(()) => match file.sync_all() {
                     Ok(()) => format!("{message}; the segment was truncated back to its preflighted length"),
-                    Err(error) => format!("{message}; the segment was truncated back but the truncation could not be synced: {error}"),
+                    Err(error) => {
+                        may_be_present = true;
+                        format!("{message}; the segment was truncated back but the truncation could not be synced: {error}")
+                    }
                 },
                 Err(error) => format!("{message}; truncating the segment back failed: {error}"),
             });
