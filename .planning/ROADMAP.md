@@ -285,7 +285,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   the baseline suite run by the harness with the registration pointing at the Rattle shim,
   recorded per area; then the Rust runtime removed from the build and the suite's pass
   re-verified against the tree without it
-- [ ] 17-07: Evidence write-back and the downstream freeze: the agent-protocol subset and the
+- [x] 17-07: Evidence write-back and the downstream freeze: the agent-protocol subset and the
   hypervisor-seam protocol frozen with their versions; a change to either re-opens this phase's
   parity (Phases 18-20)
 
