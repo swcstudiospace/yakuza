@@ -332,35 +332,43 @@ fn run() -> u32 {
     // FD passing over a socket pair created natively (the socket is
     // std's; only the ancillary data crosses the layer, §1.2(d)).
     {
-        let (a, b) = UnixStream::pair().expect("a socket pair for fd passing");
-        let mut count: u32 = 0;
-        let raw = ffi_shim::yakuza_ffi_send_fds(a.as_raw_fd(), &[], &mut count);
-        cases.check(
-            "sending no descriptors is EINVAL",
-            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
-        );
-        let path = std::env::temp_dir().join(format!("yakuza-ffi-fdpass-{}", process::id()));
-        fs::write(&path, b"yakuza-fd-passing").expect("the file whose descriptor is passed");
-        let file = fs::File::open(&path).expect("the file opens");
-        let raw = ffi_shim::yakuza_ffi_send_fds(a.as_raw_fd(), &[file.as_raw_fd()], &mut count);
-        cases.check("send_fds sends one descriptor", is_success(raw) && count == 1);
-        let mut received: Vec<i32> = vec![-1];
-        let mut got: u32 = 0;
-        let raw = ffi_shim::yakuza_ffi_recv_fds(b.as_raw_fd(), &mut received, &mut got);
-        let ok = is_success(raw) && got == 1 && received[0] >= 0;
-        cases.check("recv_fds receives one descriptor", ok);
-        if ok {
-            let mut passed = unsafe { fs::File::from_raw_fd(received[0]) };
-            let mut text = String::new();
-            let read = passed.read_to_string(&mut text);
-            cases.check(
-                "the received descriptor reads the file it names",
-                read.is_ok() && text == "yakuza-fd-passing",
-            );
-            let _ = passed.seek(SeekFrom::Start(0));
+        match UnixStream::pair() {
+            Ok((a, b)) => {
+                let mut count: u32 = 0;
+                let raw = ffi_shim::yakuza_ffi_send_fds(a.as_raw_fd(), &[], &mut count);
+                cases.check(
+                    "sending no descriptors is EINVAL",
+                    matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+                );
+                let path = std::env::temp_dir().join(format!("yakuza-ffi-fdpass-{}", process::id()));
+                fs::write(&path, b"yakuza-fd-passing").expect("the file whose descriptor is passed");
+                let file = fs::File::open(&path).expect("the file opens");
+                let raw = ffi_shim::yakuza_ffi_send_fds(a.as_raw_fd(), &[file.as_raw_fd()], &mut count);
+                cases.check("send_fds sends one descriptor", is_success(raw) && count == 1);
+                let mut received: Vec<i32> = vec![-1];
+                let mut got: u32 = 0;
+                let raw = ffi_shim::yakuza_ffi_recv_fds(b.as_raw_fd(), &mut received, &mut got);
+                let ok = is_success(raw) && got == 1 && received[0] >= 0;
+                cases.check("recv_fds receives one descriptor", ok);
+                if ok {
+                    let mut passed = unsafe { fs::File::from_raw_fd(received[0]) };
+                    let mut text = String::new();
+                    let read = passed.read_to_string(&mut text);
+                    cases.check(
+                        "the received descriptor reads the file it names",
+                        read.is_ok() && text == "yakuza-fd-passing",
+                    );
+                    let _ = passed.seek(SeekFrom::Start(0));
+                }
+                drop(file);
+                let _ = fs::remove_file(&path);
+            }
+            Err(_) => {
+                cases.check("sending no descriptors is EINVAL", false);
+                cases.check("send_fds sends one descriptor", false);
+                cases.check("recv_fds receives one descriptor", false);
+            }
         }
-        drop(file);
-        let _ = fs::remove_file(&path);
     }
 
     // Mount and namespace operations (16-07, inventory delta D1). The
@@ -628,16 +636,15 @@ fn run() -> u32 {
             // Probe as the very next foreign call: no statement (and
             // no allocation or open that could remap `saved_addr`)
             // intervenes between the unmap and this mprotect, whose
-            // raw result is captured before decoding it. The handle
-            // copy is cleared only after the probe; nothing unmaps
-            // again. If the one munmap failed, the mapping is left
-            // for process exit rather than risking a second munmap.
+            // raw result is captured before decoding it. Nothing
+            // unmaps again. If the one munmap failed, the mapping is
+            // left for process exit rather than risking a second
+            // munmap.
             let mprotect_raw = if unmapped {
                 ffi_shim::yakuza_ffi_mprotect(saved_addr, 4096, 1)
             } else {
                 0
             };
-            probe_addr = 0;
             let mprotect_is_nomem =
                 unmapped && matches!(ffi::decode_errno(mprotect_raw), ffi::Errno::NoMemory);
             cases.check("mprotect of a just-unmapped range is ENOMEM by name", mprotect_is_nomem);
@@ -652,15 +659,19 @@ fn run() -> u32 {
         );
         // Valid socket fd, so only the zero-length buffer can trigger
         // EINVAL (an invalid fd would make EBADF vs EINVAL order-dependent).
-        let (sock_a, _sock_b) = UnixStream::pair().expect("a socket pair for the zero-length recv_fds case");
-        let mut none: Vec<i32> = vec![];
-        cases.check(
-            "recv_fds with room for no descriptors is EINVAL",
-            matches!(
-                ffi::decode_errno(ffi_shim::yakuza_ffi_recv_fds(sock_a.as_raw_fd(), &mut none, &mut count)),
-                ffi::Errno::Invalid
-            ),
-        );
+        match UnixStream::pair() {
+            Ok((sock_a, _sock_b)) => {
+                let mut none: Vec<i32> = vec![];
+                cases.check(
+                    "recv_fds with room for no descriptors is EINVAL",
+                    matches!(
+                        ffi::decode_errno(ffi_shim::yakuza_ffi_recv_fds(sock_a.as_raw_fd(), &mut none, &mut count)),
+                        ffi::Errno::Invalid
+                    ),
+                );
+            }
+            Err(_) => cases.check("recv_fds with room for no descriptors is EINVAL", false),
+        }
         let mut pidfd: i32 = -1;
         cases.check(
             "spawn of a directory is EACCES by name",

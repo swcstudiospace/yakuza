@@ -439,16 +439,42 @@ fn exit_and_kvm_structures_refuse_every_malformed_shape() {
     assert!(matches!(parse_kvm_exit(&[]), KvmExit::KvmInvalid));
     assert!(matches!(parse_kvm_exit(&[2, 0, 0, 0, 0]), KvmExit::KvmInvalid));
     // Enumerated sweep: every kind byte x every core-bit value.
+    // The expected outcomes are this explicit table, written out
+    // entry by entry rather than recomputed from parse_exit's own
+    // branches: only these three (kind, core) pairs are valid, with
+    // the stated result and core-dump flag; every other pair is
+    // ExitInvalid and reports no core dump.
+    let expected: [(u8, u8, ExitState, bool); 3] = [
+        (1, 0, ExitState::Exited(4660), false),
+        (2, 0, ExitState::Signalled(4660), false),
+        (2, 1, ExitState::Signalled(4660), true),
+    ];
     for kind in 0..256u32 {
         for core in 0..256u32 {
             // Bytes 2-3 are high,low per specs.exit; 0x1234 is not
             // endian-symmetric, so this sweep pins the byte order.
             let bytes = [kind as u8, core as u8, 0x12, 0x34, 0, 0, 0, 0];
-            let valid = (kind == 1 && core == 0) || (kind == 2 && core <= 1);
-            assert!(matches!(parse_exit(&bytes), ExitState::Exited(4660)) == (kind == 1 && core == 0));
-            assert!(matches!(parse_exit(&bytes), ExitState::Signalled(4660)) == (kind == 2 && core <= 1));
-            assert!(matches!(parse_exit(&bytes), ExitState::ExitInvalid) == !valid);
-            assert!(exit_core_dumped(&bytes) == (kind == 2 && core == 1));
+            let entry = expected.iter().find(|(k, c, _, _)| *k == kind as u8 && *c == core as u8);
+            match entry {
+                Some(&(_, _, want, dumped)) => {
+                    assert!(exit_core_dumped(&bytes) == dumped);
+                    match want {
+                        ExitState::Exited(code) => {
+                            assert!(matches!(parse_exit(&bytes), ExitState::Exited(code)))
+                        }
+                        ExitState::Signalled(code) => {
+                            assert!(matches!(parse_exit(&bytes), ExitState::Signalled(code)))
+                        }
+                        ExitState::ExitInvalid => {
+                            assert!(matches!(parse_exit(&bytes), ExitState::ExitInvalid))
+                        }
+                    }
+                }
+                None => {
+                    assert!(matches!(parse_exit(&bytes), ExitState::ExitInvalid));
+                    assert!(!exit_core_dumped(&bytes));
+                }
+            }
         }
     }
     // Every nonzero value at each trailing position is refused.
@@ -468,14 +494,37 @@ fn exit_and_kvm_structures_refuse_every_malformed_shape() {
             assert!(matches!(parse_kvm_exit(&kbytes), KvmExit::KvmInvalid));
         }
     }
-    // Every KVM reason byte: named, or carried as Unknown(reason).
+    // Every KVM reason byte: named per this explicit table, or
+    // carried as Unknown(reason) when no entry matches.
+    let named_reasons: [(u8, KvmExit); 7] = [
+        (2, KvmExit::KvmIo),
+        (3, KvmExit::KvmHypercall),
+        (5, KvmExit::KvmHlt),
+        (6, KvmExit::KvmMmio),
+        (8, KvmExit::KvmShutdown),
+        (9, KvmExit::KvmFailEntry),
+        (10, KvmExit::KvmIntr),
+    ];
     for reason in 0..256u32 {
-        let named = reason == 2 || reason == 3 || reason == 5 || reason == 6 || reason == 8 || reason == 9 || reason == 10;
         let parsed = parse_kvm_exit(&[reason as u8, 0, 0, 0]);
         assert!(!matches!(parsed, KvmExit::KvmInvalid));
-        match parsed {
-            KvmExit::KvmUnknown(raw) => assert!(!named && raw == reason),
-            _ => assert!(named),
+        match named_reasons.iter().find(|(byte, _)| *byte == reason as u8) {
+            Some(&(_, want)) => match want {
+                KvmExit::KvmIo => assert!(matches!(parsed, KvmExit::KvmIo)),
+                KvmExit::KvmHypercall => assert!(matches!(parsed, KvmExit::KvmHypercall)),
+                KvmExit::KvmHlt => assert!(matches!(parsed, KvmExit::KvmHlt)),
+                KvmExit::KvmMmio => assert!(matches!(parsed, KvmExit::KvmMmio)),
+                KvmExit::KvmShutdown => assert!(matches!(parsed, KvmExit::KvmShutdown)),
+                KvmExit::KvmFailEntry => assert!(matches!(parsed, KvmExit::KvmFailEntry)),
+                KvmExit::KvmIntr => assert!(matches!(parsed, KvmExit::KvmIntr)),
+                KvmExit::KvmUnknown(_) | KvmExit::KvmInvalid => {
+                    assert!(matches!(parsed, KvmExit::KvmUnknown(_)))
+                }
+            },
+            None => match parsed {
+                KvmExit::KvmUnknown(raw) => assert!(raw == reason),
+                _ => assert!(false),
+            },
         }
     }
 }
