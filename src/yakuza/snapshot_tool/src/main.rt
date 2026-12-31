@@ -3,10 +3,13 @@
 //! The snapshot tool: `snapshot_tool capture|verify|rollback ...`.
 //!
 //! The file system around the proved `snapshot` core, in the established shape of
-//! `ledger_verify`: this file is in the Rust dialect, proved for memory safety
-//! (`proved = True` on its `rattle_test`, whose crate under test is this
-//! binary, in `BUILD.bazel` — F-147), so a memory-safety regression fails the
-//! proving pass; its tests pin behaviour. Every decision that matters — whether a
+//! `ledger_verify`: this file is in the Rust dialect, not proved
+//! (`proved = False` on its `rattle_test`, whose crate under test is this
+//! binary, in `BUILD.bazel` — F-147/F-158: it imports unproved `std`
+//! (`HashMap`, `fs`, threads/atomics, `/proc/self/fd` handling) and
+//! mutates the file system, and no evidence here shows the prover
+//! accepting that surface, so no memory-safety proof is claimed); its
+//! tests pin behaviour. Every decision that matters — whether a
 //! manifest holds against a ledger checkpoint, and what a rollback must do with each
 //! file — comes from the core.
 //!
@@ -55,14 +58,23 @@ pub const ROLLBACK_METHOD: u16 = 0x1201;
 const ROLLBACK_VERDICT: u8 = 1;
 
 /// No single recorded file may exceed this: a recorded state is read whole.
-/// In production the aggregate `TOTAL_BOUND` below refuses first, so this
-/// per-file bound is mostly documentary there; it still bounds one file read.
-const FILE_BOUND: u64 = 1 << 31;
+/// In production this is the aggregate bound itself (F-159): the core's
+/// 2^31 digest bound is never the operative limit here, because a file
+/// that large held whole would exhaust memory before any digest ran.
+const FILE_BOUND: u64 = if cfg!(test) { 1 << 31 } else { 1 << 24 };
 
 /// No tree, store mirror, manifest or segment loaded whole may exceed this in
 /// aggregate: per-file bounds alone still let many large files OOM the tool.
+/// The production value is sized for the copies actually held, not for one
+/// copy (F-159): `load` can hold manifest bytes + manifest items + mirror
+/// bytes + the rebuilt item list, and `rollback` then holds the loaded
+/// records beside the current tree and both item lists — up to roughly
+/// four bound-sized copies plus per-entry overhead (itself bounded via
+/// `MAX_ENTRIES`/`MAX_DIRS`, derived from this bound). At 2^24 that peak
+/// is ~64 MiB plus overhead, instead of 2^28 copies aborting a small CI
+/// runner by allocation failure after the clean refusal was bypassed.
 /// In tests the bound drops so the refusal can be exercised with small files.
-const TOTAL_BOUND: u64 = if cfg!(test) { 1024 } else { 1 << 28 };
+const TOTAL_BOUND: u64 = if cfg!(test) { 1024 } else { 1 << 24 };
 
 /// No walk may record more files than a manifest of that many entries
 /// would fit under `TOTAL_BOUND`: file count drives memory even for
@@ -268,11 +280,29 @@ fn resolved_path(path: &Path) -> Run<PathBuf> {
         env::current_dir().unwrap_or_default().join(path)
     };
     let mut current = PathBuf::from("/");
+    let mut prev_was_symlink = false;
     for component in absolute.components() {
         match component {
-            Component::RootDir => current = PathBuf::from("/"),
-            Component::CurDir => {}
+            Component::RootDir => {
+                current = PathBuf::from("/");
+                prev_was_symlink = false;
+            }
+            Component::CurDir => {
+                prev_was_symlink = false;
+            }
             Component::ParentDir => {
+                // F-161: `walk_dir_chain_pinned` refuses to traverse a
+                // symlinked component (`O_NOFOLLOW`), so a `..` after one
+                // can never be acted on by the pinned walks. Refuse it
+                // here too, instead of letting disjointness resolve it
+                // through the link's target and then failing spuriously
+                // (or disagreeing) at creation time.
+                if prev_was_symlink {
+                    return refused(format!(
+                        "{} contains .. after a symlink component; cannot resolve it safely",
+                        path.display()
+                    ));
+                }
                 // `..` over a component that does not (yet) exist cannot be
                 // collapsed lexically: if it is later planted as a symlink,
                 // the kernel would pop its target's parent instead (F-72).
@@ -297,6 +327,7 @@ fn resolved_path(path: &Path) -> Run<PathBuf> {
             }
             Component::Normal(name) => {
                 current.push(name);
+                prev_was_symlink = false;
                 // A dangling symlink lstats fine but cannot canonicalize;
                 // keeping its lexical name would collapse a following
                 // `..` or child off the link instead of its target's
@@ -309,6 +340,7 @@ fn resolved_path(path: &Path) -> Run<PathBuf> {
                 // is kept lexical, to be created later.
                 match fs::symlink_metadata(&current) {
                     Ok(metadata) => {
+                        prev_was_symlink = metadata.file_type().is_symlink();
                         if metadata.file_type().is_symlink() && fs::canonicalize(&current).is_err() {
                             return refused(format!(
                                 "{} contains a dangling symlink component; cannot resolve it safely",
@@ -1623,6 +1655,12 @@ fn write_new(path: &Path, bytes: &[u8]) -> Run<()> {
             .map_err(io_fail)?;
         let mode = file.metadata().map_err(io_fail)?.permissions().mode();
         if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
+            // F-162: the file was already created; do not leave the
+            // half-created (and possibly loosely-permissioned, e.g. via
+            // ACL masks mode bits do not show) file behind for a later
+            // cleanup that may itself fail. Unlinking through a
+            // `/proc/self/fd` path still names the pinned creation.
+            let _ = fs::remove_file(path);
             return error(format!(
                 "{}: cannot restrict permissions to 0600",
                 path.display()
@@ -2376,7 +2414,22 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 // must fail the fstat below, never block the open (F-74).
                 .custom_flags(O_NOFOLLOW | O_NONBLOCK)
                 .open(segment)
-                .map_err(io_fail)?;
+                .map_err(|error| {
+                    // F-160: preflight opens read-write precisely so
+                    // writability is known before the tree is touched,
+                    // unlike `verify_holds`' read-only open. A segment
+                    // that exists but cannot be opened writable is therefore
+                    // a refusal (exit 1, nothing restored), not a
+                    // could-not-check I/O error (exit 2).
+                    if error.kind() == ErrorKind::PermissionDenied {
+                        Fail::Refused(format!(
+                            "{} is not writable; nothing was restored",
+                            segment.display()
+                        ))
+                    } else {
+                        io_fail(error)
+                    }
+                })?;
             let segment_meta = file.metadata().map_err(io_fail)?;
             if !segment_meta.is_file() {
                 return refused(format!("{} is not a regular file", segment.display()));
@@ -4098,6 +4151,35 @@ mod tests {
         symlink("missing-target", area.0.join("link")).unwrap();
         assert!(matches!(
             resolved_path(&area.0.join("link").join("child")),
+            Err(Fail::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn parent_dir_after_a_symlink_component_is_refused_in_resolved_path() {
+        let area = Scratch::new("symlink-parentdir");
+        let real = area.0.join("real");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, area.0.join("link")).unwrap();
+        assert!(matches!(
+            resolved_path(&area.0.join("link").join("..").join("sibling")),
+            Err(Fail::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_read_only_segment_is_refused_at_preflight() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let area = Scratch::new("readonly-segment");
+        let segment_path = area.write("segment", &segment().0);
+        // Root bypasses mode `0400`; the refusal is only observable unprivileged.
+        if fs::metadata(&segment_path).unwrap().uid() == 0 {
+            return;
+        }
+        fs::set_permissions(&segment_path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(matches!(
+            preflight_segment(&segment_path),
             Err(Fail::Refused(_))
         ));
     }

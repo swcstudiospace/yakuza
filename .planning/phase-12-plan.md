@@ -42,11 +42,14 @@ phase adds exactly three artefacts, in the established proved-core shape
    and the restore decision. This is where correctness lives.
 2. **`//snapshot_tool`** — a Rattle binary in the Rust dialect: the file
    system around the core (walk a tree, mirror it in a store, write files back,
-   append the rollback record to a ledger segment). Proved for memory
-   safety (`proved = True` on its `rattle_test` in its `BUILD.bazel`,
-   whose crate under test is the binary — the established pattern,
-   cf. `ledger_verify`'s `proved = False`, F-147); its tests pin behaviour,
-   as with `ledger_verify`.
+   append the rollback record to a ledger segment). Not proved:
+   `proved = False` on its `rattle_test` in its `BUILD.bazel` (whose
+   crate under test is the binary — the established pattern,
+   cf. `ledger_verify`'s `proved = False`, F-147/F-158); the binary
+   imports unproved `std` and mutates the file system, and nothing
+   evidences the prover accepting that surface, so no memory-safety
+   claim is made for the shell — the proved cores are `//ledger` and
+   `//snapshot`, and its tests pin behaviour, as with `ledger_verify`.
 3. **A CI leg** — `toolchain/test-snapshot.sh` replaying capture,
    mutation, rollback and the refusal corpus against the built tool, in
    the style of `toolchain/test-shim.sh` (Phase 17 unit 17-02's fixture
@@ -203,7 +206,9 @@ that digest order, not the path-text order, is the manifest and `decide`
 order, and both capture and load/rollback rebuild items in it so the
 byte-for-byte mirror comparison (§3.1 below) holds. It refuses if two
 paths digest-collide in the sorted
-list or any single file exceeds the size bound (2^31 bytes — a recorded
+list or any single file exceeds the size bound (the aggregate bound below,
+   2^24 bytes in production, sized for the several whole copies a load
+   and a rollback hold at once — F-159; a recorded
 state is read whole, as `ledger_verify` reads its segment; the bound is
 named here so the refusal is a rule, not a surprise). Both bounds are
 also enforced in the proved core (§2.3: per-file bound in `digest`,
@@ -239,7 +244,12 @@ In order, and each step refuses the whole rollback on failure:
    appends and replayed from `ledger::start()` before anything is
    touched; a segment that does not replay refuses the whole rollback
    here, with the tree untouched — strictly safer than discovering it
-   after the files are restored. A segment changed after preflight is
+   after the files are restored. A segment that exists but is not
+   writable (e.g. mode `0400`) likewise refuses here (exit 1, tree
+   untouched), even though `verify`/`verify_holds` can read it: preflight
+   opens read-write precisely so writability is known before restoring,
+   not discovered as a "restored, not recorded" outcome afterwards
+   (F-160). A segment changed after preflight is
    detected at append time and not appended over.
 3. **Decide**: digest the current tree, run the core's `decide`. A
    refusal here still leaves `<tree>` untouched.
