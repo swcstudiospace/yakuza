@@ -78,10 +78,11 @@ unsafe extern "C" {
     /// `source` or `fstype` (an empty buffer, or a lone NUL) crosses
     /// as an allocated empty string — the dummy source a fresh
     /// mount accepts, since the kernel rejects NULL there — while
-    /// an empty `data` crosses as NULL; `target` must name a path.
-    /// But an empty `fstype` is EINVAL unless `flags` has
-    /// MS_BIND/MS_REMOUNT/MS_MOVE (where the kernel ignores it),
-    /// and an empty `source` is EINVAL under MS_BIND/MS_MOVE.
+    /// an empty `data` buffer crosses as NULL and a lone-NUL `data`
+    /// as ""; `target` must name a path. Empty `source`/`fstype`
+    /// are forwarded as "" unconditionally and the kernel's
+    /// do_mount precedence (MS_REMOUNT, then MS_BIND, then MS_MOVE,
+    /// else fresh) returns its own errno; no shim flag-word guard.
     /// `flags` is otherwise the caller's MS_* word, uninterpreted.
     /// Strings are heap-copied at their exact wire length with no
     /// fixed cap, so an overlong path reaches the kernel and returns
@@ -100,7 +101,11 @@ unsafe extern "C" {
 
     /// Enters the namespace the descriptor names, in the calling
     /// process (16-07). `nstype` 0 lets the descriptor's type decide;
-    /// a value exceeding `INT_MAX` is EINVAL, not truncated.
+    /// a value exceeding `INT_MAX` is EINVAL, not truncated. The
+    /// shim duplicates the descriptor first, pinning the same open
+    /// file description against concurrent close/reuse; the caller
+    /// must still hold exclusive ownership of `fd` up to that
+    /// duplicate (no concurrent close/reuse during the call).
     #[total]
     pub safe fn yakuza_ffi_setns(fd: i32, nstype: u32) -> u32
         ensures { result < 4096 };

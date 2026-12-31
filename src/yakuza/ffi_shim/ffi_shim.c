@@ -417,7 +417,8 @@ uint32_t yakuza_ffi_pidfd_signal(int32_t pidfd, uint32_t signal) {
 // under the same rules: strings cross in the layer's wire form (a
 // NUL-terminated byte string; an empty buffer is NULL for mount
 // data but an allocated "" for mount source/fstype, which the
-// kernel requires non-NULL), every failure is the raw errno, and
+// kernel requires non-NULL, and a lone NUL is "" for data too),
+// every failure is the raw errno, and
 // nothing is retried.
 //
 // Reads the wire length of one string argument: the index of its NUL,
@@ -452,10 +453,11 @@ static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
 // string. Mode 2 is for mount source/fstype: the kernel's
 // copy_mount_string rejects NULL for a fresh mount, while "" is the
 // dummy source it accepts, so an empty buffer there must cross as ""
-// and never as NULL. A lone NUL is EINVAL except in mode 2, where it
-// is the same empty string: the empty buffer is otherwise the
-// canonical form for NULL/empty, so b"\0" must not reach other C
-// calls as "".
+// and never as NULL. A lone NUL is EINVAL only in mode 0; in modes 1
+// and 2 it is the allocated empty string, so the documented wire
+// form b"\0" for an empty data string is accepted like source/
+// fstype (mode 1's empty buffer remains NULL, keeping both forms
+// reachable).
 static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
                          char **out) {
   *out = NULL;
@@ -475,7 +477,7 @@ static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
     return 0;
   }
   size_t n = 0;
-  if (wire_len(bytes, len, &n) != 0 || (n == 0 && empty_mode != 2)) {
+  if (wire_len(bytes, len, &n) != 0 || (n == 0 && empty_mode == 0)) {
     return as_errno(EINVAL);
   }
   if (n >= SIZE_MAX) {
@@ -494,12 +496,15 @@ static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
 // mount(2): attaches the filesystem `source` names (or, with an empty
 // source, the filesystem type alone) at `target`, with the caller's
 // MS_* flag word and the filesystem's own data bytes (an empty data
-// buffer is NULL; otherwise the data is the NUL-terminated string the
-// filesystem expects). An empty source or fstype crosses as "" —
-// never NULL, which the kernel rejects for a fresh mount — but an
-// empty fstype is refused (EINVAL) unless MS_BIND/MS_REMOUNT/MS_MOVE
-// makes the kernel ignore it, and an empty source is refused under
-// MS_BIND/MS_MOVE, where the source path is the operation.
+// buffer is NULL and a lone NUL is ""; otherwise the data is the
+// NUL-terminated string the filesystem expects). An empty source or
+// fstype crosses as "" —
+// never NULL, which the kernel rejects for a fresh mount. Empty
+// source/fstype are forwarded as "" unconditionally: the kernel's
+// do_mount precedence (MS_REMOUNT, then MS_BIND, then MS_MOVE, else
+// a fresh mount) decides whether either is parsed, so a shim-side
+// flag-word guard would diverge on combined flags (e.g.
+// MS_REMOUNT|MS_BIND takes the remount path and ignores source).
 uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
                           const uint8_t *target, size_t target_len,
                           const uint8_t *fstype, size_t fstype_len,
@@ -530,15 +535,6 @@ uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
     free(target_buf);
     free(fstype_buf);
     return err;
-  }
-  if ((fstype_buf[0] == '\0' &&
-       (flags & (MS_BIND | MS_REMOUNT | MS_MOVE)) == 0) ||
-      (source_buf[0] == '\0' && (flags & (MS_BIND | MS_MOVE)) != 0)) {
-    free(source_buf);
-    free(target_buf);
-    free(fstype_buf);
-    free(data_buf);
-    return as_errno(EINVAL);
   }
   uint32_t result = 0;
   if (mount(source_buf, target_buf, fstype_buf, (unsigned long)flags,
@@ -578,17 +574,30 @@ uint32_t yakuza_ffi_umount(const uint8_t *target, size_t target_len,
 // call allows). This is the enter half of the netns lifecycle;
 // entering is a one-way act on the caller's own process, which is
 // why it is a named operation and never folded into a spawn.
+// The descriptor is duplicated first (F_DUPFD_CLOEXEC): the
+// duplicate pins the same open file description, so a concurrent
+// close/reuse of the caller's number after the duplicate cannot
+// redirect setns to an unintended namespace (closing the check-
+// then-syscall TOCTOU a bare fcntl(F_GETFD) pre-check leaves). The
+// duplicate also preserves EBADF-before-EINVAL ordering for an
+// out-of-range nstype. Callers must still not close/reuse `fd`
+// concurrently with this call absent exclusive ownership up to the
+// duplicate.
 uint32_t yakuza_ffi_setns(int32_t fd, uint32_t nstype) {
-  if (fcntl(fd, F_GETFD) < 0) {
+  int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd < 0) {
     return current_errno();
   }
   if (nstype > (uint32_t)INT_MAX) {
+    close(dup_fd);
     return as_errno(EINVAL);
   }
-  if (syscall(SYS_setns, fd, (int)nstype) != 0) {
-    return current_errno();
+  uint32_t result = 0;
+  if (syscall(SYS_setns, dup_fd, (int)nstype) != 0) {
+    result = current_errno();
   }
-  return 0;
+  close(dup_fd);
+  return result;
 }
 
 // The persist half of the netns lifecycle: bind-mounts the namespace

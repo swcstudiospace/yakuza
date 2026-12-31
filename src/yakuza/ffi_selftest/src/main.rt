@@ -452,6 +452,16 @@ fn run() -> u32 {
                 ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
             ),
         );
+        // A lone-NUL data buffer is the wire form of the empty data
+        // string and must reach the kernel as "", not shim EINVAL.
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"\0");
+        cases.check(
+            "mount with a lone-NUL data reaches the kernel as an empty string",
+            matches!(
+                ffi::decode_errno(raw),
+                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
+            ),
+        );
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0garbage", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
         cases.check(
             "mount with bytes after the source NUL is EINVAL before any syscall",
@@ -535,9 +545,13 @@ fn run() -> u32 {
                     })
                     .unwrap_or(false);
                 cases.check("the persisted namespace file is mounted at the target", mounted);
+                // Umount is attempted even when verification failed;
+                // a failed umount/removal is reported, not hidden.
+                let umount_ok = is_success(ffi_shim::yakuza_ffi_umount(&ns_target, 0));
+                cases.check("umount of the persisted namespace file succeeds", umount_ok);
                 cases.check(
-                    "umount of the persisted namespace file succeeds",
-                    is_success(ffi_shim::yakuza_ffi_umount(&ns_target, 0)),
+                    "cleanup of the persisted namespace mount succeeds",
+                    umount_ok && fs::remove_file(&ns_path).is_ok(),
                 );
             }
             ffi::Errno::Access | ffi::Errno::Unknown(1) => {
@@ -568,18 +582,32 @@ fn run() -> u32 {
         let _ = fs::create_dir_all(&dir);
         let mut target = dir.as_os_str().as_encoded_bytes().to_vec();
         target.push(0);
-        // An empty fstype on a fresh mount is refused EINVAL by the
-        // shim before any syscall; only MS_BIND/MS_REMOUNT/MS_MOVE
-        // (kernel-ignored fstype) may carry "". MS_BIND is 4096.
+        // Empty source/fstype cross as "" and the kernel decides:
+        // its precedence is MS_REMOUNT, then MS_BIND, then MS_MOVE,
+        // else fresh mount. MS_BIND is 4096, MS_REMOUNT is 32.
         let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 0, b"");
         cases.check(
-            "mount with an empty fstype on a fresh mount is EINVAL before any syscall",
-            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+            "mount with an empty fstype on a fresh mount reaches the kernel, which refuses it",
+            matches!(
+                ffi::decode_errno(raw),
+                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
+            ),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 4096, b"");
         cases.check(
-            "bind mount with an empty source is EINVAL before any syscall",
-            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+            "bind mount with an empty source reaches the kernel rather than failing EINVAL in the shim",
+            matches!(
+                ffi::decode_errno(raw),
+                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
+            ),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 4096 | 32, b"");
+        cases.check(
+            "combined MS_REMOUNT|MS_BIND with empty source/fstype reaches the kernel remount path",
+            matches!(
+                ffi::decode_errno(raw),
+                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
+            ),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"/yakuza-no-such-source\0", b"/yakuza-no-such-mount\0", b"", 4096, b"");
         cases.check(
@@ -608,9 +636,11 @@ fn run() -> u32 {
         match ffi::decode_errno(raw) {
             ffi::Errno::Success => {
                 cases.check("mount of tmpfs succeeds where the runner is privileged", true);
+                let umount_ok = is_success(ffi_shim::yakuza_ffi_umount(&target, 0));
+                cases.check("umount of the tmpfs mount succeeds", umount_ok);
                 cases.check(
-                    "umount of the tmpfs mount succeeds",
-                    is_success(ffi_shim::yakuza_ffi_umount(&target, 0)),
+                    "cleanup of the tmpfs mount succeeds",
+                    umount_ok && fs::remove_dir(&dir).is_ok(),
                 );
             }
             // EACCES decodes as Access; EPERM (1) has no named case.
@@ -649,9 +679,11 @@ fn run() -> u32 {
         match ffi::decode_errno(raw) {
             ffi::Errno::Success => {
                 cases.check("mount of tmpfs with an empty source succeeds where the runner is privileged", true);
+                let umount_ok = is_success(ffi_shim::yakuza_ffi_umount(&target2, 0));
+                cases.check("umount of the empty-source tmpfs mount succeeds", umount_ok);
                 cases.check(
-                    "umount of the empty-source tmpfs mount succeeds",
-                    is_success(ffi_shim::yakuza_ffi_umount(&target2, 0)),
+                    "cleanup of the empty-source tmpfs mount succeeds",
+                    umount_ok && fs::remove_dir(&dir2).is_ok(),
                 );
             }
             ffi::Errno::Access | ffi::Errno::Unknown(1) => {
