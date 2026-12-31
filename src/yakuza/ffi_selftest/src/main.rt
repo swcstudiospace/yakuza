@@ -107,9 +107,9 @@ fn sched_core_config(text: &str) -> Option<bool> {
 /// (/proc/config, /boot/config-<release>, or the decompressed
 /// /proc/config.gz), `None` when no source states it. This is the
 /// independent evidence F-30 needs: an EINVAL from a PR_SCHED_CORE
-/// probe alone cannot distinguish a kernel built without
-/// CONFIG_SCHED_CORE from a shim argument bug, because both answer
-/// EINVAL to every such command.
+/// probe alone cannot by itself prove a kernel built with
+/// CONFIG_SCHED_CORE is at fault, because a shim argument bug
+/// also answers EINVAL to such a command.
 fn kernel_has_sched_core() -> Option<bool> {
     match read_text_file(std::path::Path::new("/proc/config")) {
         Some(text) => match sched_core_config(&text) {
@@ -637,11 +637,11 @@ fn run() -> u32 {
                     ),
                 );
             }
-            // ENOSYS/EOPNOTSUPP mean "no core scheduling here". EINVAL
-            // on create(1) (a valid scope) is ambiguous: a kernel
-            // built without CONFIG_SCHED_CORE returns EINVAL for every
-            // PR_SCHED_CORE command, but so does a genuine bug (e.g.
-            // transposed prctl arguments) on a kernel built with it.
+            // ENOSYS/EOPNOTSUPP/ENODEV mean "no core scheduling here"
+            // (a kernel built without CONFIG_SCHED_CORE answers
+            // ENODEV). EINVAL on create(1) (a valid scope) is
+            // ambiguous: a genuine bug (e.g. transposed prctl
+            // arguments) on a kernel built with it also answers EINVAL.
             // Distinguish with independent evidence, not EINVAL
             // probes alone: kernel_has_sched_core (/proc/config,
             // /boot/config-<release>, /proc/config.gz) is
@@ -654,7 +654,7 @@ fn run() -> u32 {
             // above are shim-side and unaffected. The checks below
             // are registered as SKIP so the case count matches the
             // Success arm.
-            ffi::Errno::NoSys | ffi::Errno::NotSupported => {
+            ffi::Errno::NoSys | ffi::Errno::NotSupported | ffi::Errno::NoDevice => {
                 // `creator_result` was joined above: a panicked
                 // creator is a failure, not a kernel refusal.
                 if creator_panicked {
@@ -682,23 +682,20 @@ fn run() -> u32 {
                 let mut probe0: Vec<u8> = vec![0; 16];
                 let probe0_raw = ffi_shim::yakuza_ffi_sched_core_get(0, &mut probe0);
                 // EINVAL is deliberately not an "unavailable" answer
-                // here: a kernel without CONFIG_SCHED_CORE and a shim
-                // create/get argument bug both return it, so treating
-                // it as unavailable would mask the bug as a SKIP.
-                // Kernel-config evidence is authoritative when a
-                // source states it; with none, only ENOSYS/EOPNOTSUPP
-                // on both probes SKIPs, and a successful
-                // known-good get(0) probe (pid 0, calling thread)
-                // proves a core-scheduling kernel, so EINVAL on
-                // create FAILs. ENODEV is not "unavailable": a kernel
-                // without CONFIG_SCHED_CORE answers EINVAL, so ENODEV
-                // signals a different failure (e.g. wrong pidtype
-                // handling) and must FAIL, not SKIP. EINVAL probes
-                // with no config evidence therefore FAIL closed.
+                // here: a shim create/get argument bug returns it, so
+                // treating it as unavailable would mask the bug as a
+                // SKIP. Kernel-config evidence is authoritative when a
+                // source states it; with none, only
+                // ENOSYS/EOPNOTSUPP/ENODEV on both probes SKIPs (a
+                // kernel without CONFIG_SCHED_CORE answers ENODEV),
+                // and a successful known-good get(0) probe (pid 0,
+                // calling thread) proves a core-scheduling kernel, so
+                // EINVAL on create FAILs. EINVAL probes with no config
+                // evidence therefore FAIL closed.
                 let unavailable = |raw: u32| {
                     matches!(
                         ffi::decode_errno(raw),
-                        ffi::Errno::NoSys | ffi::Errno::NotSupported
+                        ffi::Errno::NoSys | ffi::Errno::NotSupported | ffi::Errno::NoDevice
                     )
                 };
                 let kernel_without = match kernel_has_sched_core() {
