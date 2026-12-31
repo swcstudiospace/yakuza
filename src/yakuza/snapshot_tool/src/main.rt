@@ -62,12 +62,23 @@ const TOTAL_BOUND: u64 = if cfg!(test) { 1024 } else { 1 << 28 };
 /// would fit under `TOTAL_BOUND`: file count drives memory even for
 /// zero-byte files, and a captured manifest (`48 + n * ENTRY` bytes)
 /// must stay within the bound `load` applies when reading one back.
-/// Directories are not counted: they add no manifest entry and no
-/// per-directory state survives a recursion level (`MAX_DEPTH` bounds
-/// the nesting), so counting them would refuse trees whose manifest
-/// fits the bound (F-97).
+/// Directories are not counted toward this entry bound: they add no
+/// manifest entry, so counting them here would refuse trees whose
+/// manifest fits the bound (F-97). They are bounded separately by
+/// `MAX_DIRS` below (F-63).
 const MAX_ENTRIES: u64 =
     TOTAL_BOUND.saturating_sub(snapshot::HEADER as u64) / snapshot::ENTRY as u64;
+
+/// No walk may record more directories than this. A rollback's
+/// directory-removal pre-pass stores a `PathBuf` per directory (and a
+/// failure's undo list stores them again), so an unbounded planted
+/// forest of empty directories could exhaust memory after blocking
+/// removes had already been applied; counting directories during the
+/// walk refuses beyond this bound before anything is touched (F-63).
+/// In production this is the entry bound; in tests it drops to a
+/// value still above the fd-limit streaming test's directory count,
+/// so the refusal can be exercised without planting millions.
+const MAX_DIRS: u64 = if cfg!(test) { 2048 } else { MAX_ENTRIES };
 
 /// No walk may descend below this depth, bounding recursion and path
 /// memory independently of the byte and entry bounds.
@@ -360,6 +371,34 @@ fn check_real_dir(path: &Path) -> Run<()> {
     }
 }
 
+/// Restores owner bits on a just-created directory whose `0700`
+/// builder mode a restrictive umask masked away (e.g. umask `0777`
+/// creates `0o000`, and the next open would fail `EACCES`), as
+/// `staging_area()` and `write_new()` already do for theirs (F-64).
+/// The path is verified a real directory before any chmod, so a
+/// symlink swapped in after creation is refused, never chmodded
+/// through.
+fn repair_created_dir_mode(path: &Path) -> Run<()> {
+    let stat = fs::symlink_metadata(path).map_err(io_fail)?;
+    if stat.file_type().is_symlink() || !stat.is_dir() {
+        return refused(format!("{} is not a real directory", path.display()));
+    }
+    if stat.permissions().mode() & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(io_fail)?;
+        let stat = fs::symlink_metadata(path).map_err(io_fail)?;
+        if stat.file_type().is_symlink()
+            || !stat.is_dir()
+            || stat.permissions().mode() & 0o700 != 0o700
+        {
+            return error(format!(
+                "{}: cannot restore owner permissions to 0700",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Creates `path` if missing (`0700`, so a newly made parent is not
 /// world-traversable for planting between the check and the use),
 /// refusing a symlink or non-directory there or left behind by a racing
@@ -376,6 +415,10 @@ fn ensure_real_dir(path: &Path) -> Run<()> {
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
             builder.create(path).map_err(io_fail)?;
+            // F-64: repair a umask-masked mode before any traversal
+            // through the new directory, or a `0o000` directory would
+            // brick every retry behind `EACCES` until a manual chmod.
+            repair_created_dir_mode(path)?;
             check_real_dir(path)
         }
         Err(error) => Err(io_fail(error)),
@@ -456,8 +499,13 @@ fn ensure_dir_chain_tracked(base: &Path, dir: &Path, created: &mut Vec<PathBuf>)
                 builder
                     .create(proc_fd_path(&current).join(name))
                     .map_err(io_fail)?;
-                current = open_child(&current, name).map_err(io_fail)?;
+                // Record before repairing/opening (F-64): if the
+                // umask masked the mode to `0o000`, the repair below
+                // or the `open_child` could fail, and undo must still
+                // be able to prune exactly this directory.
                 created.push(cur_path.clone());
+                repair_created_dir_mode(&proc_fd_path(&current).join(name))?;
+                current = open_child(&current, name).map_err(io_fail)?;
             }
             Err(error) if error.raw_os_error() == Some(20) || error.raw_os_error() == Some(40) => {
                 return refused(format!("{} is not a real directory", cur_path.display()));
@@ -614,11 +662,29 @@ fn pinned_parent(tree: &Path, rel: &str) -> Result<(fs::File, String), String> {
     Ok((current, base_name.to_string()))
 }
 
+/// Syncs a pinned parent directory so a rename/removal directly under
+/// it is durable before any ledger record claims it happened (F-62):
+/// `append_segment_record` syncs the segment, so on power loss a
+/// synced record must never outlive the tree change it describes,
+/// especially when tree and segment are on different filesystems.
+/// `EINVAL` (22) on a read-only directory fd means this filesystem
+/// does not sync directories opened that way, which `write_new_pinned`
+/// already tolerates rather than failing the operation after the fact.
+fn sync_pinned_dir(parent: &fs::File) -> Result<(), String> {
+    match parent.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(22) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Renames `staged` onto `tree/rel` through the pinned parent fd.
 fn rename_pinned(staged: &Path, tree: &Path, rel: &str) -> Result<(), String> {
     let (parent, base_name) = pinned_parent(tree, rel)?;
     fs::rename(staged, proc_fd_path(&parent).join(&base_name))
-        .map_err(|error| format!("restoring {rel}: {error}"))
+        .map_err(|error| format!("restoring {rel}: {error}"))?;
+    sync_pinned_dir(&parent)
+        .map_err(|error| format!("syncing the parent of {rel} after renaming onto it: {error}"))
 }
 
 /// Removes `tree/rel` through its pinned parent fd, after verifying the
@@ -641,7 +707,11 @@ fn remove_file_pinned(tree: &Path, rel: &str, allow_missing: bool) -> Result<(),
         }
         Err(error) => return Err(format!("{rel}: {error}")),
     }
-    fs::remove_file(&target).map_err(|error| format!("removing {rel}: {error}"))
+    fs::remove_file(&target).map_err(|error| format!("removing {rel}: {error}"))?;
+    // F-62: sync the pinned parent so the unlink is durable before a
+    // later ledger record can claim the rollback happened.
+    sync_pinned_dir(&parent)
+        .map_err(|error| format!("syncing the parent of {rel} after removing it: {error}"))
 }
 
 /// Reads a regular file named under a pinned directory fd, bounded.
@@ -715,6 +785,16 @@ fn collect_pinned(
                 "{}/{} is not a real directory",
                 real.display(),
                 name
+            ));
+        }
+        // F-63: `out` (and later the undo list) stores a `PathBuf` per
+        // directory, so refuse beyond the directory bound here too —
+        // during this pre-pass, before any directory is removed — in
+        // case the forest was planted or grew after the walk counted.
+        if out.len() as u64 >= MAX_DIRS {
+            return Err(format!(
+                "{} exceeds the directory-count bound",
+                real.display()
             ));
         }
         let child =
@@ -921,8 +1001,10 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_set: &HashSet<String>)
                     }
                 })?;
                 let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-                let (mut total, mut count) = (0u64, 0u64);
-                walk(&dir_fd, &target, "", &mut files, &mut total, &mut count, 0)?;
+                let (mut total, mut count, mut dirs) = (0u64, 0u64, 0u64);
+                walk(
+                    &dir_fd, &target, "", &mut files, &mut total, &mut count, &mut dirs, 0,
+                )?;
                 if files
                     .iter()
                     .all(|(child, _)| remove_set.contains(&format!("{rel}/{child}")))
@@ -994,6 +1076,10 @@ fn remove_empty_dir_tree(
         let (parent_fd, name) = pinned_parent(tree, &rel_string)?;
         fs::remove_dir(proc_fd_path(&parent_fd).join(&name))
             .map_err(|e| format!("{}: {e}", real.display()))?;
+        // F-62: sync the pinned parent so each rmdir is durable before
+        // a later ledger record can claim the rollback happened.
+        sync_pinned_dir(&parent_fd)
+            .map_err(|e| format!("syncing the parent of {} after removing it: {e}", real.display()))?;
         removed_dirs.push(real.clone());
     }
     Ok(())
@@ -1363,6 +1449,7 @@ fn walk(
     out: &mut Vec<(String, Vec<u8>)>,
     total: &mut u64,
     count: &mut u64,
+    dirs: &mut u64,
     depth: usize,
 ) -> Run<()> {
     // Pinned walk: entries are read from the directory fd and every
@@ -1389,6 +1476,13 @@ fn walk(
             return refused(format!("{rel} is a symlink"));
         }
         if kind.is_dir() {
+            // F-63: directories are counted separately from files
+            // (F-97) so a planted forest of empty directories is
+            // refused during the walk, before anything is touched.
+            *dirs += 1;
+            if *dirs > MAX_DIRS {
+                return refused("the tree exceeds the directory-count bound".into());
+            }
             // F-47: refuse at the bound before opening the child, so
             // a deeply nested planted tree holds no fd per level
             // beyond the bound.
@@ -1404,7 +1498,7 @@ fn walk(
                 }
                 Err(error) => return Err(io_fail(error)),
             };
-            walk(&child, &real.join(name), &rel, out, total, count, depth + 1)?;
+            walk(&child, &real.join(name), &rel, out, total, count, dirs, depth + 1)?;
         } else if kind.is_file() {
             // Only files count toward MAX_ENTRIES (F-97): directories
             // add no manifest entry.
@@ -1445,7 +1539,17 @@ fn tree_files(root: &Path) -> Run<Vec<(String, Vec<u8>)>> {
         .open(root)
         .map_err(io_fail)?;
     let mut files = Vec::new();
-    walk(&root_file, root, "", &mut files, &mut 0, &mut 0, 0)?;
+    let mut dir_count = 0u64;
+    walk(
+        &root_file,
+        root,
+        "",
+        &mut files,
+        &mut 0,
+        &mut 0,
+        &mut dir_count,
+        0,
+    )?;
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     Ok(files)
 }
@@ -2312,6 +2416,16 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             return outcome_of(fail);
         }
     }
+    // F-65: acquire the segment lock before loading the store, walking
+    // the tree and deciding, so a concurrent rollback cannot finish in
+    // that window and leave this run applying decisions and undo priors
+    // captured from the pre-concurrent tree. `try_lock` still refuses
+    // promptly while another rollback holds it.
+    let lock = match acquire_segment_lock(segment) {
+        Ok(lock) => lock,
+        Err(fail) => return outcome_of(fail),
+    };
+    let _held = &lock;
     let loaded = match load(store, at) {
         Ok(loaded) => loaded,
         Err(fail) => return outcome_of(fail),
@@ -2339,13 +2453,9 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             None => return Outcome::Refused("the core refused the current list".into()),
         }
     }
-    // Preflight the segment before touching anything: lock it against a
-    // second rollback, replay it, and build the record at its end.
-    let lock = match acquire_segment_lock(segment) {
-        Ok(lock) => lock,
-        Err(fail) => return outcome_of(fail),
-    };
-    let _held = &lock;
+    // Preflight the segment before touching anything: replay it and
+    // build the record at its end. The lock itself was acquired before
+    // load/decide (F-65), so it is already held here.
     let mut sapp = match preflight_segment(segment) {
         Ok(sapp) => sapp,
         Err(fail) => return outcome_of(fail),
@@ -3540,6 +3650,58 @@ mod tests {
         remove_empty_dir_tree(&tree, "a", &mut removed_dirs).unwrap();
         assert_eq!(removed_dirs.len(), 1201);
         assert!(!tree.join("a").exists());
+    }
+
+    #[test]
+    fn too_many_empty_dirs_are_refused_before_anything_is_removed() {
+        // F-63: directories are counted during the walk and again in
+        // the removal pre-pass, so a planted forest beyond the bound
+        // is refused whole — the walk refuses, and the pre-pass
+        // removes nothing.
+        let area = Scratch::new("too-many-empty-dirs");
+        let tree = area.0.join("tree");
+        fs::create_dir_all(tree.join("a")).unwrap();
+        for index in 0..(MAX_DIRS + 8) {
+            fs::create_dir(tree.join(format!("a/s{index}"))).unwrap();
+        }
+        assert!(matches!(tree_files(&tree), Err(Fail::Refused(_))));
+        let mut removed_dirs: Vec<PathBuf> = Vec::new();
+        assert!(remove_empty_dir_tree(&tree, "a", &mut removed_dirs).is_err());
+        assert!(removed_dirs.is_empty());
+        assert!(tree.join("a").is_dir());
+        assert!(tree.join(format!("a/s{}", MAX_DIRS + 7)).is_dir());
+    }
+
+    #[test]
+    fn a_umask_masked_created_dir_mode_is_repaired() {
+        // F-64: a just-created directory whose mode a restrictive
+        // umask masked to `0o000` has its owner bits restored, so
+        // traversal does not fail `EACCES` forever after.
+        use std::os::unix::fs::PermissionsExt as _;
+        let area = Scratch::new("masked-dir-mode");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let masked = tree.join("masked");
+        fs::create_dir(&masked).unwrap();
+        fs::set_permissions(&masked, fs::Permissions::from_mode(0o000)).unwrap();
+        repair_created_dir_mode(&masked).unwrap();
+        assert_eq!(
+            fs::metadata(&masked).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // And a directory created through the tracked chain exists
+        // with owner bits and is recorded for pruning.
+        let mut created: Vec<PathBuf> = Vec::new();
+        ensure_dir_chain_tracked(&tree, &tree.join("new/sub"), &mut created).unwrap();
+        assert_eq!(created.len(), 2);
+        assert_eq!(
+            fs::metadata(tree.join("new/sub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 
     #[test]
