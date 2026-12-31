@@ -1203,6 +1203,7 @@ fn run() -> u32 {
             Ok((create_raw, _, _)) => *create_raw,
             Err(_) => 4095,
         };
+        let create_raw = raw;
         match ffi::decode_errno(raw) {
             ffi::Errno::Success => {
                 let mut cookie: Vec<u8> = vec![0; 16];
@@ -1231,16 +1232,27 @@ fn run() -> u32 {
                     || matches!(smt_active(), Some(false));
                 // A GET the runner itself refuses (EPERM, decoding
                 // as Unknown(1), or EACCES/Access, from a seccomp or
-                // LSM filter) is runner-refusal evidence of the same
-                // kind: a kernel never answers EPERM/EACCES to a
-                // caller-scoped GET with an admitted scope, so the
-                // shape cannot be a shim argument bug in disguise
-                // (a bug answers EINVAL, handled above).
+                // LSM filter) needs the same independent evidence
+                // as the EINVAL shape: without it, a shim that
+                // transposes GET's pid/type words targets another
+                // task (pid 1) and an LSM refusal there would
+                // otherwise mask the scope misdispatch as SKIP.
+                // Likewise a creator GET that read a non-zero
+                // cookie proves a cookie materialised, so a
+                // leader-only refusal must FAIL, not SKIP.
                 let refused_get = matches!(
                     ffi::decode_errno(raw),
                     ffi::Errno::Access | ffi::Errno::Unknown(1)
                 );
-                let no_cookie = (no_cookie_shape && not_applied) || refused_get;
+                let creator_materialised = match &creator_result {
+                    Ok((_, creator_get_raw, creator_cookie)) => {
+                        is_success(*creator_get_raw)
+                            && (0..8).any(|i| creator_cookie[i] != 0)
+                    }
+                    Err(_) => false,
+                };
+                let no_cookie = (no_cookie_shape && not_applied)
+                    || (refused_get && not_applied && !creator_materialised);
                 // Only the wire contract is asserted: the cookie
                 // reads back non-zero in its first 8 bytes (the
                 // kernel's current single-u64 cookie) and the
@@ -1270,7 +1282,7 @@ fn run() -> u32 {
                 {
                     println!(
                         "# sched_core success-arm failure shape: create_raw={} leader_get_raw={} creator_create_raw={} creator_get_raw={} leader_cookie_nonzero={} on_caller={}",
-                        cc_raw, raw, cc_raw, cg_raw,
+                        create_raw, raw, cc_raw, cg_raw,
                         (0..8).any(|i| cookie[i] != 0), on_caller
                     );
                 }
