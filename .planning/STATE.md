@@ -600,3 +600,31 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
   0 failed.
 - Remaining in Phase 16: 16-03 (boundary tests, PR #51 in
   continuation) and 16-06 (open; it is also Gate B for 17-06).
+
+## W4 build: unit 16-03 landed - FFI boundary tests (2026-12-31)
+
+- The ffi crate's proved boundary tests
+  (errno_table_is_complete_and_lossless,
+  exit_and_kvm_structures_refuse_every_malformed_shape) and
+  ffi_selftest's ownership/errno boundary cases: a handle
+  closed twice and used after the close (fresh pidfd per case,
+  the second close's errno captured before any intervening
+  call), the ENOTTY named-error case, the mprotect probe
+  cases and the recv_fds EINVAL case.
+- Reviewed on PR #51 (reviewer 5/5 over 20 rounds; all 25
+  findings dispositioned there, comment 8253084338 - the two
+  blockers and F-28 attached to that branch's own superseded
+  sched_core shim draft, whose CREATE genuinely was
+  transposed; F-9 addressed in the kept content).
+- The content landed via PR #64 (merged bc4168ba5,
+  2026-12-31), a three-way rebuild of PR #51 onto post-16-09
+  main: the shim files are main's unchanged (16-09's landed
+  implementation), and PR #51's sched_core selftest iteration
+  was dropped with its shim. PR #51 itself shows MERGED on
+  GitHub - its commits entered main through PR #64's merge.
+- Evidence on merged main: bazel build
+  //ffi_selftest:ffi_selftest.crate and //ffi:ffi_test green;
+  toolchain/test-under-qemu.sh ffi ffi_test - 8 passed,
+  0 failed (up from 6: the two new proved tests).
+- Phase 16 remaining: 16-06 only (evidence write-back and
+  the downstream freeze; it is also Gate B for 17-06).
