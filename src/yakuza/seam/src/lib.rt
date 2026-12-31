@@ -279,7 +279,10 @@ pub struct Frame {
 
 /// The wire bytes of one frame.
 pub fn encode_frame(kind: u8, method: u16, status: u8, body: &[u8]) -> Vec<u8> {
-    let payload = (body.len() as u32).saturating_add(4);
+    // The length word is the payload length modulo 2^32 by
+    // construction; a body beyond the frame cap is outside the
+    // protocol (parse_frame refuses it) either way.
+    let payload = ((body.len() % 4294967296) as u32).saturating_add(4);
     let mut out = Vec::new();
     out.push((payload / 16777216) as u8);
     out.push(((payload / 65536) % 256) as u8);
@@ -891,10 +894,9 @@ fn frame_round_trip_and_refusals()
     assert!(frame.status == 0);
     assert!(body_u64(&frame.body) == Some(30));
     // Truncations, a lying length and an unknown method all refuse.
-    assert!(parse_frame(&wire[0..5]).is_none());
-    let mut lying = encode_frame(KIND_REQUEST, method_id(Method::Check), 0, &[]);
-    lying[3] = 99;
-    assert!(parse_frame(&lying).is_none());
+    assert!(parse_frame(&[0, 0, 0, 4, 1]).is_none());
+    assert!(parse_frame(&[0, 0, 0, 99, 1, 0, 23, 0]).is_none());
+    assert!(parse_frame(&[255, 255, 255, 255, 1, 0, 23, 0]).is_none());
     let unknown = encode_frame(KIND_REQUEST, 77, 0, &[]);
     assert!(parse_frame(&unknown).is_none());
     let bad_kind = encode_frame(9, method_id(Method::Check), 0, &[]);
