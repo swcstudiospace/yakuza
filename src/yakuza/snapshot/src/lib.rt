@@ -205,7 +205,7 @@ pub fn sorted_unique(items: &[u8]) -> bool {
 
 /// The index of the item with path digest `path` in a sorted list, or `None` if there is none
 /// (or the list is not a whole number of items).
-pub fn find(items: &[u8], path: &[u8; 32]) -> Option<usize> {
+pub fn find(items: &[u8], want: &[u8; 32]) -> Option<usize> {
     if items.len() % ITEM != 0 {
         return None;
     }
@@ -213,7 +213,7 @@ pub fn find(items: &[u8], path: &[u8; 32]) -> Option<usize> {
         let Ok(item) = <[u8; ITEM]>::try_from(chunk) else {
             return None;
         };
-        if path(&item)[..] == path[..] {
+        if path(&item)[..] == want[..] {
             return Some(index);
         }
     }
