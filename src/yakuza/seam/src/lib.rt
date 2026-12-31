@@ -1,0 +1,1038 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! SEAM-PROVED: the proved core of the Phase 17 hypervisor seam
+//! (`.planning/phase-17-plan.md` §4, unit 17-04; the operation set is
+//! `.planning/phase-17-inventory.md` §11.1).
+//!
+//! The Rust `hypervisor` crate stays Rust, hosted in a helper process
+//! the Rattle runtime spawns through the Phase 16 layer. This core is
+//! the stated socket protocol between the two: the full `Hypervisor`
+//! trait method set (plus the two instance-side calls and construction
+//! itself) as numbered methods, a total frame codec, the VM lifecycle
+//! both sides decide by, and the seam's named errors.
+//!
+//! Failure modes are decisions, not accidents (phase-16-plan §2.1's
+//! supervision rule): a helper that is not there is `HelperAbsent`, a
+//! helper that dies mid-lifecycle is `HelperDied`, a malformed frame
+//! is `Malformed`, a method the lifecycle does not admit in the
+//! current state is `WrongState` — and every one of them fails
+//! closed: after `HelperDied` the client admits only `Cleanup`,
+//! `Disconnect` and `Check` until a fresh `Create` succeeds against a
+//! respawned helper.
+//!
+//! The core reads no files, opens no sockets and starts no processes.
+//! Facts it cannot know — the helper's own pid, the canned answers the
+//! stand-in helper serves — arrive as data (`Facts`), as in //shim and
+//! //runtime. Device payloads and the `save_state` record ride as
+//! exact byte spans, the shape the runtime core already keeps for the
+//! hypervisor sub-record: the seam carries them, it does not read
+//! them.
+
+#![targets("x86_64-linux")]
+#![total]
+
+// ---------------------------------------------------------------------
+// The method set (inventory §11.1). Ids are the protocol's own: 1 is
+// construction itself (the factory call — per-hypervisor config rides
+// as the request body, an exact span), 2..=31 are the trait methods in
+// the inventory's order, 32 and 33 are the instance-side calls
+// `virt_container` makes on the concrete side.
+
+/// One seam method.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Method {
+    /// Construction: build the hypervisor instance from its config.
+    Create,
+    /// `prepare_vm`.
+    PrepareVm,
+    /// `start_vm(timeout)`: the timeout rides in the body.
+    StartVm,
+    /// `stop_vm`.
+    StopVm,
+    /// `wait_vm`.
+    WaitVm,
+    /// `pause_vm`.
+    PauseVm,
+    /// `save_vm`.
+    SaveVm,
+    /// `resume_vm`.
+    ResumeVm,
+    /// `resize_vcpu`.
+    ResizeVcpu,
+    /// `resize_memory`.
+    ResizeMemory,
+    /// `add_device`: the `DeviceType` value rides as a byte span.
+    AddDevice,
+    /// `remove_device`.
+    RemoveDevice,
+    /// `update_device`.
+    UpdateDevice,
+    /// `get_agent_socket`.
+    GetAgentSocket,
+    /// `disconnect`.
+    Disconnect,
+    /// `hypervisor_config`.
+    HypervisorConfig,
+    /// `network_queue_limit`.
+    NetworkQueueLimit,
+    /// `get_thread_ids`.
+    GetThreadIds,
+    /// `get_pids`.
+    GetPids,
+    /// `get_vmm_master_tid`.
+    GetVmmMasterTid,
+    /// `get_ns_path`.
+    GetNsPath,
+    /// `cleanup`.
+    Cleanup,
+    /// `check`.
+    Check,
+    /// `get_jailer_root`.
+    GetJailerRoot,
+    /// `save_state`: returns the `HypervisorState` §9 persists.
+    SaveState,
+    /// `capabilities`.
+    Capabilities,
+    /// `get_hypervisor_metrics`.
+    GetHypervisorMetrics,
+    /// `set_capabilities`.
+    SetCapabilities,
+    /// `set_guest_memory_block_size`.
+    SetGuestMemoryBlockSize,
+    /// `guest_memory_block_size`.
+    GuestMemoryBlockSize,
+    /// `get_passfd_listener_addr`.
+    GetPassfdListenerAddr,
+    /// `set_rootless_user` (instance side).
+    SetRootlessUser,
+    /// `tdx_quote_socket_path` (instance side).
+    TdxQuoteSocketPath,
+}
+
+/// The protocol number of one method.
+pub fn method_id(method: Method) -> u16 {
+    match method {
+        Method::Create => 1,
+        Method::PrepareVm => 2,
+        Method::StartVm => 3,
+        Method::StopVm => 4,
+        Method::WaitVm => 5,
+        Method::PauseVm => 6,
+        Method::SaveVm => 7,
+        Method::ResumeVm => 8,
+        Method::ResizeVcpu => 9,
+        Method::ResizeMemory => 10,
+        Method::AddDevice => 11,
+        Method::RemoveDevice => 12,
+        Method::UpdateDevice => 13,
+        Method::GetAgentSocket => 14,
+        Method::Disconnect => 15,
+        Method::HypervisorConfig => 16,
+        Method::NetworkQueueLimit => 17,
+        Method::GetThreadIds => 18,
+        Method::GetPids => 19,
+        Method::GetVmmMasterTid => 20,
+        Method::GetNsPath => 21,
+        Method::Cleanup => 22,
+        Method::Check => 23,
+        Method::GetJailerRoot => 24,
+        Method::SaveState => 25,
+        Method::Capabilities => 26,
+        Method::GetHypervisorMetrics => 27,
+        Method::SetCapabilities => 28,
+        Method::SetGuestMemoryBlockSize => 29,
+        Method::GuestMemoryBlockSize => 30,
+        Method::GetPassfdListenerAddr => 31,
+        Method::SetRootlessUser => 32,
+        Method::TdxQuoteSocketPath => 33,
+    }
+}
+
+/// The method with one protocol number. `None` for a number the
+/// protocol does not name: the frame carrying it is refused
+/// `Malformed` by both sides, never guessed at.
+pub fn method_from_id(id: u16) -> Option<Method> {
+    match id {
+        1 => Some(Method::Create),
+        2 => Some(Method::PrepareVm),
+        3 => Some(Method::StartVm),
+        4 => Some(Method::StopVm),
+        5 => Some(Method::WaitVm),
+        6 => Some(Method::PauseVm),
+        7 => Some(Method::SaveVm),
+        8 => Some(Method::ResumeVm),
+        9 => Some(Method::ResizeVcpu),
+        10 => Some(Method::ResizeMemory),
+        11 => Some(Method::AddDevice),
+        12 => Some(Method::RemoveDevice),
+        13 => Some(Method::UpdateDevice),
+        14 => Some(Method::GetAgentSocket),
+        15 => Some(Method::Disconnect),
+        16 => Some(Method::HypervisorConfig),
+        17 => Some(Method::NetworkQueueLimit),
+        18 => Some(Method::GetThreadIds),
+        19 => Some(Method::GetPids),
+        20 => Some(Method::GetVmmMasterTid),
+        21 => Some(Method::GetNsPath),
+        22 => Some(Method::Cleanup),
+        23 => Some(Method::Check),
+        24 => Some(Method::GetJailerRoot),
+        25 => Some(Method::SaveState),
+        26 => Some(Method::Capabilities),
+        27 => Some(Method::GetHypervisorMetrics),
+        28 => Some(Method::SetCapabilities),
+        29 => Some(Method::SetGuestMemoryBlockSize),
+        30 => Some(Method::GuestMemoryBlockSize),
+        31 => Some(Method::GetPassfdListenerAddr),
+        32 => Some(Method::SetRootlessUser),
+        33 => Some(Method::TdxQuoteSocketPath),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------
+// The seam's named errors and their status numbers (the protocol's
+// own table, frozen by unit 17-07): 0 is success; every refusal
+// crosses as one of these, with its name in the shell's record.
+
+/// One named seam refusal.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Error {
+    /// The VMM itself refused or failed (the helper answered for it).
+    VmmFailure,
+    /// The frame or body was not the protocol's shape.
+    Malformed,
+    /// The method is not admitted in the lifecycle's current state.
+    WrongState,
+    /// The method is named by the protocol but not served here.
+    Unimplemented,
+    /// The helper died (or its socket broke) mid-lifecycle.
+    HelperDied,
+    /// No helper is there to ask.
+    HelperAbsent,
+}
+
+/// The status number of one named error.
+pub fn status_code(error: Error) -> u32
+    ensures { result ≡ specs.status_code error }
+{
+    match error {
+        Error::VmmFailure => 2,
+        Error::Malformed => 3,
+        Error::WrongState => 9,
+        Error::Unimplemented => 12,
+        Error::HelperDied => 13,
+        Error::HelperAbsent => 14,
+    }
+}
+
+/// The named error with one status number. `None` for a number the
+/// table does not name (0 is success, not an error).
+pub fn error_from_status(status: u32) -> Option<Error> {
+    match status {
+        2 => Some(Error::VmmFailure),
+        3 => Some(Error::Malformed),
+        9 => Some(Error::WrongState),
+        12 => Some(Error::Unimplemented),
+        13 => Some(Error::HelperDied),
+        14 => Some(Error::HelperAbsent),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------
+// The frame codec. A frame is a four-byte big-endian payload length
+// then the payload: kind (1 byte: 1 request, 2 response, 3 event),
+// method (2 bytes, big-endian), status (1 byte; 0 in requests), then
+// the body. The payload is capped at the ttrpc maximum the shim
+// already uses, 4 MiB; a larger claim is a refusal, not an
+// allocation.
+
+/// The largest payload a frame may carry.
+pub const MAX_FRAME: u32 = 4194304;
+
+/// Frame kind: a request, runtime to helper.
+pub const KIND_REQUEST: u8 = 1;
+
+/// Frame kind: a response, helper to runtime.
+pub const KIND_RESPONSE: u8 = 2;
+
+/// Frame kind: an event, helper to runtime (the VMM exited).
+pub const KIND_EVENT: u8 = 3;
+
+/// The event method number: the VMM exited; the body is the exit
+/// status as one eight-byte big-endian number.
+pub const METHOD_VMM_EXITED: u16 = 256;
+
+/// One decoded frame.
+#[derive(Clone, Drop)]
+pub struct Frame {
+    /// The frame kind (`KIND_REQUEST`, `KIND_RESPONSE`, `KIND_EVENT`).
+    pub kind: u8,
+    /// The method the frame names (an event carries `METHOD_VMM_EXITED`).
+    pub method: u16,
+    /// The status: 0 in requests and events, a `status_code` in responses.
+    pub status: u8,
+    /// The frame body, an exact span.
+    pub body: Vec<u8>,
+}
+
+/// The wire bytes of one frame.
+pub fn encode_frame(kind: u8, method: u16, status: u8, body: &[u8]) -> Vec<u8> {
+    let payload = (body.len() as u32).saturating_add(4);
+    let mut out = Vec::new();
+    out.push((payload / 16777216) as u8);
+    out.push(((payload / 65536) % 256) as u8);
+    out.push(((payload / 256) % 256) as u8);
+    out.push((payload % 256) as u8);
+    out.push(kind);
+    out.push(((method / 256) % 256) as u8);
+    out.push((method % 256) as u8);
+    out.push(status);
+    out.extend_from_slice(body);
+    out
+}
+
+/// Reads one frame from the wire bytes given. `None` — a refusal the
+/// side that read it answers by closing the connection, never by
+/// trapping — when fewer bytes than a header are given, when the
+/// length claim disagrees with the bytes given, when the claim
+/// exceeds `MAX_FRAME`, when the kind is not one of the three, or
+/// when a request/response names a method the protocol does not.
+pub fn parse_frame(bytes: &[u8]) -> Option<Frame> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let claimed = ((bytes[0] as u32) * 16777216)
+        + ((bytes[1] as u32) * 65536)
+        + ((bytes[2] as u32) * 256)
+        + (bytes[3] as u32);
+    if claimed > MAX_FRAME {
+        return None;
+    }
+    if (claimed as usize).saturating_add(4) != bytes.len() {
+        return None;
+    }
+    let kind = bytes[4];
+    if kind != KIND_REQUEST && kind != KIND_RESPONSE && kind != KIND_EVENT {
+        return None;
+    }
+    let method = ((bytes[5] as u16) * 256) + (bytes[6] as u16);
+    if kind != KIND_EVENT && method_from_id(method).is_none() {
+        return None;
+    }
+    if kind == KIND_EVENT && method != METHOD_VMM_EXITED {
+        return None;
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&bytes[8..]);
+    Some(Frame {
+        kind,
+        method,
+        status: bytes[7],
+        body,
+    })
+}
+
+/// An eight-byte big-endian number as a frame body.
+pub fn u64_body(value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push((value / 72057594037927936) as u8);
+    out.push(((value / 281474976710656) % 256) as u8);
+    out.push(((value / 1099511627776) % 256) as u8);
+    out.push(((value / 4294967296) % 256) as u8);
+    out.push(((value / 16777216) % 256) as u8);
+    out.push(((value / 65536) % 256) as u8);
+    out.push(((value / 256) % 256) as u8);
+    out.push((value % 256) as u8);
+    out
+}
+
+/// The number a frame body carries. `None` unless the body is
+/// exactly eight bytes.
+pub fn body_u64(body: &[u8]) -> Option<u64> {
+    if body.len() != 8 {
+        return None;
+    }
+    Some(
+        ((body[0] as u64) * 72057594037927936)
+            | ((body[1] as u64) * 281474976710656)
+            | ((body[2] as u64) * 1099511627776)
+            | ((body[3] as u64) * 4294967296)
+            | ((body[4] as u64) * 16777216)
+            | ((body[5] as u64) * 65536)
+            | ((body[6] as u64) * 256)
+            | (body[7] as u64),
+    )
+}
+
+// ---------------------------------------------------------------------
+// The lifecycle both sides decide by.
+
+/// Where the VM stands, as the seam sees it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum VmState {
+    /// No instance: before `Create`, after `Cleanup`.
+    Absent,
+    /// Constructed, not yet prepared.
+    Created,
+    /// Prepared, not yet started.
+    Prepared,
+    /// The VMM is running.
+    Running,
+    /// The VMM is paused.
+    Paused,
+    /// The VMM has stopped (or exited); its state may be saved.
+    Stopped,
+    /// The helper died under a live lifecycle; fail closed until
+    /// `Cleanup` and a fresh `Create`.
+    Failed,
+}
+
+/// A read-only method: admitted wherever an instance exists and the
+/// lifecycle has not failed.
+fn is_query(method: Method) -> bool {
+    match method {
+        Method::GetAgentSocket => true,
+        Method::HypervisorConfig => true,
+        Method::NetworkQueueLimit => true,
+        Method::GetThreadIds => true,
+        Method::GetPids => true,
+        Method::GetVmmMasterTid => true,
+        Method::GetNsPath => true,
+        Method::GetJailerRoot => true,
+        Method::Capabilities => true,
+        Method::GetHypervisorMetrics => true,
+        Method::GuestMemoryBlockSize => true,
+        Method::GetPassfdListenerAddr => true,
+        Method::TdxQuoteSocketPath => true,
+        _ => false,
+    }
+}
+
+/// Whether the lifecycle in `state` admits `method`. The one table
+/// both sides decide by, so the client never sends what the helper
+/// would refuse and the helper refuses exactly what the table says.
+pub fn admits(state: VmState, method: Method) -> bool {
+    match method {
+        Method::Create => match state {
+            VmState::Absent => true,
+            VmState::Stopped => true,
+            VmState::Failed => true,
+            _ => false,
+        },
+        Method::PrepareVm => state == VmState::Created,
+        Method::StartVm => state == VmState::Prepared,
+        Method::StopVm => match state {
+            VmState::Running => true,
+            VmState::Paused => true,
+            _ => false,
+        },
+        Method::WaitVm => match state {
+            VmState::Running => true,
+            VmState::Stopped => true,
+            _ => false,
+        },
+        Method::PauseVm => state == VmState::Running,
+        Method::SaveVm => state == VmState::Running,
+        Method::ResumeVm => state == VmState::Paused,
+        Method::ResizeVcpu => match state {
+            VmState::Running => true,
+            VmState::Paused => true,
+            _ => false,
+        },
+        Method::ResizeMemory => match state {
+            VmState::Running => true,
+            VmState::Paused => true,
+            _ => false,
+        },
+        Method::AddDevice => match state {
+            VmState::Prepared => true,
+            VmState::Running => true,
+            VmState::Paused => true,
+            _ => false,
+        },
+        Method::RemoveDevice => match state {
+            VmState::Prepared => true,
+            VmState::Running => true,
+            VmState::Paused => true,
+            _ => false,
+        },
+        Method::UpdateDevice => match state {
+            VmState::Prepared => true,
+            VmState::Running => true,
+            VmState::Paused => true,
+            _ => false,
+        },
+        Method::Disconnect => state != VmState::Absent,
+        Method::Cleanup => state != VmState::Absent,
+        Method::Check => state != VmState::Absent,
+        Method::SaveState => match state {
+            VmState::Prepared => true,
+            VmState::Running => true,
+            VmState::Paused => true,
+            VmState::Stopped => true,
+            _ => false,
+        },
+        Method::SetCapabilities => match state {
+            VmState::Created => true,
+            VmState::Prepared => true,
+            _ => false,
+        },
+        Method::SetGuestMemoryBlockSize => match state {
+            VmState::Created => true,
+            VmState::Prepared => true,
+            _ => false,
+        },
+        Method::SetRootlessUser => match state {
+            VmState::Absent => true,
+            VmState::Created => true,
+            _ => false,
+        },
+        _ => {
+            if is_query(method) {
+                match state {
+                    VmState::Created => true,
+                    VmState::Prepared => true,
+                    VmState::Running => true,
+                    VmState::Paused => true,
+                    VmState::Stopped => true,
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Where an admitted, successful `method` leaves the lifecycle.
+fn advance(state: VmState, method: Method) -> VmState {
+    match method {
+        Method::Create => VmState::Created,
+        Method::PrepareVm => VmState::Prepared,
+        Method::StartVm => VmState::Running,
+        Method::StopVm => VmState::Stopped,
+        Method::PauseVm => VmState::Paused,
+        Method::ResumeVm => VmState::Running,
+        Method::Cleanup => VmState::Absent,
+        _ => state,
+    }
+}
+
+// ---------------------------------------------------------------------
+// The client: the runtime side's decisions.
+
+/// What the client decided about one call.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Decision {
+    /// Send the request frame for the method named.
+    Send(Method),
+    /// Do not send; the call is refused with the error named.
+    Refuse(Error),
+}
+
+/// The runtime side of the seam: where the VM stands, whether a
+/// helper is there, and the one call in flight (the protocol is
+/// serial, as the trait's caller is).
+#[derive(Clone, Copy)]
+pub struct Client {
+    /// Where the VM stands.
+    pub vm: VmState,
+    /// Whether a helper is believed to be there.
+    pub helper_alive: bool,
+    /// The call in flight, if any.
+    pub pending: Option<Method>,
+}
+
+/// A client before any helper is spawned: nothing is admitted until
+/// `client_connected` records the spawn.
+pub fn client_new() -> Client {
+    Client {
+        vm: VmState::Absent,
+        helper_alive: false,
+        pending: None,
+    }
+}
+
+/// Records that the layer's spawn put a helper there (or that a
+/// respawn replaced a dead one). The lifecycle is unchanged: after a
+/// death it stands at `Failed`, and only `Cleanup` then `Create`
+/// move it.
+pub fn client_connected(client: Client) -> Client {
+    Client {
+        vm: client.vm,
+        helper_alive: true,
+        pending: None,
+    }
+}
+
+/// Decides one call. A call is sent only when a helper is there, no
+/// other call is in flight, and the lifecycle admits the method;
+/// every other shape is a named refusal and nothing is sent.
+pub fn client_send(client: Client, method: Method) -> (Client, Decision) {
+    if !client.helper_alive {
+        return (client, Decision::Refuse(Error::HelperAbsent));
+    }
+    if client.pending.is_some() {
+        return (client, Decision::Refuse(Error::WrongState));
+    }
+    if !admits(client.vm, method) {
+        return (client, Decision::Refuse(Error::WrongState));
+    }
+    (
+        Client {
+            vm: client.vm,
+            helper_alive: true,
+            pending: Some(method),
+        },
+        Decision::Send(method),
+    )
+}
+
+/// Records one response. The response must answer the call in
+/// flight: anything else is `Malformed` and the lifecycle fails
+/// closed. A success advances the lifecycle; an error answer leaves
+/// it where it stood (the helper answered for the VMM, and the VM's
+/// state is the helper's to report, unchanged by a refusal).
+pub fn client_respond(
+    client: Client,
+    method: Method,
+    status: u32,
+    _body: &[u8],
+) -> (Client, Option<Error>) {
+    if client.pending != Some(method) {
+        return (
+            Client {
+                vm: VmState::Failed,
+                helper_alive: client.helper_alive,
+                pending: None,
+            },
+            Some(Error::Malformed),
+        );
+    }
+    if status == 0 {
+        (
+            Client {
+                vm: advance(client.vm, method),
+                helper_alive: client.helper_alive,
+                pending: None,
+            },
+            None,
+        )
+    } else {
+        (
+            Client {
+                vm: client.vm,
+                helper_alive: client.helper_alive,
+                pending: None,
+            },
+            Some(match error_from_status(status) {
+                Some(error) => error,
+                None => Error::Malformed,
+            }),
+        )
+    }
+}
+
+/// Records that the transport broke under the client — the helper
+/// died mid-lifecycle, or never answered. The error is `HelperDied`
+/// and the lifecycle fails closed: it stands at `Failed`, from which
+/// the table admits only `Cleanup`, `Disconnect` and `Check` (and,
+/// once a respawn is recorded, `Create`).
+pub fn client_helper_died(client: Client) -> (Client, Error) {
+    (
+        Client {
+            vm: VmState::Failed,
+            helper_alive: false,
+            pending: None,
+        },
+        Error::HelperDied,
+    )
+}
+
+/// Records the VMM-exited event: a running or paused VM stands
+/// `Stopped`; the exit is the shell's to publish through the runtime
+/// core's `report_exit` path, as the shim's stand-in already does.
+pub fn client_vmm_exited(client: Client) -> Client {
+    match client.vm {
+        VmState::Running => Client {
+            vm: VmState::Stopped,
+            helper_alive: client.helper_alive,
+            pending: client.pending,
+        },
+        VmState::Paused => Client {
+            vm: VmState::Stopped,
+            helper_alive: client.helper_alive,
+            pending: client.pending,
+        },
+        _ => client,
+    }
+}
+
+// ---------------------------------------------------------------------
+// The helper: the stand-in hypervisor the structural leg drives. The
+// real helper hosts the Rust `hypervisor` crate behind this same
+// protocol (Phase 19's substitution point); the stand-in answers
+// with the facts it is given, in the protocol's shapes, so the wire
+// and the lifecycle are exercised end to end before that host
+// exists.
+
+/// The facts the helper cannot know from the wire.
+#[derive(Clone, Copy)]
+pub struct Facts {
+    /// The helper process's own pid (what `get_pids` and
+    /// `get_vmm_master_tid` report for the stand-in's VMM).
+    pub vmm_pid: u32,
+    /// The guest memory block size the stand-in was configured with.
+    pub memory_block_size: u64,
+}
+
+/// The helper side of the seam.
+#[derive(Clone, Copy)]
+pub struct Helper {
+    /// Where the VM stands.
+    pub vm: VmState,
+    /// The guest memory block size currently set.
+    pub memory_block_size: u64,
+    /// The capabilities currently set.
+    pub capabilities: u64,
+}
+
+/// A helper with no instance yet.
+pub fn helper_new(facts: Facts) -> Helper {
+    Helper {
+        vm: VmState::Absent,
+        memory_block_size: facts.memory_block_size,
+        capabilities: 0,
+    }
+}
+
+/// Serves one request: the helper's new state and the response
+/// (status, body). A method the table does not admit here is refused
+/// `WrongState`; a body of the wrong shape for its method is refused
+/// `Malformed`; neither moves the lifecycle.
+pub fn helper_serve(
+    helper: Helper,
+    method: Method,
+    body: &[u8],
+    facts: Facts,
+) -> (Helper, u32, Vec<u8>) {
+    if !admits(helper.vm, method) {
+        return (helper, status_code(Error::WrongState), Vec::new());
+    }
+    match method {
+        Method::SetGuestMemoryBlockSize => match body_u64(body) {
+            Some(size) => (
+                Helper {
+                    vm: helper.vm,
+                    memory_block_size: size,
+                    capabilities: helper.capabilities,
+                },
+                0,
+                Vec::new(),
+            ),
+            None => (helper, status_code(Error::Malformed), Vec::new()),
+        },
+        Method::SetCapabilities => match body_u64(body) {
+            Some(caps) => (
+                Helper {
+                    vm: helper.vm,
+                    memory_block_size: helper.memory_block_size,
+                    capabilities: caps,
+                },
+                0,
+                Vec::new(),
+            ),
+            None => (helper, status_code(Error::Malformed), Vec::new()),
+        },
+        Method::GetPids => (
+            advanced(helper, method),
+            0,
+            u64_body(facts.vmm_pid as u64),
+        ),
+        Method::GetVmmMasterTid => (
+            advanced(helper, method),
+            0,
+            u64_body(facts.vmm_pid as u64),
+        ),
+        Method::GetThreadIds => (
+            advanced(helper, method),
+            0,
+            u64_body(facts.vmm_pid as u64),
+        ),
+        Method::GuestMemoryBlockSize => (
+            advanced(helper, method),
+            0,
+            u64_body(helper.memory_block_size),
+        ),
+        Method::Capabilities => (
+            advanced(helper, method),
+            0,
+            u64_body(helper.capabilities),
+        ),
+        Method::GetAgentSocket => {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"agent.sock");
+            (advanced(helper, method), 0, out)
+        }
+        Method::GetNsPath => {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"/var/run/netns/kata");
+            (advanced(helper, method), 0, out)
+        }
+        Method::GetJailerRoot => {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"/run/kata/jailer");
+            (advanced(helper, method), 0, out)
+        }
+        Method::GetPassfdListenerAddr => {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"passfd.sock");
+            (advanced(helper, method), 0, out)
+        }
+        Method::TdxQuoteSocketPath => {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"tdx-quote.sock");
+            (advanced(helper, method), 0, out)
+        }
+        Method::HypervisorConfig => {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"hypervisor=qemu-standin");
+            (advanced(helper, method), 0, out)
+        }
+        Method::SaveState => {
+            // The persisted sub-record, as one span: the lifecycle
+            // byte the runtime core carries untouched (§9).
+            let mut out = Vec::new();
+            out.push(state_byte(helper.vm));
+            (advanced(helper, method), 0, out)
+        }
+        _ => (advanced(helper, method), 0, Vec::new()),
+    }
+}
+
+/// The helper after one admitted, successful method.
+fn advanced(helper: Helper, method: Method) -> Helper {
+    Helper {
+        vm: advance(helper.vm, method),
+        memory_block_size: helper.memory_block_size,
+        capabilities: helper.capabilities,
+    }
+}
+
+/// One lifecycle state as one byte, for the `save_state` span.
+fn state_byte(state: VmState) -> u8 {
+    match state {
+        VmState::Absent => 0,
+        VmState::Created => 1,
+        VmState::Prepared => 2,
+        VmState::Running => 3,
+        VmState::Paused => 4,
+        VmState::Stopped => 5,
+        VmState::Failed => 6,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Tests: the lifecycle, the codec and the failure modes, in the
+// crate's own terms. The recorded conversation against the built
+// helper is the structural leg in CI (toolchain/test-seam.sh).
+
+#[test]
+fn method_ids_round_trip()
+    panics_only_if { ⊤ }
+{
+    assert!(method_from_id(method_id(Method::Create)) == Some(Method::Create));
+    assert!(method_from_id(method_id(Method::PrepareVm)) == Some(Method::PrepareVm));
+    assert!(method_from_id(method_id(Method::StartVm)) == Some(Method::StartVm));
+    assert!(method_from_id(method_id(Method::StopVm)) == Some(Method::StopVm));
+    assert!(method_from_id(method_id(Method::WaitVm)) == Some(Method::WaitVm));
+    assert!(method_from_id(method_id(Method::PauseVm)) == Some(Method::PauseVm));
+    assert!(method_from_id(method_id(Method::SaveVm)) == Some(Method::SaveVm));
+    assert!(method_from_id(method_id(Method::ResumeVm)) == Some(Method::ResumeVm));
+    assert!(method_from_id(method_id(Method::ResizeVcpu)) == Some(Method::ResizeVcpu));
+    assert!(method_from_id(method_id(Method::ResizeMemory)) == Some(Method::ResizeMemory));
+    assert!(method_from_id(method_id(Method::AddDevice)) == Some(Method::AddDevice));
+    assert!(method_from_id(method_id(Method::RemoveDevice)) == Some(Method::RemoveDevice));
+    assert!(method_from_id(method_id(Method::UpdateDevice)) == Some(Method::UpdateDevice));
+    assert!(method_from_id(method_id(Method::GetAgentSocket)) == Some(Method::GetAgentSocket));
+    assert!(method_from_id(method_id(Method::Disconnect)) == Some(Method::Disconnect));
+    assert!(method_from_id(method_id(Method::HypervisorConfig)) == Some(Method::HypervisorConfig));
+    assert!(method_from_id(method_id(Method::NetworkQueueLimit)) == Some(Method::NetworkQueueLimit));
+    assert!(method_from_id(method_id(Method::GetThreadIds)) == Some(Method::GetThreadIds));
+    assert!(method_from_id(method_id(Method::GetPids)) == Some(Method::GetPids));
+    assert!(method_from_id(method_id(Method::GetVmmMasterTid)) == Some(Method::GetVmmMasterTid));
+    assert!(method_from_id(method_id(Method::GetNsPath)) == Some(Method::GetNsPath));
+    assert!(method_from_id(method_id(Method::Cleanup)) == Some(Method::Cleanup));
+    assert!(method_from_id(method_id(Method::Check)) == Some(Method::Check));
+    assert!(method_from_id(method_id(Method::GetJailerRoot)) == Some(Method::GetJailerRoot));
+    assert!(method_from_id(method_id(Method::SaveState)) == Some(Method::SaveState));
+    assert!(method_from_id(method_id(Method::Capabilities)) == Some(Method::Capabilities));
+    assert!(method_from_id(method_id(Method::GetHypervisorMetrics)) == Some(Method::GetHypervisorMetrics));
+    assert!(method_from_id(method_id(Method::SetCapabilities)) == Some(Method::SetCapabilities));
+    assert!(method_from_id(method_id(Method::SetGuestMemoryBlockSize)) == Some(Method::SetGuestMemoryBlockSize));
+    assert!(method_from_id(method_id(Method::GuestMemoryBlockSize)) == Some(Method::GuestMemoryBlockSize));
+    assert!(method_from_id(method_id(Method::GetPassfdListenerAddr)) == Some(Method::GetPassfdListenerAddr));
+    assert!(method_from_id(method_id(Method::SetRootlessUser)) == Some(Method::SetRootlessUser));
+    assert!(method_from_id(method_id(Method::TdxQuoteSocketPath)) == Some(Method::TdxQuoteSocketPath));
+    assert!(method_from_id(0).is_none());
+    assert!(method_from_id(34).is_none());
+}
+
+#[test]
+fn frame_round_trip_and_refusals()
+    panics_only_if { ⊤ }
+{
+    let wire = encode_frame(KIND_REQUEST, method_id(Method::StartVm), 0, &u64_body(30));
+    let frame = parse_frame(&wire).unwrap();
+    assert!(frame.kind == KIND_REQUEST);
+    assert!(frame.method == method_id(Method::StartVm));
+    assert!(frame.status == 0);
+    assert!(body_u64(&frame.body) == Some(30));
+    // Truncations, a lying length and an unknown method all refuse.
+    assert!(parse_frame(&wire[0..5]).is_none());
+    let mut lying = encode_frame(KIND_REQUEST, method_id(Method::Check), 0, &[]);
+    lying[3] = 99;
+    assert!(parse_frame(&lying).is_none());
+    let unknown = encode_frame(KIND_REQUEST, 77, 0, &[]);
+    assert!(parse_frame(&unknown).is_none());
+    let bad_kind = encode_frame(9, method_id(Method::Check), 0, &[]);
+    assert!(parse_frame(&bad_kind).is_none());
+    // The event frame carries its own method number.
+    let event = encode_frame(KIND_EVENT, METHOD_VMM_EXITED, 0, &u64_body(137));
+    let parsed = parse_frame(&event).unwrap();
+    assert!(parsed.kind == KIND_EVENT && body_u64(&parsed.body) == Some(137));
+}
+
+#[test]
+fn lifecycle_and_the_named_refusals()
+    panics_only_if { ⊤ }
+{
+    // No helper: everything refuses HelperAbsent.
+    let client = client_new();
+    let (client, decision) = client_send(client, Method::Create);
+    assert!(decision == Decision::Refuse(Error::HelperAbsent));
+    // Connected: the lifecycle walks in order.
+    let client = client_connected(client);
+    let (client, decision) = client_send(client, Method::PrepareVm);
+    assert!(decision == Decision::Refuse(Error::WrongState));
+    let (client, decision) = client_send(client, Method::Create);
+    assert!(decision == Decision::Send(Method::Create));
+    // One call in flight: a second refuses.
+    let (client, decision) = client_send(client, Method::Check);
+    assert!(decision == Decision::Refuse(Error::WrongState));
+    let (client, error) = client_respond(client, Method::Create, 0, &[]);
+    assert!(error.is_none() && client.vm == VmState::Created);
+    let (client, decision) = client_send(client, Method::StartVm);
+    assert!(decision == Decision::Refuse(Error::WrongState));
+    let (client, decision) = client_send(client, Method::PrepareVm);
+    assert!(decision == Decision::Send(Method::PrepareVm));
+    let (client, error) = client_respond(client, Method::PrepareVm, 0, &[]);
+    assert!(error.is_none() && client.vm == VmState::Prepared);
+    let (client, decision) = client_send(client, Method::StartVm);
+    assert!(decision == Decision::Send(Method::StartVm));
+    let (client, error) = client_respond(client, Method::StartVm, 0, &[]);
+    assert!(error.is_none() && client.vm == VmState::Running);
+    let (client, decision) = client_send(client, Method::PauseVm);
+    assert!(decision == Decision::Send(Method::PauseVm));
+    let (client, error) = client_respond(client, Method::PauseVm, 0, &[]);
+    assert!(error.is_none() && client.vm == VmState::Paused);
+    let (client, decision) = client_send(client, Method::ResumeVm);
+    assert!(decision == Decision::Send(Method::ResumeVm));
+    let (client, error) = client_respond(client, Method::ResumeVm, 0, &[]);
+    assert!(error.is_none() && client.vm == VmState::Running);
+    let (client, decision) = client_send(client, Method::StopVm);
+    assert!(decision == Decision::Send(Method::StopVm));
+    let (client, error) = client_respond(client, Method::StopVm, 0, &[]);
+    assert!(error.is_none() && client.vm == VmState::Stopped);
+    let (client, decision) = client_send(client, Method::Cleanup);
+    assert!(decision == Decision::Send(Method::Cleanup));
+    let (client, error) = client_respond(client, Method::Cleanup, 0, &[]);
+    assert!(error.is_none() && client.vm == VmState::Absent);
+}
+
+#[test]
+fn helper_dies_mid_lifecycle_and_fails_closed()
+    panics_only_if { ⊤ }
+{
+    let client = client_connected(client_new());
+    let (client, decision) = client_send(client, Method::Create);
+    assert!(decision == Decision::Send(Method::Create));
+    let (client, error) = client_respond(client, Method::Create, 0, &[]);
+    assert!(error.is_none());
+    let (client, decision) = client_send(client, Method::PrepareVm);
+    assert!(decision == Decision::Send(Method::PrepareVm));
+    // The transport breaks with PrepareVm in flight.
+    let (client, error) = client_helper_died(client);
+    assert!(error == Error::HelperDied);
+    assert!(client.vm == VmState::Failed && !client.helper_alive);
+    // Nothing sends while the helper is gone.
+    let (client, decision) = client_send(client, Method::Cleanup);
+    assert!(decision == Decision::Refuse(Error::HelperAbsent));
+    // A respawn is recorded; from Failed only the closing calls and
+    // a fresh Create are admitted — StartVm is not.
+    let client = client_connected(client);
+    let (client, decision) = client_send(client, Method::StartVm);
+    assert!(decision == Decision::Refuse(Error::WrongState));
+    let (client, decision) = client_send(client, Method::Cleanup);
+    assert!(decision == Decision::Send(Method::Cleanup));
+    let (client, error) = client_respond(client, Method::Cleanup, 0, &[]);
+    assert!(error.is_none() && client.vm == VmState::Absent);
+    let (client, decision) = client_send(client, Method::Create);
+    assert!(decision == Decision::Send(Method::Create));
+    let (_client, error) = client_respond(client, Method::Create, 0, &[]);
+    assert!(error.is_none());
+}
+
+#[test]
+fn helper_serves_the_lifecycle()
+    panics_only_if { ⊤ }
+{
+    let facts = Facts {
+        vmm_pid: 4242,
+        memory_block_size: 134217728,
+    };
+    let helper = helper_new(facts);
+    // StartVm before Create refuses WrongState and moves nothing.
+    let (helper, status, _body) = helper_serve(helper, Method::StartVm, &u64_body(30), facts);
+    assert!(status == status_code(Error::WrongState) && helper.vm == VmState::Absent);
+    let (helper, status, _body) = helper_serve(helper, Method::Create, b"config-span", facts);
+    assert!(status == 0 && helper.vm == VmState::Created);
+    let (helper, status, body) = helper_serve(helper, Method::SetGuestMemoryBlockSize, &u64_body(268435456), facts);
+    assert!(status == 0 && body.is_empty());
+    let (helper, status, body) = helper_serve(helper, Method::GuestMemoryBlockSize, &[], facts);
+    assert!(status == 0 && body_u64(&body) == Some(268435456));
+    // A short body for a sized setter refuses Malformed.
+    let (helper, status, _body) = helper_serve(helper, Method::SetCapabilities, &[1, 2], facts);
+    assert!(status == status_code(Error::Malformed));
+    let (helper, status, _body) = helper_serve(helper, Method::PrepareVm, &[], facts);
+    assert!(status == 0 && helper.vm == VmState::Prepared);
+    let (helper, status, _body) = helper_serve(helper, Method::StartVm, &u64_body(30), facts);
+    assert!(status == 0 && helper.vm == VmState::Running);
+    let (helper, status, body) = helper_serve(helper, Method::GetPids, &[], facts);
+    assert!(status == 0 && body_u64(&body) == Some(4242));
+    let (helper, status, body) = helper_serve(helper, Method::SaveState, &[], facts);
+    assert!(status == 0 && body.len() == 1 && body[0] == 3);
+    let (helper, status, _body) = helper_serve(helper, Method::StopVm, &[], facts);
+    assert!(status == 0 && helper.vm == VmState::Stopped);
+    let (helper, status, _body) = helper_serve(helper, Method::Cleanup, &[], facts);
+    assert!(status == 0 && helper.vm == VmState::Absent);
+}
+
+#[test]
+fn mismatched_response_is_malformed_and_fails_closed()
+    panics_only_if { ⊤ }
+{
+    let client = client_connected(client_new());
+    let (client, decision) = client_send(client, Method::Create);
+    assert!(decision == Decision::Send(Method::Create));
+    let (client, error) = client_respond(client, Method::StopVm, 0, &[]);
+    assert!(error == Some(Error::Malformed) && client.vm == VmState::Failed);
+    // An error answer leaves the lifecycle where it stood.
+    let client = client_connected(client_new());
+    let (client, decision) = client_send(client, Method::Create);
+    assert!(decision == Decision::Send(Method::Create));
+    let (client, error) = client_respond(client, Method::Create, status_code(Error::VmmFailure), &[]);
+    assert!(error == Some(Error::VmmFailure) && client.vm == VmState::Absent);
+}
