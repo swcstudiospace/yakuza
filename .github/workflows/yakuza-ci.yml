@@ -143,6 +143,20 @@ jobs:
           path: ${{ runner.temp }}/shimd/containerd-shim-kata-v2
           if-no-files-found: error
           retention-days: 7
+
+      # Phase 12 (unit 12-04): the snapshot tool and ledger_verify, for
+      # the structural snapshot leg below.
+      - run: |
+          install -D -m0755 bazel-bin/snapshot_tool/snapshot_tool "$RUNNER_TEMP/snapshot/snapshot_tool"
+          install -D -m0755 bazel-bin/ledger_verify/ledger_verify "$RUNNER_TEMP/snapshot/ledger_verify"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: yakuza-snapshot-x86_64
+          path: |
+            ${{ runner.temp }}/snapshot/snapshot_tool
+            ${{ runner.temp }}/snapshot/ledger_verify
+          if-no-files-found: error
+          retention-days: 7
       # Phase 17 (unit 17-04): the seam helper and its structural
       # client, for the seam fixture leg below.
       - run: |
@@ -470,10 +484,38 @@ jobs:
       - name: Dry-run the baseline suite
         run: bash tests/baseline/baseline_suite.sh --dry-run
 
+  # Phase 12 (unit 12-04): capture, mutation, rollback and the refusal
+  # corpus, replayed against the built snapshot tool -- the phase's
+  # success criterion evidenced end to end (phase-12-plan section 5):
+  # the rolled-back tree byte-identical by digest list, the segment
+  # replaying through ledger_verify to a checkpoint one record longer
+  # whose last record carries method 0x1201, and every section-4
+  # refusal firing with the tree untouched.
+  snapshot-structural:
+    name: Snapshot and rollback (structural)
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-snapshot-x86_64
+          path: ${{ runner.temp }}/snapshot
+      - name: Replay capture, rollback and the refusals against the built tool
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/snapshot/snapshot_tool" "$RUNNER_TEMP/snapshot/ledger_verify"
+          src/yakuza/toolchain/test-snapshot.sh "$RUNNER_TEMP/snapshot/snapshot_tool" "$RUNNER_TEMP/snapshot/ledger_verify"
+
   gate:
     name: Yakuza CI
     needs:
-      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural, shim-structural, seam-structural, e2e-structural]
+      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural, shim-structural, seam-structural, e2e-structural, snapshot-structural]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -497,6 +539,7 @@ jobs:
           SHIM: ${{ needs.shim-structural.result }}
           SEAM: ${{ needs.seam-structural.result }}
           E2E: ${{ needs.e2e-structural.result }}
+          SNAPSHOT: ${{ needs.snapshot-structural.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -520,6 +563,7 @@ jobs:
             [[ "$SHIM" == success ]] || fail "The Phase 17 shim protocol fixtures did not pass: $SHIM"
             [[ "$SEAM" == success ]] || fail "The Phase 17 hypervisor seam fixtures did not pass: $SEAM"
             [[ "$E2E" == success ]] || fail "The Phase 17 structural end-to-end did not pass: $E2E"
+            [[ "$SNAPSHOT" == success ]] || fail "The Phase 12 snapshot structural leg did not pass: $SNAPSHOT"
             exit 0
           fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.

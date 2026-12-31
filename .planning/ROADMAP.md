@@ -28,7 +28,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 - [ ] **Phase 9: Two-chain anchoring**
 - [ ] **Phase 10: Deploy admission and revocation**
 - [ ] **Phase 11: Threshold secret release**
-- [ ] **Phase 12: Snapshot and rollback**
+- [x] **Phase 12: Snapshot and rollback**
 - [ ] **Phase 13: Attestation verification**
 - [ ] **Phase 14: Confidential guest**
 - [ ] **Phase 15: Verifier quorum**
