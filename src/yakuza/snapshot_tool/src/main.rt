@@ -831,10 +831,10 @@ fn collect_pinned(
     out: &mut Vec<PathBuf>,
     depth: usize,
 ) -> Result<(), String> {
-    // `remove_empty_dir_tree` enters at depth 0 for a target one level
-    // below the tree root, so depth here is one less than `walk`'s for
-    // the same directory: refusing at `depth >= MAX_DEPTH` keeps the
-    // removals to the same MAX_DEPTH levels `walk` would record (F-21).
+    // F-116: the caller enters at `components(rel) - 1`, so depth here
+    // is one less than `walk`'s for the same directory whatever the
+    // target's depth: refusing at `depth >= MAX_DEPTH` keeps removals
+    // to the same MAX_DEPTH levels `walk` would record (F-21/F-116).
     if depth >= MAX_DEPTH {
         return Err(format!("{} exceeds the depth bound", real.display()));
     }
@@ -1129,7 +1129,8 @@ fn remove_empty_dir_tree(
         .open(proc_fd_path(&parent).join(&base_name))
         .map_err(|e| format!("{}: {e}", tree.join(rel).display()))?;
     let mut dirs: Vec<PathBuf> = Vec::new();
-    collect_pinned(&root, &tree.join(rel), &mut dirs, 0)?;
+    let initial_depth = rel.split('/').count().saturating_sub(1);
+    collect_pinned(&root, &tree.join(rel), &mut dirs, initial_depth)?;
     dirs.push(tree.join(rel));
     for real in &dirs {
         let rel_path = real.strip_prefix(tree).map_err(|e| e.to_string())?;
@@ -1330,8 +1331,14 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
 /// downgrade the target to the staged file's `0600` (losing the
 /// executable bit or group read). A missing target has no mode to copy —
 /// snapshot items store none — and keeps `0600`.
-fn apply_existing_mode(staged: &Path, target: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(target) {
+fn apply_existing_mode(staged: &Path, tree: &Path, rel: &str) -> Result<(), String> {
+    // F-114: read the mode through the pinned parent chain, never by
+    // the target path (whose parent components a swap could redirect
+    // outside the tree between revalidation and this read).
+    let target = tree.join(rel);
+    let (parent, base_name) = pinned_parent(tree, rel)?;
+    let pinned = proc_fd_path(&parent).join(&base_name);
+    match fs::symlink_metadata(&pinned) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
             // Mask to 0o777 dropping setuid/setgid/sticky (F-118), then
             // strip group/world-writable (0o022): restoring onto an
@@ -1396,10 +1403,14 @@ fn restore_bytes_with_area(
     let slot = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
     let staged = area.staged_path(&format!("undo-{slot}"));
     write_new(&staged, bytes).map_err(fail_text)?;
+    // F-115: `write_new` skips the parent sync for proc-fd paths, so
+    // sync the staging directory pinned before the rename can claim it.
+    sync_pinned_dir(&area.handle)
+        .map_err(|error| format!("syncing the staging directory: {error}"))?;
     if let Err(fail) = revalidate_target(tree, &target, true) {
         return Err(fail_text(fail));
     }
-    apply_existing_mode(&staged, &target)?;
+    apply_existing_mode(&staged, tree, rel)?;
     rename_pinned(&staged, tree, rel)
 }
 
@@ -1902,8 +1913,12 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     // serializes captures, so this check still sees any manifest a
     // concurrent winner wrote while this run waited.
     ensure_dir_path(store)?;
-    if fs::symlink_metadata(store.join("manifest")).is_ok() {
-        return refused("the store already holds a snapshot");
+    // F-111: only NotFound means "no manifest yet"; EACCES/ENOTDIR etc.
+    // must not fall through and be treated as an absent manifest.
+    match fs::symlink_metadata(store.join("manifest")) {
+        Ok(_) => return refused("the store already holds a snapshot"),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(io_fail(error)),
     }
     let records = recorded(tree_files(tree)?)?;
     let manifest = manifest(at, &records)?;
@@ -2078,13 +2093,13 @@ struct SegmentAppend {
 /// segment (superseded caller-supplied state, or a different ledger)
 /// does not (F-73).
 fn checkpoint_on_segment(bytes: &[u8], at: &ledger::Checkpoint) -> bool {
-    let mut current = ledger::start();
-    if current.count == at.count && current.head == at.head {
-        return true;
-    }
+    // F-113: validate the whole segment first; a match at the start
+    // or a prefix must not mask a truncated/non-replaying tail.
     if bytes.len() % ledger::RECORD != 0 {
         return false;
     }
+    let mut current = ledger::start();
+    let mut found = current.count == at.count && current.head == at.head;
     for chunk in bytes.chunks_exact(ledger::RECORD) {
         let Ok(record) = <[u8; ledger::RECORD]>::try_from(chunk) else {
             return false;
@@ -2094,10 +2109,10 @@ fn checkpoint_on_segment(bytes: &[u8], at: &ledger::Checkpoint) -> bool {
         };
         current = next;
         if current.count == at.count && current.head == at.head {
-            return true;
+            found = true;
         }
     }
-    false
+    found
 }
 
 fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
@@ -2791,8 +2806,11 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         let failure = match target.parent() {
             Some(parent) => ensure_dir_chain_tracked(tree, parent, &mut created_dirs)
                 .and_then(|()| write_new(staged, &record.bytes))
-                .map_err(fail_text),
-            None => write_new(staged, &record.bytes).map_err(fail_text),
+                .map_err(fail_text)
+                .and_then(|()| sync_pinned_dir(&staging.handle)),
+            None => write_new(staged, &record.bytes)
+                .map_err(fail_text)
+                .and_then(|()| sync_pinned_dir(&staging.handle)),
         };
         if let Err(message) = failure {
             for path in &staged_paths {
@@ -2832,7 +2850,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         let staged = staged_paths[slot].clone();
         let failure = revalidate_target(tree, &target, true)
             .map_err(fail_text)
-            .and_then(|()| apply_existing_mode(&staged, &target))
+            .and_then(|()| apply_existing_mode(&staged, tree, &record.rel))
             .and_then(|()| rename_pinned(&staged, tree, &record.rel));
         if let Err(message) = failure {
             let _ = fs::remove_file(&staged);
@@ -2921,7 +2939,27 @@ fn fail_out(fail: Fail) -> ! {
 /// cooperating rollback appending between the on-segment check and the
 /// load cannot swap the chain this verdict was computed against.
 fn verify_holds(store: &Path, segment: &Path, at: &ledger::Checkpoint) -> Run<String> {
-    check_disjoint(store, "store", segment, "segment")?;
+    // F-112: as in rollback, the segment lock created beside the
+    // segment (and the store lock) must be disjoint from store and
+    // segment, or verify would create a lock file inside the store
+    // while claiming to be read-only.
+    let store_lock = beside_lock_path(store)?;
+    let segment_lock = beside_lock_path(segment)?;
+    for (first, first_name, second, second_name) in [
+        (store, "store", segment, "segment"),
+        (store, "store", segment_lock.as_path(), "segment lock"),
+        (segment, "segment", segment_lock.as_path(), "segment lock"),
+        (store, "store", store_lock.as_path(), "store lock"),
+        (segment, "segment", store_lock.as_path(), "store lock"),
+        (
+            segment_lock.as_path(),
+            "segment lock",
+            store_lock.as_path(),
+            "store lock",
+        ),
+    ] {
+        check_disjoint(first, first_name, second, second_name)?;
+    }
     let _held = acquire_segment_lock(segment)?;
     let bytes = read_regular(segment)?;
     if !checkpoint_on_segment(&bytes, at) {
@@ -3926,13 +3964,13 @@ mod tests {
         let target = area.write("target", b"x");
         let staged = area.write("staged", b"y");
         fs::set_permissions(&target, fs::Permissions::from_mode(0o666)).unwrap();
-        apply_existing_mode(&staged, &target).unwrap();
+        apply_existing_mode(&staged, &area.0, "target").unwrap();
         assert_eq!(
             fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
             0o644
         );
         fs::set_permissions(&target, fs::Permissions::from_mode(0o777)).unwrap();
-        apply_existing_mode(&staged, &target).unwrap();
+        apply_existing_mode(&staged, &area.0, "target").unwrap();
         assert_eq!(
             fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
             0o755
@@ -3949,6 +3987,15 @@ mod tests {
         let record = ledger::write(&at, 7, 1).unwrap();
         let later = ledger::advance(&at, &record).unwrap();
         assert!(!checkpoint_on_segment(&bytes, &later));
+        // F-113: a truncated or non-replaying tail must not pass on a
+        // start/prefix match.
+        let mut truncated = bytes.clone();
+        truncated.push(0);
+        assert!(!checkpoint_on_segment(&truncated, &ledger::start()));
+        assert!(!checkpoint_on_segment(&vec![0xff; ledger::RECORD], &ledger::start()));
+        let mut trailing = bytes.clone();
+        trailing.extend_from_slice(&[0xff; ledger::RECORD]);
+        assert!(!checkpoint_on_segment(&trailing, &at));
     }
 
     #[test]
@@ -3964,7 +4011,7 @@ mod tests {
         fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
         let staged = area.0.join("staged-link");
         symlink(&victim, &staged).unwrap();
-        assert!(apply_existing_mode(&staged, &target).is_err());
+        assert!(apply_existing_mode(&staged, &area.0, "target").is_err());
         assert_eq!(
             fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
             0o600
@@ -4008,6 +4055,16 @@ mod tests {
             verify_holds(&store, &store, &at),
             Err(Fail::Refused(_))
         ));
+        // F-112: a store at the segment lock's path is refused before
+        // any lock file is created inside it.
+        let lock_store = area.0.join("seg2.snapshot-lock");
+        fs::create_dir(&lock_store).unwrap();
+        let seg2 = area.write("seg2", &bytes);
+        assert!(matches!(
+            verify_holds(&lock_store, &seg2, &at),
+            Err(Fail::Refused(_))
+        ));
+        assert_eq!(fs::read_dir(&lock_store).unwrap().count(), 0);
     }
 }
 
