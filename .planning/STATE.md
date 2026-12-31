@@ -421,3 +421,39 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   ledger's SHA-256 copied into the core and pinned by test vectors).
 - Next units: 12-02 (proved //snapshot core), 12-03 (//snapshot_tool),
   12-04 (CI evidence leg + ROADMAP tick on evidenced criteria).
+
+## W5 build: unit 17-05 landed — structural end-to-end registration check (2026-12-31)
+
+- Unit 17-05 (PR #56, final head recorded on the PR) delivers the
+  "Structural registration check" leg named in the Phase 17 plan §6:
+  `src/yakuza/toolchain/test-structural-e2e.sh` registers the built
+  shimd in a throwaway containerd handler config (the D-C drop-in
+  shape: `io.containerd.kata.v2`, `runtime_path` at the shim) and a
+  throwaway Docker daemon (`runtimes.kata-rattle`), both daemons
+  throwaway instances in one temporary tree, then runs the baseline
+  suite's `--dry-run` against the throwaway daemon and requires the
+  registration line to be a real `ok` — the `# SKIP` the suite prints
+  for an unregistered runtime is a named failure (the SKIP trap) —
+  and the parity harness's structural run produces its structural
+  record. Wired as the `structural-e2e` job in `yakuza-ci.yml`, in
+  the `Yakuza CI` gate's `needs`; the job does not run for fork PRs
+  (it starts daemons with sudo and registers the PR-built shim), and
+  the gate accepts a fork-skipped structural leg on the Rattle job's
+  terms. Structural evidence, never parity (§3.4): no guest ran.
+- Check state at the pre-write-back head `26b7227b5`: the full CI
+  workflow is green, gate included (run 52913447949) — "Structural
+  end-to-end", "Rattle build and proofs", "Shim protocol fixtures"
+  and "Yakuza CI" all success; the script's mechanics were also
+  exercised locally on the Texas build host (8/8 steps, exit 0, no
+  daemon or tree left behind). Review recorded as achieved: round 1
+  reviewer 3/5, driver 2.5/5; round 2 reviewer 3/5, driver 0/5 (the
+  ledger re-raised fixed findings at pre-fix line numbers — the
+  recorded driver defect). Findings F-1/F-2/F-3/F-5/F-7/F-8/F-10
+  fixed in code across the two fix rounds; F-4 and F-9/F-11
+  dispositioned with evidence on the PR (comments 8245338105,
+  8245665214). No 5/5 is claimed. Merge is by the recorded-basis
+  admin path, as with #41/#42, because branch protection
+  hard-requires the review check the driver-score gate fails.
+- Next units: 17-04 (the hypervisor seam), then 17-07; 17-06 still
+  gated on D-C plus the 16-06 boundary freeze. The W3 FND-05
+  three-pass baseline gate is untouched by this unit.
