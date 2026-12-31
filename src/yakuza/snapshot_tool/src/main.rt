@@ -2066,11 +2066,12 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                     "the segment has no room for another record; nothing was restored".to_string(),
                 );
             };
+            let end_len = bytes.len() as u64;
             Ok(SegmentAppend {
                 file: Some(file),
                 bytes,
                 end,
-                end_len: bytes.len() as u64,
+                end_len,
                 record,
             })
         }
