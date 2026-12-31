@@ -171,7 +171,21 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Requirements**: [W3-04]
 **Success Criteria** (what must be TRUE):
   1. t minus 1 verifiers cannot release or reconstruct a secret
-**Plans**: TBD
+**Plans**: 5 (`.planning/phase-11-plan.md`)
+- [x] 11-01: This plan: the scheme (Shamir over GF(256), one polynomial per secret byte), the
+  custody rule (verifiers hold shares off the hosts, W3-06), and the revocation rule (Phase 10's
+  finality applied twice: a deploy Phase 10 does not admit, and any enrolled verifier's
+  revocation of the release, both refuse it)
+- [ ] 11-02: The release rule as a proved Rattle crate (`//threshold`): distinct enrolled
+  approvers counted, t of them required, either revocation refusing, composed with
+  `admission::admitted` inside the proved crate
+- [ ] 11-03: The sharing arithmetic in the same crate (split and combine over GF(256));
+  implemented and tested in the ledger SHA-256 precedent, not proved
+- [ ] 11-04: The offline release tool (`//threshold_verify`) and the criterion tests: release
+  at t, refusal at t-1, t-1 shares constructively shown to determine nothing, a forged share
+  refused past the threshold, both revocations refusing at t
+- [ ] 11-05: Evidence write-back: this phase's criterion ticked only on 11-04's CI record, and
+  the threat model's A5 claim named as evidenced
 
 #### Phase 12: Snapshot and rollback
 **Goal**: A sandbox returns to a recorded state

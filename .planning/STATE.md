@@ -401,3 +401,16 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
 - Next units: 16-01, 16-08, 16-07, 16-03, then 17-04 and 17-05. 16-05 and 17-06
   stay gated on D-C.
 
+
+## W10 Phase 11 plan (2026-12-31, Kata-in-Rattle continuation)
+
+- Phase 11 (threshold secret release) was the census's untouched-but-buildable
+  remainder: no threshold code existed and Plans were TBD, with Phase 10's code
+  landed. Unit 11-01 (the phase plan, `.planning/phase-11-plan.md`) is in
+  flight as this write-back's own pull request. The plan takes the scheme the
+  record implies: Shamir over GF(256), one polynomial per secret byte;
+  verifiers hold shares off the hosts (W3-06); the release rule is a proved
+  Rattle crate in the `//admission` shape, composing `admission::admitted`
+  inside the proved rule, with Phase 10's revocation finality applied twice
+  (a deploy Phase 10 does not admit, and any enrolled verifier's revocation
+  of the release, both refuse it). Units 11-02 to 11-05 follow in order.
