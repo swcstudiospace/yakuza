@@ -825,17 +825,36 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
         builder.mode(0o700);
         match builder.create(&dir) {
             Ok(()) => {
-                let mode = fs::symlink_metadata(&dir)
+                // Open the just-created directory without following a
+                // link at its path and tighten it through the handle
+                // (`fchmod`), never by path: a symlink swapped in at
+                // `dir` after creation must not redirect the chmod
+                // onto its target (as `write_new` does for files).
+                let mut dir_file = match fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
+                    .open(&dir)
+                {
+                    Ok(file) => file,
+                    Err(error) => {
+                        let _ = fs::remove_dir(&dir);
+                        return Err(format!("staging beside {}: {error}", tree.display()));
+                    }
+                };
+                let mode = dir_file
+                    .metadata()
                     .map_err(|e| format!("staging beside {}: {e}", tree.display()))?
                     .permissions()
                     .mode();
                 if mode & 0o077 != 0 {
-                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-                    let mode = fs::symlink_metadata(&dir)
+                    let _ = dir_file.set_permissions(fs::Permissions::from_mode(0o700));
+                    let mode = dir_file
+                        .metadata()
                         .map_err(|e| format!("staging beside {}: {e}", tree.display()))?
                         .permissions()
                         .mode();
                     if mode & 0o077 != 0 {
+                        drop(dir_file);
                         let _ = fs::remove_dir(&dir);
                         return Err(format!("staging beside {}: cannot restrict permissions to 0700", tree.display()));
                     }
@@ -1182,7 +1201,7 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
     } else if root.count == 0 {
         Vec::new()
     } else {
-        return error(format!(
+        return refused(format!(
             "the store has no files/ mirror at {}",
             mirror.display()
         ));
@@ -1415,6 +1434,33 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
     }
 }
 
+/// Whether everything past `end_len` in `file` is a prefix of `record`
+/// (the empty tail included): the only bytes a failed append of ours may
+/// have left, so the only tail it may truncate away. A concurrent
+/// non-locking writer's record in that window fails this check and is
+/// never truncated over.
+fn tail_is_record_prefix(file: &mut fs::File, end_len: u64, record: &[u8]) -> bool {
+    let len_now = match file.metadata() {
+        Ok(metadata) => metadata.len(),
+        Err(_) => return false,
+    };
+    if len_now < end_len || len_now > end_len.saturating_add(record.len() as u64) {
+        return false;
+    }
+    let tail_len = (len_now - end_len) as usize;
+    if tail_len == 0 {
+        return true;
+    }
+    if file.seek(SeekFrom::Start(end_len)).is_err() {
+        return false;
+    }
+    let mut tail = Vec::new();
+    if (&*file).take(tail_len as u64).read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    tail.len() == tail_len && tail.as_slice() == &record[..tail_len]
+}
+
 /// Appends the preflighted record and verifies by re-reading and replaying
 /// the segment the append went to: it must end exactly one record past the
 /// preflighted end, with our record last. A concurrent non-locking writer
@@ -1465,13 +1511,18 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         // segment back only when what follows the preflighted length is
         // solely a prefix of our record, never truncating a concurrent
         // writer's record appended in the window.
-        let len_now = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if len_now >= sapp.end_len && len_now <= sapp.end_len + ledger::RECORD as u64 {
+        if tail_is_record_prefix(file, sapp.end_len, &sapp.record) {
             let _ = file.set_len(sapp.end_len);
         }
         return Err(format!("appending the rollback record: {error}"));
     }
     if let Err(error) = file.sync_all() {
+        // The record bytes are in the segment but may not be durable:
+        // reporting not-recorded while leaving them would break replay
+        // for later appends, so truncate back when the tail is ours.
+        if tail_is_record_prefix(file, sapp.end_len, &sapp.record) {
+            let _ = file.set_len(sapp.end_len);
+        }
         return Err(format!("appending the rollback record: {error}"));
     }
     let verified = (|| -> Result<(), String> {
@@ -2364,6 +2415,36 @@ mod tests {
         fs::create_dir(&store).unwrap();
         assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
         assert!(matches!(load(&area.0.join("absent"), &at), Err(Fail::Refused(_))));
+    }
+
+    #[test]
+    fn a_store_with_a_manifest_but_no_mirror_is_refused() {
+        let (_area, _tree, store, at) = captured("missing-mirror");
+        fs::remove_dir_all(store.join("files")).unwrap();
+        assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
+    }
+
+    #[test]
+    fn segment_tail_check_distinguishes_our_record_from_a_concurrent_one() {
+        let area = Scratch::new("segment-tail");
+        let (base, end_at) = segment();
+        let ours = ledger::write(&end_at, ROLLBACK_METHOD, ROLLBACK_VERDICT).unwrap();
+        let other = ledger::write(&end_at, 3, 1).unwrap();
+        let open = |path: &Path| {
+            fs::OpenOptions::new().read(true).append(true).open(path).unwrap()
+        };
+        let mut partial_bytes = base.clone();
+        partial_bytes.extend_from_slice(&ours[..10]);
+        let partial_path = area.write("partial", &partial_bytes);
+        assert!(tail_is_record_prefix(&mut open(&partial_path), base.len() as u64, &ours));
+        let empty_path = area.write("empty", &base);
+        assert!(tail_is_record_prefix(&mut open(&empty_path), base.len() as u64, &ours));
+        let mut concurrent_bytes = base.clone();
+        concurrent_bytes.extend_from_slice(&other);
+        let concurrent_path = area.write("concurrent", &concurrent_bytes);
+        let mut file = open(&concurrent_path);
+        assert!(!tail_is_record_prefix(&mut file, base.len() as u64, &ours));
+        assert!(tail_is_record_prefix(&mut file, base.len() as u64, &other));
     }
 
     #[test]
