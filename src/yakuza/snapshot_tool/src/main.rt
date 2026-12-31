@@ -593,24 +593,6 @@ fn open_dir_pinned_absolute(path: &Path) -> Run<fs::File> {
     Ok(current)
 }
 
-/// Parent and tree name a staging directory is created beside.
-fn staging_parent_and_name(tree: &Path) -> Result<(PathBuf, String), String> {
-    // F-40: always resolve first, so the example staging path used for
-    // disjointness checks is beside the same (resolved) parent the
-    // pinned creation actually uses, never a lexical parent a
-    // symlinked ancestor redirects elsewhere.
-    let resolved = resolved_path(tree).map_err(fail_text)?;
-    let (Some(parent), Some(name)) = (resolved.parent(), resolved.file_name()) else {
-        return Err(format!("staging beside {}: tree has no parent directory", tree.display()));
-    };
-    Ok((parent.to_path_buf(), name.to_string_lossy().into_owned()))
-}
-
-fn staging_example(tree: &Path) -> Result<PathBuf, String> {
-    let (parent, name) = staging_parent_and_name(tree)?;
-    Ok(parent.join(format!(".{name}.snapshot-staging-0-0")))
-}
-
 /// Opens the pinned parent directory of `tree/rel` plus its basename.
 /// Every parent component is opened relative to the fd before it.
 fn pinned_parent(tree: &Path, rel: &str) -> Result<(fs::File, String), String> {
@@ -1333,7 +1315,15 @@ fn sync_dir(path: &Path) -> Run<()> {
         .custom_flags(O_NOFOLLOW)
         .open(path)
         .map_err(io_fail)?;
-    dir.sync_all().map_err(io_fail)
+    // F-58: EINVAL on a read-only directory fd means this filesystem
+    // does not sync directories opened read-only (as
+    // `write_new_pinned` already tolerates); the synced file bytes
+    // are durable, so do not fail the capture over the directory sync.
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(22) => Ok(()),
+        Err(error) => Err(io_fail(error)),
+    }
 }
 
 /// Refuses when any existing ancestor of `path` (its parent included) is a
@@ -1612,24 +1602,41 @@ fn beside_lock_path(path: &Path) -> Run<PathBuf> {
     let has_parent_dir = path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir));
-    if has_parent_dir {
+    // F-60: `.` (and any spelling with no file name) has no lexical
+    // file name to derive a beside-lock from; appending to its
+    // display form would put the lock inside the path itself.
+    // Resolve such spellings like `..` ones before deriving.
+    let has_cur_dir = path
+        .components()
+        .any(|c| matches!(c, std::path::Component::CurDir));
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        normalized.push(component.as_os_str());
+    }
+    if has_parent_dir || has_cur_dir || normalized.file_name().is_none() {
         let resolved = resolved_path(path)?;
         return Ok(match (resolved.parent(), resolved.file_name()) {
             (Some(parent), Some(name)) => {
                 parent.join(format!("{}.snapshot-lock", name.to_string_lossy()))
             }
-            _ => PathBuf::from(format!("{}.snapshot-lock", resolved.display())),
+            _ => {
+                return refused(format!(
+                    "{} has no file name to derive a lock path beside",
+                    path.display()
+                ))
+            }
         });
-    }
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        normalized.push(component.as_os_str());
     }
     Ok(match (normalized.parent(), normalized.file_name()) {
         (Some(parent), Some(name)) => {
             parent.join(format!("{}.snapshot-lock", name.to_string_lossy()))
         }
-        _ => PathBuf::from(format!("{}.snapshot-lock", normalized.display())),
+        _ => {
+            return refused(format!(
+                "{} has no file name to derive a lock path beside",
+                path.display()
+            ))
+        }
     })
 }
 
@@ -2036,6 +2043,31 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
             "the segment changed since it was preflighted; the record was not appended".into(),
         );
     }
+    // F-57: length and inode alone miss an in-place rewrite of the
+    // same length between preflight and append; the record chained to
+    // the stale end would then corrupt the segment. Re-read and
+    // replay to the preflighted end: any content change breaks the
+    // chain (or its end checkpoint), so refuse before writing.
+    {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| error.to_string())?;
+        let mut current = Vec::new();
+        (&*file)
+            .take(sapp.end_len.saturating_add(1))
+            .read_to_end(&mut current)
+            .map_err(|error| error.to_string())?;
+        if current.len() as u64 != sapp.end_len
+            || !matches!(
+                ledger::replay(ledger::start(), &current),
+                Some(end) if end.count == sapp.end.count && end.head == sapp.end.head
+            )
+        {
+            return Err(
+                "the segment changed since it was preflighted; the record was not appended"
+                    .into(),
+            );
+        }
+    }
     if let Err(error) = file.write_all(&sapp.record) {
         // `write_all` may have written partially before failing; put the
         // segment back only when what follows the preflighted length is
@@ -2115,7 +2147,12 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         // truncating to `end_len` would delete its record too, F-129).
         // Otherwise leave the segment as it stands and say so.
         let len_now = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if tail_is_record_prefix(file, sapp.end_len, &sapp.record) {
+        // F-57: also truncate a single full-length record this run
+        // just wrote and synced (F-45's case); leaving it would keep
+        // a corrupt record chained to a stale end in place.
+        if tail_is_record_prefix(file, sapp.end_len, &sapp.record)
+            || tail_is_full_own_record(file, sapp.end_len, &sapp.record)
+        {
             return Err(match file.set_len(sapp.end_len) {
                 // Sync the truncation so a crash cannot resurrect the
                 // unverified record (F-115).
@@ -2386,32 +2423,28 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             return outcome_of(fail);
         }
     }
-    // F-30: the staging directory beside the tree must be disjoint
-    // from store/segment/locks too (an example name shares its
-    // parent and prefix with every real staging name).
-    match staging_example(tree) {
-        Ok(example) => {
-            for (second, second_name) in [
-                (store, "store"),
-                (segment, "segment"),
-                (store_lock.as_path(), "store lock"),
-                (segment_lock.as_path(), "segment lock"),
-            ] {
-                if let Err(fail) = check_disjoint(&example, "staging area", second, second_name) {
-                    return outcome_of(fail);
-                }
-            }
-            if let Err(fail) = check_disjoint(tree, "tree", &example, "staging area") {
-                return outcome_of(fail);
-            }
-        }
-        Err(message) => return Outcome::Error(message),
-    }
+    // F-30/F-61: the staging directory beside the tree must be
+    // disjoint from store/segment/locks too. Check against the
+    // actual directory just created (its pid/attempt name), not a
+    // fictional example path whole-component comparison never matches.
     // Stage outside the tree (see `StagingArea`).
     let staging = match staging_area(tree) {
         Ok(area) => area,
         Err(message) => return Outcome::Error(message),
     };
+    for (second, second_name) in [
+        (store, "store"),
+        (segment, "segment"),
+        (store_lock.as_path(), "store lock"),
+        (segment_lock.as_path(), "segment lock"),
+    ] {
+        if let Err(fail) = check_disjoint(&staging.dir, "staging area", second, second_name) {
+            return outcome_of(fail);
+        }
+    }
+    if let Err(fail) = check_disjoint(tree, "tree", &staging.dir, "staging area") {
+        return outcome_of(fail);
+    }
     let mut staged_paths: Vec<PathBuf> = Vec::new();
     for slot in 0..restores.len() {
         staged_paths.push(staging.staged_path(&slot.to_string()));
@@ -3174,6 +3207,19 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_rewritten_in_place_after_preflight_is_not_appended_over() {
+        // F-57: same length and inode, different content.
+        let area = Scratch::new("segment-rewritten");
+        let segment_path = area.write("segment", &segment().0);
+        let mut sapp = preflight_segment(&segment_path).unwrap();
+        let mut rewritten = segment().0;
+        rewritten[10] ^= 0xff;
+        fs::write(&segment_path, &rewritten).unwrap();
+        assert!(append_segment_record(&segment_path, &mut sapp).is_err());
+        assert_eq!(fs::read(&segment_path).unwrap(), rewritten);
+    }
+
+    #[test]
     fn a_missing_manifest_is_refused_not_an_io_error() {
         let area = Scratch::new("missing-manifest");
         let (_, at) = segment();
@@ -3438,10 +3484,20 @@ mod tests {
             beside_lock_path(Path::new("/a/store/")).unwrap(),
             PathBuf::from("/a/store.snapshot-lock")
         );
-        // F-49: `..` spellings of one segment resolve to one lock path.
+        // F-49/F-59: `..` spellings of one segment resolve to one
+        // lock path, in a scratch dir whose `x` actually exists
+        // (`resolved_path` refuses `..` after a missing component).
+        let dotdot_area = Scratch::new("lock-dotdot");
+        fs::create_dir(dotdot_area.0.join("x")).unwrap();
         assert_eq!(
-            beside_lock_path(Path::new("/a/x/../seg")).unwrap(),
-            beside_lock_path(Path::new("/a/seg")).unwrap()
+            beside_lock_path(&dotdot_area.0.join("x").join("..").join("seg")).unwrap(),
+            beside_lock_path(&dotdot_area.0.join("seg")).unwrap()
+        );
+        // F-60: a dot path resolves before deriving its lock, so the
+        // lock is beside the directory, not inside it.
+        assert_eq!(
+            beside_lock_path(Path::new(".")).unwrap(),
+            beside_lock_path(&env::current_dir().unwrap()).unwrap()
         );
         let area = Scratch::new("lock-trailing-slash");
         let store_arg = format!("{}/", area.0.join("store").display());
