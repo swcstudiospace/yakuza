@@ -6,7 +6,9 @@
 //! constants, same ring schedule), generalised from that module's single
 //! 43-byte record to any input: full 64-byte blocks are compressed as they
 //! come, and the tail is padded into one or two final blocks. It never
-//! panics and it ends. That it computes SHA-256 is not proved: the tests
+//! panics and it ends; a chunk that does not view as a block, or an input
+//! over `MAX_BYTES`, is `None`, never a digest of a truncated input. That
+//! it computes SHA-256 is not proved: the tests
 //! in `snapshot_tool` compare it with digests from another implementation
 //! (FIPS vectors and Python's hashlib).
 //!
@@ -113,16 +115,29 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-/// The digest of `data`.
-pub fn digest(data: &[u8]) -> [u8; 32] {
+/// The largest input this module digests: the shell's per-file bound
+/// (2^31 bytes, phase-12-plan §3.1), enforced here so an oversized input
+/// is refused before any hashing rather than hashed repeatedly.
+const MAX_BYTES: usize = 2_147_483_647;
+
+/// The digest of `data`, or `None` if `data` exceeds `MAX_BYTES` or a
+/// full block does not view as `[u8; 64]` — never a digest of a
+/// truncated or padded substitute, and never a silently skipped block.
+pub fn digest(data: &[u8]) -> Option<[u8; 32]> {
+    if data.len() > MAX_BYTES {
+        return None;
+    }
     let mut state = START;
     let mut blocks = data.chunks_exact(64);
     for chunk in &mut blocks {
-        // A chunk of `chunks_exact(64)` is 64 bytes by construction; the
-        // `Err` arm is the conversion saying so, and skips nothing real.
-        if let Ok(block) = <[u8; 64]>::try_from(chunk) {
-            compress(&mut state, &block);
-        }
+        // A chunk of `chunks_exact(64)` is 64 bytes by construction, but
+        // that is the conversion's to say: on `Err` refuse (the ledger's
+        // let-else pattern), never skip the block and digest as if the
+        // tail arithmetic alone described the input.
+        let Ok(block) = <[u8; 64]>::try_from(chunk) else {
+            return None;
+        };
+        compress(&mut state, &block);
     }
 
     // The tail: what is left after the full blocks, a one bit, zeros, and
@@ -158,5 +173,5 @@ pub fn digest(data: &[u8]) -> [u8; 32] {
     out[20..24].copy_from_slice(&state[5].to_be_bytes());
     out[24..28].copy_from_slice(&state[6].to_be_bytes());
     out[28..32].copy_from_slice(&state[7].to_be_bytes());
-    out
+    Some(out)
 }

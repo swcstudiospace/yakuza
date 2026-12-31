@@ -148,11 +148,16 @@ path digest, exactly one of:
 `decide` is total: duplicate path digests in either list, or either
 list not sorted by path digest as §2.1 requires (path-text order is
 not digest order), are refusals (`None`), never a partial plan. An
-empty manifest list is likewise a refusal in both decide functions:
-it must never decide `Remove` for every current file (a failed walk
-producing an empty list would otherwise authorise mass deletion),
-even though `holds` can bind a zero-entry header. The shell applies
-a decision only whole (§3.3).
+empty manifest is likewise a refusal everywhere: `replay`/`holds`
+refuse a zero-entry manifest (never only the decide functions, so no
+caller gating on `holds` alone can authorise one), and both decide
+functions refuse an empty item list — it must never decide `Remove`
+for every current file (a failed walk producing an empty list would
+otherwise authorise mass deletion). The core also enforces its own
+bounds before scanning or hashing (`MAX_ITEMS` entries for item
+lists/manifests; the §3.1 per-file byte bound in `digest`), so the
+per-index linear scans cannot be forced into unbounded work. The
+shell applies a decision only whole (§3.3).
 
 ### 2.4 Core interface (names are the plan's; signatures follow the ledger's style)
 
@@ -198,7 +203,10 @@ byte-for-byte mirror comparison (§3.1 below) holds. It refuses if two
 paths digest-collide in the sorted
 list or any single file exceeds the size bound (2^31 bytes — a recorded
 state is read whole, as `ledger_verify` reads its segment; the bound is
-named here so the refusal is a rule, not a surprise). Writes into
+named here so the refusal is a rule, not a surprise). Both bounds are
+also enforced in the proved core (§2.3: per-file bound in `digest`,
+entry-count bound `MAX_ITEMS`), refused before scanning or hashing,
+not only in this shell. Writes into
 `<store>`: a `files/` mirror of the tree and `manifest` (header +
 entries) built through the core. The mirror is how a rollback knows the
 paths — the manifest holds only path digests — and it is not trusted:
@@ -270,11 +278,12 @@ or a leg of unit 12-04's script:
 8. A symlink planted in the tree or the store → refusal, never followed.
 9. A segment that does not replay (a record byte changed) → rollback
    reports "restored, not recorded" and exits 1; it does not append.
-10. Capture over an empty tree → a valid snapshot with zero entries, but
-    rollback to it is refused: `decide_current`/`decide_recorded` return
-    `None` on an empty manifest list, so no file is removed and the tree
-    is untouched. An empty-snapshot rollback that deletes the whole tree
-    is never authorised by the core.
+10. Capture over an empty tree → no snapshot the core will hold:
+    `replay`/`holds` refuse a zero-entry manifest and
+    `decide_current`/`decide_recorded` return `None` on an empty manifest
+    list, so no file is removed and the tree is untouched. An
+    empty-snapshot rollback that deletes the whole tree is never
+    authorised by the core, by any caller path.
 11. Duplicate path digests / a list not sorted by path digest (including
     one sorted only by path text, whose digest order differs) / an empty
     manifest against a non-empty current list at the core boundary →
