@@ -400,17 +400,20 @@ fn errno_table_is_complete_and_lossless() {
         Errno::Unknown(raw) => assert!(raw == 4095),
         _ => panic!(),
     }
-    match decode_errno(4294967295) {
-        Errno::Unknown(raw) => assert!(raw == 4294967295),
+    // `decode_errno` takes `u32` and `Unknown` carries `u32`, so the
+    // `u32::MAX` literal is in range on both sides of the comparison.
+    match decode_errno(4294967295u32) {
+        Errno::Unknown(raw) => assert!(raw == 4294967295u32),
         _ => panic!(),
     }
 }
 
 #[test]
 fn exit_and_kvm_structures_refuse_every_malformed_shape() {
-    // 16-03 totality sweep: every kind byte, core-bit value and
-    // trailing-byte shape the foreign side could produce is answered
-    // with a value, never a trap.
+    // 16-03 totality sweep: every kind byte (0..256) crossed with every
+    // core-bit value (0..256), every nonzero value at each trailing
+    // position, and every KVM reason byte is answered with a value,
+    // never a trap (enumerated below).
     assert!(matches!(parse_exit(&[0, 0, 0, 0, 0, 0, 0, 0]), ExitState::ExitInvalid));
     assert!(matches!(parse_exit(&[1, 0, 255, 255, 0, 0, 0, 0]), ExitState::Exited(65535)));
     assert!(matches!(parse_exit(&[2, 0, 0, 0, 0, 0, 0, 0]), ExitState::Signalled(0)));
@@ -432,6 +435,37 @@ fn exit_and_kvm_structures_refuse_every_malformed_shape() {
     }
     assert!(matches!(parse_kvm_exit(&[]), KvmExit::KvmInvalid));
     assert!(matches!(parse_kvm_exit(&[2, 0, 0, 0, 0]), KvmExit::KvmInvalid));
+    // Enumerated sweep: every kind byte x every core-bit value.
+    for kind in 0..256u32 {
+        for core in 0..256u32 {
+            let bytes = [kind as u8, core as u8, 0, 7, 0, 0, 0, 0];
+            let valid = (kind == 1 && core == 0) || (kind == 2 && core <= 1);
+            assert!(matches!(parse_exit(&bytes), ExitState::Exited(7)) == (kind == 1 && core == 0));
+            assert!(matches!(parse_exit(&bytes), ExitState::Signalled(7)) == (kind == 2 && core <= 1));
+            assert!(matches!(parse_exit(&bytes), ExitState::ExitInvalid) == !valid);
+            assert!(exit_core_dumped(&bytes) == (kind == 2 && core == 1));
+        }
+    }
+    // Every nonzero value at each trailing position is refused.
+    for pos in 0..4u32 {
+        for val in 1..256u32 {
+            let mut bytes = [1u8, 0, 0, 7, 0, 0, 0, 0];
+            bytes[4 + pos as usize] = val as u8;
+            assert!(matches!(parse_exit(&bytes), ExitState::ExitInvalid));
+            let mut kbytes = [2u8, 0, 0, 0];
+            kbytes[1 + pos as usize % 3] = val as u8;
+            assert!(matches!(parse_kvm_exit(&kbytes), KvmExit::KvmInvalid));
+        }
+    }
+    // Every KVM reason byte: named, or carried as Unknown(reason).
+    for reason in 0..256u32 {
+        let named = reason == 2 || reason == 3 || reason == 5 || reason == 6 || reason == 8 || reason == 9 || reason == 10;
+        assert!(matches!(parse_kvm_exit(&[reason as u8, 0, 0, 0]), KvmExit::KvmInvalid) == false);
+        match parse_kvm_exit(&[reason as u8, 0, 0, 0]) {
+            KvmExit::KvmUnknown(raw) => assert!(!named && raw == reason),
+            _ => assert!(named),
+        }
+    }
 }
 
 #[test]

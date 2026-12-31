@@ -64,6 +64,19 @@ fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno
     }
 }
 
+/// Spawns `/bin/true` and returns its pidfd, or -1 on failure. Each
+/// negative ownership case uses a fresh pidfd: a closed fd number can
+/// be recycled by any later open, so reusing it after close could
+/// close or signal an unrelated descriptor.
+fn spawn_true_pidfd() -> i32 {
+    let mut pidfd: i32 = -1;
+    if is_success(ffi_shim::yakuza_ffi_spawn(b"/bin/true\0", b"", &mut pidfd)) {
+        pidfd
+    } else {
+        -1
+    }
+}
+
 /// Signalling through the handle: the live process is found, a bad
 /// signal and a bad descriptor are named errors, SIGKILL ends it, and
 /// the reaped process is gone.
@@ -481,36 +494,60 @@ fn run() -> u32 {
     // tests (errno_table_is_complete_and_lossless,
     // exit_and_kvm_structures_refuse_every_malformed_shape).
     {
-        let mut pidfd: i32 = -1;
-        let raw = ffi_shim::yakuza_ffi_spawn(b"/bin/true\0", b"", &mut pidfd);
-        cases.check("ownership: spawn for the close cases", is_success(raw) && pidfd >= 0);
-        if pidfd >= 0 {
-            let mut status: Vec<u8> = vec![0; 8];
-            let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
-            cases.check("ownership: wait before close succeeds", is_success(raw));
-            cases.check(
-                "ownership: the first close closes",
-                is_success(ffi_shim::yakuza_ffi_close(pidfd)),
-            );
-            cases.check(
-                "ownership: a second close is EBADF, not a trap",
-                matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(pidfd)), ffi::Errno::BadFd),
-            );
-            let mut status: Vec<u8> = vec![0; 8];
-            cases.check(
-                "ownership: wait after close is EBADF",
-                matches!(
-                    ffi::decode_errno(ffi_shim::yakuza_ffi_wait(pidfd, &mut status)),
-                    ffi::Errno::BadFd
-                ),
-            );
-            cases.check(
-                "ownership: signal after close is EBADF",
-                matches!(
-                    ffi::decode_errno(ffi_shim::yakuza_ffi_pidfd_signal(pidfd, 0)),
-                    ffi::Errno::BadFd
-                ),
-            );
+        // Fresh pidfd per negative case (see `spawn_true_pidfd`): each
+        // case closes its own handle, then makes exactly one use of the
+        // just-closed number, with no open in between to recycle it.
+        {
+            let pidfd = spawn_true_pidfd();
+            cases.check("ownership: spawn for the close cases", pidfd >= 0);
+            if pidfd >= 0 {
+                let mut status: Vec<u8> = vec![0; 8];
+                let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+                cases.check("ownership: wait before close succeeds", is_success(raw));
+                cases.check(
+                    "ownership: the first close closes",
+                    is_success(ffi_shim::yakuza_ffi_close(pidfd)),
+                );
+                cases.check(
+                    "ownership: a second close is EBADF, not a trap",
+                    matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(pidfd)), ffi::Errno::BadFd),
+                );
+            }
+        }
+        {
+            let pidfd = spawn_true_pidfd();
+            if pidfd >= 0 {
+                let mut status: Vec<u8> = vec![0; 8];
+                let _ = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+                let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                let mut status: Vec<u8> = vec![0; 8];
+                cases.check(
+                    "ownership: wait after close is EBADF",
+                    matches!(
+                        ffi::decode_errno(ffi_shim::yakuza_ffi_wait(pidfd, &mut status)),
+                        ffi::Errno::BadFd
+                    ),
+                );
+            } else {
+                cases.check("ownership: wait after close is EBADF", false);
+            }
+        }
+        {
+            let pidfd = spawn_true_pidfd();
+            if pidfd >= 0 {
+                let mut status: Vec<u8> = vec![0; 8];
+                let _ = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+                let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                cases.check(
+                    "ownership: signal after close is EBADF",
+                    matches!(
+                        ffi::decode_errno(ffi_shim::yakuza_ffi_pidfd_signal(pidfd, 0)),
+                        ffi::Errno::BadFd
+                    ),
+                );
+            } else {
+                cases.check("ownership: signal after close is EBADF", false);
+            }
         }
         let mut addr: usize = 0;
         cases.check(
@@ -542,11 +579,14 @@ fn run() -> u32 {
                 ffi::Errno::BadFd
             ),
         );
+        // Valid socket fd, so only the zero-length buffer can trigger
+        // EINVAL (an invalid fd would make EBADF vs EINVAL order-dependent).
+        let (sock_a, _sock_b) = UnixStream::pair().expect("a socket pair for the zero-length recv_fds case");
         let mut none: Vec<i32> = vec![];
         cases.check(
             "recv_fds with room for no descriptors is EINVAL",
             matches!(
-                ffi::decode_errno(ffi_shim::yakuza_ffi_recv_fds(-1, &mut none, &mut count)),
+                ffi::decode_errno(ffi_shim::yakuza_ffi_recv_fds(sock_a.as_raw_fd(), &mut none, &mut count)),
                 ffi::Errno::Invalid
             ),
         );

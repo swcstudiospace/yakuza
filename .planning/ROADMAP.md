@@ -236,8 +236,10 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 - [x] 16-02: FFI scaffolding: the `ffi` crates in the security-core shape (proved marshalling core,
   the listed foreign calls in a thin shim, Bazel targets), with the proofs, the false-contract leg
   and the axioms-diff leg green in CI
-- [x] 16-03: Boundary tests: totality and lossless-error tests over every boundary function, and
-  ownership tests (double-close, use-after-close), against the real foreign side in CI
+- [ ] 16-03: Boundary tests: totality and lossless-error tests over every boundary function, and
+  ownership tests (double-close, use-after-close), against the real foreign side in CI.
+  Subset landed (`ffi_selftest` ownership/named-error cases via `toolchain/test-ffi.sh`);
+  totality over every boundary function and CI invocation of `test-ffi.sh` still outstanding
 - [x] 16-04: Parity harness mechanics: the harness runs the frozen baseline suite as an artefact
   and records per-area results; fixture runs only, recorded as structural, never as parity
 - [ ] 16-05: Parity execution, behind the in-phase gate (a real baseline exists: FND-04 evidenced,
