@@ -426,18 +426,77 @@ fn ensure_real_dir(path: &Path) -> Run<()> {
     }
 }
 
+/// Walks the components of `path` fd-by-fd from `/`, so creation and
+/// checking never resolve a component by name after it was checked
+/// (F-95): a symlinked ancestor is refused by `O_NOFOLLOW` at the pinned
+/// parent, and a `..` pops a component already opened as a real
+/// directory, which is exactly how the kernel resolves it (no lexical
+/// `..` over a name that may be a link). With `create`, missing
+/// components are created beneath the pinned parent (`0700`, mode
+/// repaired through the pinned handle); without it, a missing component
+/// is the same could-not-check I/O error `check_real_dir` reported.
+fn walk_dir_chain_pinned(path: &Path, create: bool) -> Run<fs::File> {
+    use std::path::Component;
+    if path.as_os_str().is_empty() {
+        return open_root_dir(Path::new("/"));
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().map_err(io_fail)?.join(path)
+    };
+    let mut stack: Vec<fs::File> = vec![open_root_dir(Path::new("/"))?];
+    let mut cur_path = PathBuf::from("/");
+    for component in absolute.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.len() > 1 {
+                    stack.pop();
+                    cur_path.pop();
+                }
+            }
+            Component::Normal(name) => {
+                let child_path = cur_path.join(name);
+                match open_child(stack.last().unwrap(), name) {
+                    Ok(child) => stack.push(child),
+                    Err(error) if error.kind() == ErrorKind::NotFound && create => {
+                        let parent_path = proc_fd_path(stack.last().unwrap()).join(name);
+                        let mut builder = fs::DirBuilder::new();
+                        builder.mode(0o700);
+                        builder.create(&parent_path).map_err(io_fail)?;
+                        let child = open_child(stack.last().unwrap(), name).map_err(io_fail)?;
+                        if child.metadata().map_err(io_fail)?.permissions().mode() & 0o700
+                            != 0o700
+                        {
+                            child
+                                .set_permissions(fs::Permissions::from_mode(0o700))
+                                .map_err(io_fail)?;
+                        }
+                        stack.push(child);
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        return Err(io_fail(error));
+                    }
+                    Err(error) if error.raw_os_error() == Some(20) || error.raw_os_error() == Some(40) => {
+                        return refused(format!("{} is not a real directory", child_path.display()));
+                    }
+                    Err(error) => return Err(io_fail(error)),
+                }
+                cur_path.push(name);
+            }
+            Component::Prefix(_) => {}
+        }
+    }
+    Ok(stack.pop().unwrap())
+}
+
 /// Ensures every component of `path` (from the root or the start of a
 /// relative path downward) is a real directory, creating missing ones
-/// stepwise. A symlinked ancestor is a refusal, never traversed.
+/// stepwise pinned (F-95). A symlinked ancestor is a refusal, never
+/// traversed.
 fn ensure_dir_path(path: &Path) -> Run<()> {
-    let mut chain: Vec<&Path> = path.ancestors().collect();
-    chain.reverse();
-    for ancestor in chain {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        ensure_real_dir(ancestor)?;
-    }
+    walk_dir_chain_pinned(path, true)?;
     Ok(())
 }
 
@@ -1282,7 +1341,25 @@ fn apply_existing_mode(staged: &Path, target: &Path) -> Result<(), String> {
             // bits and read/execute bits (e.g. the executable bit) are
             // preserved: 0o666 -> 0o644, 0o777 -> 0o755.
             let mode = metadata.permissions().mode() & 0o777 & !0o022;
-            fs::set_permissions(staged, fs::Permissions::from_mode(mode))
+            // chmod through a pinned handle, never by the staged path
+            // (F-92): `O_NOFOLLOW` refuses a symlink swapped in at the
+            // staged name, and `set_permissions` on the handle cannot
+            // follow it outside the staging directory.
+            let staged_file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                .open(staged)
+                .map_err(|error| format!("restoring {}: {error}", target.display()))?;
+            if !staged_file
+                .metadata()
+                .map_err(|error| format!("restoring {}: {error}", target.display()))?
+                .is_file()
+            {
+                return Err(format!("{} is not a regular file", staged.display()));
+            }
+            staged_file
+                .set_permissions(fs::Permissions::from_mode(mode))
                 .map_err(|error| format!("restoring {}: {error}", target.display()))
         }
         Ok(_) => Ok(()),
@@ -1445,14 +1522,10 @@ fn check_parent_chain(path: &Path) -> Run<()> {
         if parent.as_os_str().is_empty() {
             return Ok(());
         }
-        let mut chain: Vec<&Path> = parent.ancestors().collect();
-        chain.reverse();
-        for ancestor in chain {
-            if ancestor.as_os_str().is_empty() {
-                continue;
-            }
-            check_real_dir(ancestor)?;
-        }
+        // Pinned fd-by-fd (F-95), not by ancestor names: a symlinked
+        // ancestor is refused at its pinned parent and a lexical `..`
+        // in the spelling cannot resolve through a link unseen.
+        walk_dir_chain_pinned(parent, false)?;
     }
     Ok(())
 }
@@ -1557,11 +1630,10 @@ fn tree_files(root: &Path) -> Run<Vec<(String, Vec<u8>)>> {
     if kind.is_symlink() || !kind.is_dir() {
         return refused(format!("{} is not a directory", root.display()));
     }
-    let root_file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
-        .open(root)
-        .map_err(io_fail)?;
+    // Via `open_root_dir` (F-106): a root swapped for a symlink (or a
+    // non-directory) between the check above and this open is the same
+    // refusal `open_root_dir` reports, not a could-not-check I/O error.
+    let root_file = open_root_dir(root)?;
     let mut files = Vec::new();
     let mut dir_count = 0u64;
     walk(
@@ -1788,6 +1860,9 @@ fn acquire_capture_lock(store: &Path) -> Run<SegmentLock> {
     let file = match fs::OpenOptions::new()
         .write(true)
         .create(true)
+        // Owner-only (F-96): a lock created under the umask default
+        // (0644) in a shared parent is pre-plantable/readable by others.
+        .mode(0o600)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&path)
     {
@@ -1940,6 +2015,7 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
     let path = beside_lock_path(segment)?;
     // As for the capture lock: validate the lock path's own parent
     // chain, whose `..` components the kernel resolves at creation (F-24).
+    // The lock file is created owner-only (F-96, as the capture lock).
     check_parent_chain(&path)?;
     // Refuse a planted symlink or non-regular file at the lock path
     // before opening it (as `preflight_segment` does for the segment);
@@ -1954,6 +2030,7 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
     let file = match fs::OpenOptions::new()
         .write(true)
         .create(true)
+        .mode(0o600)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&path)
     {
@@ -1980,7 +2057,8 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
 /// A segment preflighted for appending: for an existing segment the very
 /// handle opened `O_NOFOLLOW` for the read, held until the append, so a
 /// path swap after preflight cannot redirect the write; for a missing one
-/// no handle yet (it is created `O_NOFOLLOW|O_CREAT|O_APPEND` at append).
+/// no handle yet (it is created `O_NOFOLLOW|O_CREAT` at append and
+/// written positionally at `end_len`, never `O_APPEND`, F-97).
 struct SegmentAppend {
     file: Option<fs::File>,
     /// The segment bytes replayed at preflight, so the caller can check
@@ -2034,7 +2112,11 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             }
             let mut file = fs::OpenOptions::new()
                 .read(true)
-                .append(true)
+                .write(true)
+                // No `O_APPEND` (F-97): the append writes at the
+                // preflighted `end_len` positionally, so a concurrent
+                // non-locking writer's record cannot push ours past it
+                // and leave a permanently non-replaying tail.
                 // O_NONBLOCK: a FIFO swapped in after the metadata check
                 // must fail the fstat below, never block the open (F-74).
                 .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -2133,32 +2215,12 @@ fn tail_is_record_prefix(file: &mut fs::File, end_len: u64, record: &[u8]) -> bo
     tail.len() == tail_len && tail.as_slice() == &record[..tail_len]
 }
 
-/// Whether the tail is exactly one full copy of our record at
-/// `end_len` (F-45): used only where this run's own `write_all` just
-/// succeeded, so a single record there is ours to truncate back when
-/// the following sync fails. A longer tail (a concurrent writer's
-/// record plus ours) never qualifies.
-fn tail_is_full_own_record(file: &mut fs::File, end_len: u64, record: &[u8]) -> bool {
-    let len_now = match file.metadata() {
-        Ok(metadata) => metadata.len(),
-        Err(_) => return false,
-    };
-    if len_now != end_len.saturating_add(record.len() as u64) {
-        return false;
-    }
-    if file.seek(SeekFrom::Start(end_len)).is_err() {
-        return false;
-    }
-    let mut tail = Vec::new();
-    if (&*file)
-        .take(record.len() as u64)
-        .read_to_end(&mut tail)
-        .is_err()
-    {
-        return false;
-    }
-    tail.as_slice() == record
-}
+// No full-record tail truncation (F-99): our record is deterministic
+// given its predecessor, so a full tail byte-equal to it may be a
+// concurrent non-locking writer's identical record that writer has
+// already synced and reported success for. Only a proper prefix tail
+// (a partial write no writer can have reported) is truncatable, in
+// `tail_is_record_prefix`.
 
 /// Appends the preflighted record and verifies by re-reading and replaying
 /// the segment the append went to: it must end exactly one record past the
@@ -2172,7 +2234,7 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         // write-only one would fail that read and truncate the record back.
         let file = fs::OpenOptions::new()
             .read(true)
-            .append(true)
+            .write(true)
             .create(true)
             .custom_flags(O_NOFOLLOW | O_NONBLOCK)
             .open(segment)
@@ -2238,6 +2300,12 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
             );
         }
     }
+    // Positional write at the preflighted end (F-97): the handles are
+    // not `O_APPEND`, so the kernel cannot move this write past a
+    // record a concurrent non-locking writer appended after the
+    // re-check above; verification below reports any such overlap.
+    file.seek(SeekFrom::Start(sapp.end_len))
+        .map_err(|error| error.to_string())?;
     if let Err(error) = file.write_all(&sapp.record) {
         // `write_all` may have written partially before failing; put the
         // segment back only when what follows the preflighted length is
@@ -2251,15 +2319,10 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         return Err(format!("appending the rollback record: {error}"));
     }
     if let Err(error) = file.sync_all() {
-        // The record bytes are in the segment but may not be durable:
-        // reporting not-recorded while leaving them would break
-        // replay for later appends and would lie (the record is
-        // present while the caller is told it is not, F-45), so
-        // truncate back when the tail is solely ours — a proper
-        // prefix, or the single full record this run just wrote.
-        if tail_is_record_prefix(file, sapp.end_len, &sapp.record)
-            || tail_is_full_own_record(file, sapp.end_len, &sapp.record)
-        {
+        // The record bytes are in the segment but may not be durable.
+        // Truncate back only a proper-prefix tail (solely ours, a
+        // partial write); a full tail is never truncated over (F-99).
+        if tail_is_record_prefix(file, sapp.end_len, &sapp.record) {
             match file.set_len(sapp.end_len) {
                 Ok(()) => match file.sync_all() {
                     Ok(()) => {
@@ -2317,12 +2380,10 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         // truncating to `end_len` would delete its record too, F-129).
         // Otherwise leave the segment as it stands and say so.
         let len_now = file.metadata().map(|m| m.len()).unwrap_or(0);
-        // F-57: also truncate a single full-length record this run
-        // just wrote and synced (F-45's case); leaving it would keep
-        // a corrupt record chained to a stale end in place.
-        if tail_is_record_prefix(file, sapp.end_len, &sapp.record)
-            || tail_is_full_own_record(file, sapp.end_len, &sapp.record)
-        {
+        // F-99: a single full-length tail is never truncated here,
+        // however byte-equal to our record: it may be a concurrent
+        // writer's identical record.
+        if tail_is_record_prefix(file, sapp.end_len, &sapp.record) {
             return Err(match file.set_len(sapp.end_len) {
                 // Sync the truncation so a crash cannot resurrect the
                 // unverified record (F-115).
@@ -2854,6 +2915,27 @@ fn fail_out(fail: Fail) -> ! {
     }
 }
 
+/// `verify`: the supplied checkpoint must lie on the segment's chain
+/// (F-73) and the store must load against it. The segment lock is held
+/// across both reads and the paths must be disjoint (F-91), so a
+/// cooperating rollback appending between the on-segment check and the
+/// load cannot swap the chain this verdict was computed against.
+fn verify_holds(store: &Path, segment: &Path, at: &ledger::Checkpoint) -> Run<String> {
+    check_disjoint(store, "store", segment, "segment")?;
+    let _held = acquire_segment_lock(segment)?;
+    let bytes = read_regular(segment)?;
+    if !checkpoint_on_segment(&bytes, at) {
+        return refused("the supplied checkpoint is not on the segment");
+    }
+    let loaded = load(store, at)?;
+    Ok(format!(
+        "holds: {} files bound to checkpoint {} {}",
+        loaded.root.count,
+        at.count,
+        hex(&at.head)
+    ))
+}
+
 fn main() {
     // `args_os`, not `args`: a non-UTF8 argument is a usage error (2),
     // never a panic from `env::args`.
@@ -2863,7 +2945,7 @@ fn main() {
         .map(|arg| arg.to_str().map(str::to_string))
         .collect()
     else {
-        eprintln!("usage: snapshot_tool capture <tree> <store> <count> <head> | verify <store> <count> <head> | rollback <tree> <store> <count> <head> <segment-file>");
+        eprintln!("usage: snapshot_tool capture <tree> <store> <count> <head> | verify <store> <segment-file> <count> <head> | rollback <tree> <store> <count> <head> <segment-file>");
         process::exit(2);
     };
     let args: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -2885,25 +2967,8 @@ fn main() {
                 );
                 process::exit(2);
             };
-            // F-73: bind the supplied checkpoint to the segment itself,
-            // not only to the manifest: a store captured at an old
-            // checkpoint must not report "holds" against a ledger that
-            // checkpoint is not on.
-            let on_segment = match read_regular(Path::new(segment)) {
-                Ok(bytes) => checkpoint_on_segment(&bytes, &at),
-                Err(fail) => fail_out(fail),
-            };
-            if !on_segment {
-                println!("refused: the supplied checkpoint is not on the segment");
-                process::exit(1);
-            }
-            match load(Path::new(store), &at) {
-                Ok(loaded) => println!(
-                    "holds: {} files bound to checkpoint {} {}",
-                    loaded.root.count,
-                    at.count,
-                    hex(&at.head)
-                ),
+            match verify_holds(Path::new(store), Path::new(segment), &at) {
+                Ok(message) => println!("{message}"),
                 Err(fail) => fail_out(fail),
             }
         }
@@ -2931,7 +2996,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage: snapshot_tool capture <tree> <store> <count> <head> | verify <store> <count> <head> | rollback <tree> <store> <count> <head> <segment-file>");
+            eprintln!("usage: snapshot_tool capture <tree> <store> <count> <head> | verify <store> <segment-file> <count> <head> | rollback <tree> <store> <count> <head> <segment-file>");
             process::exit(2);
         }
     }
@@ -3884,6 +3949,65 @@ mod tests {
         let record = ledger::write(&at, 7, 1).unwrap();
         let later = ledger::advance(&at, &record).unwrap();
         assert!(!checkpoint_on_segment(&bytes, &later));
+    }
+
+    #[test]
+    fn apply_existing_mode_refuses_a_symlinked_staged_path() {
+        // F-92: chmod by staged path would follow a planted symlink
+        // and change the victim's mode; through the pinned handle the
+        // symlink itself is refused and the victim is untouched.
+        use std::os::unix::fs::PermissionsExt as _;
+        let area = Scratch::new("mode-symlink-staged");
+        let target = area.write("target", b"x");
+        let victim = area.write("victim", b"y");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let staged = area.0.join("staged-link");
+        symlink(&victim, &staged).unwrap();
+        assert!(apply_existing_mode(&staged, &target).is_err());
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn ensure_dir_path_is_pinned_against_symlinked_ancestors() {
+        // F-95: a symlinked ancestor is refused and nothing is created
+        // through it; a `..` over real directories resolves as the
+        // kernel resolves it.
+        let area = Scratch::new("ensure-pinned");
+        let outside = area.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let link = area.0.join("link");
+        symlink(&outside, &link).unwrap();
+        assert!(matches!(
+            ensure_dir_path(&link.join("store")),
+            Err(Fail::Refused(_))
+        ));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        ensure_dir_path(&area.0.join("a/b/../store")).unwrap();
+        assert!(area.0.join("a/store").is_dir());
+    }
+
+    #[test]
+    fn verify_holds_binds_checkpoint_to_segment_under_lock() {
+        // F-91/F-73: holds on the segment's own checkpoint, refuses a
+        // checkpoint not on it, and refuses overlapping store/segment.
+        let (area, _tree, store, at) = captured("verify-holds");
+        let (bytes, _) = segment();
+        let segment_path = area.write("segment", &bytes);
+        assert!(verify_holds(&store, &segment_path, &at).is_ok());
+        let record = ledger::write(&at, 7, 1).unwrap();
+        let later = ledger::advance(&at, &record).unwrap();
+        assert!(matches!(
+            verify_holds(&store, &segment_path, &later),
+            Err(Fail::Refused(_))
+        ));
+        assert!(matches!(
+            verify_holds(&store, &store, &at),
+            Err(Fail::Refused(_))
+        ));
     }
 }
 
