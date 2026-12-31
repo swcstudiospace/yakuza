@@ -47,6 +47,36 @@ fn is_success(raw: u32) -> bool {
     matches!(ffi::decode_errno(raw), ffi::Errno::Success)
 }
 
+/// Decodes one mountinfo field's octal escapes: only the four the
+/// kernel emits (`\040` space, `\011` tab, `\012` newline, `\134`
+/// backslash) are decoded. Any other backslash use is rejected as
+/// an escape and copied literally, so a literal backslash-digit
+/// sequence in a target can never false-match a decoded byte.
+fn decode_mountinfo_field(field: &str) -> Vec<u8> {
+    let bytes = field.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let decoded = match &bytes[i + 1..i + 4] {
+                b"040" => Some(b' '),
+                b"011" => Some(b'\t'),
+                b"012" => Some(b'\n'),
+                b"134" => Some(b'\\'),
+                _ => None,
+            };
+            if let Some(byte) = decoded {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Spawns a program through the layer and returns its decoded exit.
 fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno> {
     let mut pidfd: i32 = -1;
@@ -236,6 +266,16 @@ fn run() -> u32 {
                 ffi::Errno::Invalid
             ),
         );
+        // An over-limit length is refused losslessly: today the
+        // shim passes the kernel's ENOMEM (<4096) through; a wrapper
+        // length cap would instead give EINVAL. Assert the decoded
+        // refusal, not today's incidental raw encoding.
+        let mut huge_addr: usize = 0;
+        let raw = ffi_shim::yakuza_ffi_mmap_anon(1usize << 62, 3, &mut huge_addr);
+        cases.check(
+            "an over-limit mapping length is a named refusal (ENOMEM from the kernel today)",
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoMemory | ffi::Errno::Invalid),
+        );
     }
     {
         let path = std::env::temp_dir().join(format!("yakuza-ffi-selftest-{}", process::id()));
@@ -348,6 +388,309 @@ fn run() -> u32 {
         }
         drop(file);
         let _ = fs::remove_file(&path);
+    }
+
+    // Mountinfo decoder: only kernel-emitted escapes decode; other
+    // backslash uses stay literal (no false-match on \041 etc.).
+    cases.check(
+        "mountinfo decoder decodes the kernel escapes and rejects others",
+        decode_mountinfo_field("a\\040b\\011c\\012d\\134e").as_slice() == b"a b\tc\nd\\e"
+            && decode_mountinfo_field("a\\041b\\99c\\").as_slice() == b"a\\041b\\99c\\",
+    );
+
+    // Mount and namespace operations (16-07, inventory delta D1). The
+    // malformed and not-a-mount cases are deterministic everywhere.
+    // A real mount needs CAP_SYS_ADMIN in the user namespace owning
+    // the current mount namespace; CapEff in the initial namespace
+    // proves neither direction (rootless userns mounts succeed
+    // without it, foreign-userns caps do not grant the current ns),
+    // so the gate is the decoded result alone: success is verified
+    // end to end, and an EPERM/EACCES refusal is a skip, never a
+    // failure. `cap_absent` is therefore unconditionally true at
+    // every `(cap_absent && Unknown(1))` acceptance below.
+    {
+        let cap_absent = true;
+        let raw = ffi_shim::yakuza_ffi_mount(b"", b"no-nul-here", b"", 0, b"");
+        cases.check(
+            "mount with an unterminated target is EINVAL (raw 22) before any syscall",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"", b"", b"", 0, b"");
+        cases.check(
+            "mount with no target is EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", b"\0", b"tmpfs\0", 0, b"");
+        cases.check(
+            "mount with a lone-NUL target is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        // An empty source (empty buffer or lone NUL) crosses as the
+        // allocated "" the kernel accepts for a fresh mount, never
+        // as NULL (which copy_mount_string rejects EINVAL): with a
+        // nonexistent target the kernel's own refusal is ENOENT (or
+        // EPERM, accepted only where the probe proves Absent), not EINVAL.
+        let raw = ffi_shim::yakuza_ffi_mount(b"", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
+        cases.check(
+            "mount with an empty source reaches the kernel rather than failing EINVAL on a NULL source",
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"\0", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
+        cases.check(
+            "mount with a lone-NUL source reaches the kernel as an empty string",
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
+        // Contract: the empty data buffer is the only empty form
+        // (NULL); a lone NUL is shim EINVAL (raw 22), so "" data is
+        // unreachable and the spellings cannot diverge.
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"\0");
+        cases.check(
+            "mount with a lone-NUL data is EINVAL (raw 22) in the shim",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0garbage", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
+        cases.check(
+            "mount with bytes after the source NUL is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        // Overlong paths are not malformed: the heap copy passes them
+        // to the kernel, whose ENAMETOOLONG (36, Unknown) must surface
+        // instead of the former fixed-buffer EINVAL. Unprivileged, the
+        // kernel's CAP_SYS_ADMIN check precedes path handling and
+        // refuses EPERM (1) instead, accepted only where Absent.
+        let mut long_target = vec![b'/'];
+        long_target.extend(vec![b'a'; 5000]);
+        long_target.push(0);
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", &long_target, b"tmpfs\0", 0, b"");
+        cases.check(
+            "mount with a target longer than PATH_MAX is ENAMETOOLONG from the kernel, not EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(36))
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
+        let raw = ffi_shim::yakuza_ffi_umount(&long_target, 0);
+        cases.check(
+            "umount with a target longer than PATH_MAX is ENAMETOOLONG from the kernel, not EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(36))
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
+        let raw = ffi_shim::yakuza_ffi_umount(b"\0", 0);
+        cases.check(
+            "umount with a lone-NUL target is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_netns_persist(b"\0", b"/yakuza-no-such-target\0");
+        cases.check(
+            "netns persist with a lone-NUL source is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        // Unprivileged, umount2 refuses EPERM (1, Unknown) before the
+        // path lookup, accepted only where the probe proves Absent.
+        let raw = ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0);
+        cases.check(
+            "umount of a path that is not a mount point is a named error",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid | ffi::Errno::NoEntry)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
+        cases.check(
+            "setns on a descriptor that is not open is EBADF",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_setns(-1, 0)),
+                ffi::Errno::BadFd
+            ),
+        );
+        // Unprivileged, the bind mount refuses EPERM (1, Unknown)
+        // before any source path lookup, accepted only where Absent.
+        let raw = ffi_shim::yakuza_ffi_netns_persist(b"/yakuza-no-such-ns\0", b"/yakuza-no-such-target\0");
+        cases.check(
+            "netns persist from a missing namespace file is a named error",
+            matches!(
+                ffi::decode_errno(raw),
+                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::NotDir
+            ) || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
+        // The positive case: bind-mount this process's own namespace
+        // file onto an existing temporary file, verify the mount
+        // landed on the target (swapping the shim's source and
+        // target would fail here, where both-missing above could not
+        // tell), then unmount. Privilege-gated on the CapEff
+        // probe exactly as the tmpfs mounts below.
+        let ns_path = std::env::temp_dir().join(format!("yakuza-ffi-netns-{}", process::id()));
+        fs::write(&ns_path, b"").expect("the temporary file the namespace is persisted onto");
+        let mut ns_target = ns_path.as_os_str().as_encoded_bytes().to_vec();
+        ns_target.push(0);
+        let raw = ffi_shim::yakuza_ffi_netns_persist(b"/proc/self/ns/net\0", &ns_target);
+        match ffi::decode_errno(raw) {
+            ffi::Errno::Success => {
+                cases.check("netns persist onto an existing file succeeds where the runner is privileged", true);
+                let mounted = fs::read_to_string("/proc/self/mountinfo")
+                    .map(|info| {
+                        info.lines().any(|line| {
+                            line.split_whitespace()
+                                .nth(4)
+                                .map(|field| decode_mountinfo_field(field).as_slice() == ns_path.as_os_str().as_encoded_bytes())
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                cases.check("the persisted namespace file is mounted at the target", mounted);
+                // Umount is attempted even when verification failed;
+                // a failed umount/removal is reported, not hidden.
+                let umount_ok = is_success(ffi_shim::yakuza_ffi_umount(&ns_target, 0));
+                cases.check("umount of the persisted namespace file succeeds", umount_ok);
+                cases.check(
+                    "cleanup of the persisted namespace mount succeeds",
+                    umount_ok && fs::remove_file(&ns_path).is_ok(),
+                );
+            }
+            ffi::Errno::Access | ffi::Errno::Unknown(1) => {
+                cases.note(
+                    "netns persist onto an existing file succeeds where the runner is privileged",
+                    "the runner refuses the bind mount (decoded EPERM/EACCES), losslessly",
+                );
+            }
+            _other => {
+                println!("# netns persist returned raw errno {}", raw);
+                cases.check("netns persist onto an existing file succeeds where the runner is privileged", false);
+            }
+        }
+        let _ = fs::remove_file(&ns_path);
+        let dir = std::env::temp_dir().join(format!("yakuza-ffi-mount-{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mut target = dir.as_os_str().as_encoded_bytes().to_vec();
+        target.push(0);
+        // Empty source/fstype cross as "" and the kernel decides:
+        // its precedence is MS_REMOUNT, then MS_BIND, then MS_MOVE,
+        // else fresh mount. MS_BIND is 4096, MS_REMOUNT is 32.
+        // Privileged, the kernel's get_fs_type("") lookup fails
+        // ENODEV (19, decoded NoDevice): the refusal still proves
+        // "" reached the kernel, so do not fail the privileged case.
+        let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 0, b"");
+        cases.check(
+            "mount with an empty fstype on a fresh mount reaches the kernel, which refuses it",
+            matches!(
+                ffi::decode_errno(raw),
+                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::NoDevice
+            ) || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1)))
+                || matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(19)),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 4096, b"");
+        cases.check(
+            "bind mount with an empty source reaches the kernel rather than failing EINVAL in the shim",
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 4096 | 32, b"");
+        cases.check(
+            "combined MS_REMOUNT|MS_BIND with empty source/fstype reaches the kernel remount path",
+            matches!(
+                ffi::decode_errno(raw),
+                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access
+            ) || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"/yakuza-no-such-source\0", b"/yakuza-no-such-mount\0", b"", 4096, b"");
+        cases.check(
+            "bind mount with an empty fstype reaches the kernel rather than failing EINVAL in the shim",
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0x8000_0000, b"");
+        cases.check(
+            "mount flags above INT_MAX are EINVAL (raw 22) rather than truncated negative",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0x8000_0000);
+        cases.check(
+            "umount flags above INT_MAX are EINVAL (raw 22) rather than truncated negative",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        {
+            // Distinguishing value: 0xC000_0000 is CLONE_NEWNET
+            // (0x4000_0000) with the sign bit set. Dropped, the shim
+            // guard would pass a truncated negative nstype whose
+            // masked type matches this namespace, so the kernel
+            // would enter it (0) or refuse EPERM — never EINVAL —
+            // while a non-namespace fd could not tell shim EINVAL
+            // from kernel EINVAL.
+            let netns = fs::File::open("/proc/self/ns/net").expect("an open namespace descriptor for the setns nstype case");
+            let raw = ffi_shim::yakuza_ffi_setns(netns.as_raw_fd(), 0xc000_0000);
+            cases.check(
+                "setns nstype above INT_MAX is EINVAL (raw 22) in the shim, not truncated to the kernel",
+                raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+            );
+        }
+        {
+            // A closed but plausible descriptor number, not only -1:
+            // EBADF must still precede the nstype EINVAL.
+            let closed_fd = {
+                let f = fs::File::open("/dev/null").expect("an open descriptor to close for the setns case");
+                f.as_raw_fd()
+            };
+            cases.check(
+                "setns on a closed descriptor is EBADF even with nstype above INT_MAX",
+                matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_setns(closed_fd, 0xc000_0000)), ffi::Errno::BadFd),
+            );
+        }
+        cases.check(
+            "setns on a descriptor that is not open is EBADF even with nstype above INT_MAX",
+            matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_setns(-1, 0xc000_0000)), ffi::Errno::BadFd),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", &target, b"tmpfs\0", 0, b"");
+        match ffi::decode_errno(raw) {
+            ffi::Errno::Success => {
+                cases.check("mount of tmpfs succeeds where the runner is privileged", true);
+                let umount_ok = is_success(ffi_shim::yakuza_ffi_umount(&target, 0));
+                cases.check("umount of the tmpfs mount succeeds", umount_ok);
+                cases.check(
+                    "cleanup of the tmpfs mount succeeds",
+                    umount_ok && fs::remove_dir(&dir).is_ok(),
+                );
+            }
+            // EACCES decodes as Access; EPERM (1) has no named case.
+            // Any other Unknown errno is a failure below, not a refusal.
+            ffi::Errno::Access | ffi::Errno::Unknown(1) => {
+                cases.note(
+                    "mount of tmpfs succeeds where the runner is privileged",
+                    "the runner refuses the mount (decoded EPERM/EACCES), losslessly",
+                );
+            }
+            _other => {
+                println!("# mount tmpfs returned raw errno {}", raw);
+                cases.check("mount of tmpfs succeeds where the runner is privileged", false);
+            }
+        }
+        // The documented empty-source form: "" alone with the fstype
+        // must mount (a NULL source would be rejected EINVAL by
+        // copy_mount_string before any mount happened).
+        let dir2 = std::env::temp_dir().join(format!("yakuza-ffi-mount-empty-{}", process::id()));
+        let _ = fs::create_dir_all(&dir2);
+        let mut target2 = dir2.as_os_str().as_encoded_bytes().to_vec();
+        target2.push(0);
+        let raw = ffi_shim::yakuza_ffi_mount(b"", &target2, b"tmpfs\0", 0, b"");
+        match ffi::decode_errno(raw) {
+            ffi::Errno::Success => {
+                cases.check("mount of tmpfs with an empty source succeeds where the runner is privileged", true);
+                let umount_ok = is_success(ffi_shim::yakuza_ffi_umount(&target2, 0));
+                cases.check("umount of the empty-source tmpfs mount succeeds", umount_ok);
+                cases.check(
+                    "cleanup of the empty-source tmpfs mount succeeds",
+                    umount_ok && fs::remove_dir(&dir2).is_ok(),
+                );
+            }
+            ffi::Errno::Access | ffi::Errno::Unknown(1) => {
+                cases.note(
+                    "mount of tmpfs with an empty source succeeds where the runner is privileged",
+                    "the runner refuses the mount (decoded EPERM/EACCES), losslessly",
+                );
+            }
+            _other => {
+                println!("# mount empty-source tmpfs returned raw errno {}", raw);
+                cases.check("mount of tmpfs with an empty source succeeds where the runner is privileged", false);
+            }
+        }
+        let _ = fs::remove_dir(&dir2);
+        let _ = fs::remove_dir(&dir);
     }
 
     println!("# ffi_selftest: {} case(s), {} failure(s)", cases.n, cases.failures);

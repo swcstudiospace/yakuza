@@ -243,7 +243,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 - [ ] 16-05: Parity execution, behind the in-phase gate (a real baseline exists: FND-04 evidenced,
   FND-05 three consecutive passes recorded): process start, mmap and KVM ioctls from Rattle through
   the layer, and the baseline suite run against the FFI-layer environment, recorded per area
-- [ ] 16-07: Mount and namespace operations for resource management (filed by 17-01,
+- [x] 16-07: Mount and namespace operations for resource management (filed by 17-01,
   inventory §14 D1): mount/umount and the netns create/persist/enter pair as named
   layer operations under the §2 rules
 - [ ] 16-08: Signal a process by pidfd (filed by 17-01, inventory §14 D2):
