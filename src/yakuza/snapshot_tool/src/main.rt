@@ -1952,7 +1952,17 @@ fn sync_dir(path: &Path) -> Run<()> {
     // never a bare read-only open: a FIFO swapped in at the path during
     // the rename window would otherwise block the open indefinitely
     // while the capture lock is held, and a non-directory must refuse
-    // promptly instead.
+    // promptly instead. The final component is checked first:
+    // `open_root_dir` resolves the path, which would follow a symlink
+    // planted at the directory itself; a link is refused, never
+    // followed, as everywhere else in this tool.
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return refused(format!("{} is not a real directory", path.display()));
+        }
+        Ok(_) => {}
+        Err(error) => return Err(io_fail(error)),
+    }
     let dir = open_root_dir(path)?;
     // F-146: any sync failure (including EINVAL) is an error.
     dir.sync_all().map_err(io_fail)
