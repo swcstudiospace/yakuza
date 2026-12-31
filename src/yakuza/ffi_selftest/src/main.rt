@@ -858,8 +858,18 @@ fn run() -> u32 {
             ffi::Errno::Success => {
                 let mut cookie: Vec<u8> = vec![0; 16];
                 let raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut cookie);
-                let no_cookie = is_success(raw) && (0..8).all(|i| cookie[i] == 0);
-                println!("# sched_core diag: leader get raw {} cookie {}", raw, cookie_u64(&cookie));
+                // Not-applied signature: on a kernel where core
+                // scheduling is compiled in but not enabled (no SMT
+                // topology, sched_core_enabled() false), CREATE
+                // returns success as a no-op while GET answers
+                // EINVAL (raw 22, observed on the GitHub runner
+                // 2026-12-31) and no cookie ever materialises. A
+                // success-with-zero-cookie read-back is the same
+                // fact in the other shape. Either shape SKIPs the
+                // seven cases below; a kernel that applies a cookie
+                // runs every assertion for real.
+                let no_cookie = (is_success(raw) && (0..8).all(|i| cookie[i] == 0))
+                    || matches!(ffi::decode_errno(raw), ffi::Errno::Invalid);
                 // Only the wire contract is asserted: the cookie
                 // reads back non-zero in its first 8 bytes (the
                 // kernel's current single-u64 cookie) and the
