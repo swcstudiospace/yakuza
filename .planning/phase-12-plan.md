@@ -42,9 +42,14 @@ phase adds exactly three artefacts, in the established proved-core shape
    and the restore decision. This is where correctness lives.
 2. **`//snapshot_tool`** — a Rattle binary in the Rust dialect: the file
    system around the core (walk a tree, mirror it in a store, write files back,
-   append the rollback record to a ledger segment). Checked for memory
-   safety, no contract; its tests say what it does, as with
-   `ledger_verify`.
+   append the rollback record to a ledger segment). Not proved:
+   `proved = False` on its `rattle_test` in its `BUILD.bazel` (whose
+   crate under test is the binary — the established pattern,
+   cf. `ledger_verify`'s `proved = False`, F-147/F-158); the binary
+   imports unproved `std` and mutates the file system, and nothing
+   evidences the prover accepting that surface, so no memory-safety
+   claim is made for the shell — the proved cores are `//ledger` and
+   `//snapshot`, and its tests pin behaviour, as with `ledger_verify`.
 3. **A CI leg** — `toolchain/test-snapshot.sh` replaying capture,
    mutation, rollback and the refusal corpus against the built tool, in
    the style of `toolchain/test-shim.sh` (Phase 17 unit 17-02's fixture
@@ -201,7 +206,12 @@ that digest order, not the path-text order, is the manifest and `decide`
 order, and both capture and load/rollback rebuild items in it so the
 byte-for-byte mirror comparison (§3.1 below) holds. It refuses if two
 paths digest-collide in the sorted
-list or any single file exceeds the size bound (2^31 bytes — a recorded
+list or any single file exceeds the size bound (the aggregate bound below,
+   2^24 bytes in production, with the per-walk bound at half of it and
+   the entry-count bound (`MAX_ENTRIES`) derived from that per-walk
+   bound, not the aggregate — F-159/F-166/F-119 (the aggregate is a
+   sizing reference for single whole reads such as a segment, not a
+   claim that every simultaneously-held copy sums within it); a recorded
 state is read whole, as `ledger_verify` reads its segment; the bound is
 named here so the refusal is a rule, not a surprise). Both bounds are
 also enforced in the proved core (§2.3: per-file bound in `digest`,
@@ -232,24 +242,43 @@ In order, and each step refuses the whole rollback on failure:
 
 1. **Verify** the snapshot exactly as §3.2. Nothing in `<tree>` has been
    touched yet.
-2. **Decide**: digest the current tree, run the core's `decide`. A
+2. **Preflight the segment** (added at unit 12-03, amending the order
+   below as first written): the segment is locked against concurrent
+   appends and replayed from `ledger::start()` before anything is
+   touched; a segment that does not replay refuses the whole rollback
+   here, with the tree untouched — strictly safer than discovering it
+   after the files are restored. A segment that exists but is not
+   writable (e.g. mode `0400`) likewise refuses here (exit 1, tree
+   untouched), even though `verify`/`verify_holds` can read it: preflight
+   opens read-write precisely so writability is known before restoring,
+   not discovered as a "restored, not recorded" outcome afterwards
+   (F-160). A segment changed after preflight is
+   detected at append time and not appended over.
+3. **Decide**: digest the current tree, run the core's `decide`. A
    refusal here still leaves `<tree>` untouched.
-3. **Apply**: for each Restore, write the mirrored file's bytes to a temporary
+4. **Apply**: for each Restore, write the mirrored file's bytes to a temporary
    file in the same directory and rename over the target (a crash
    mid-apply never leaves a half-written file at a recorded path); for
    each Remove, unlink. Directories are created as needed for restores
    and left in place when emptied by removals (directory removal is not
-   part of the recorded state — files are).
-4. **Record**: append the rollback to the ledger segment. The record is
-   built with `ledger::write` at the segment's replayed end, with
+   part of the recorded state — files are). An apply that fails part-way
+   is undone from the pre-rollback state before the failure is reported.
+5. **Record**: append the rollback to the ledger segment. The record is
+   built with `ledger::write` at the segment's replayed end (from the
+   preflight), with
    method `ROLLBACK_METHOD = 0x1201` and verdict `1` (performed), and
-   appended to `<segment-file>`. If the segment does not replay cleanly
-   from `ledger::start()`, or the append fails, the rollback reports
+   appended to `<segment-file>`. If the append itself fails, the rollback reports
    failure — the files are already restored at that point, so the report
    says so plainly ("restored, not recorded") and exits 1; silently
    claiming the criterion's second half would be the defect this phase
    exists to prevent. Re-running the rollback then restores nothing
    (every entry Keeps) and appends its record.
+
+Missing-segment asymmetry (F-141): `verify` treats a missing segment
+as could-not-check (exit 2) even for a snapshot bound to `ledger::start()`,
+whereas `rollback` treats a missing segment as the empty chain and
+succeeds only at start. Verify's exit 2 here means only that no segment
+could be read to check against, not that the snapshot is invalid.
 
 The segment is the sandbox's own ledger file (the verdict ledger of
 Phase 5/7, whose method space this extends by one code). Method codes
@@ -277,8 +306,11 @@ or a leg of unit 12-04's script:
 7. A file modified after capture → rollback restores the recorded bytes.
 8. A symlink planted in the tree or the store → refusal, never followed.
 9. A segment that does not replay (a record byte changed) → rollback
-   reports "restored, not recorded" and exits 1; it does not append.
-10. Capture over an empty tree → no snapshot the core will hold:
+   refuses at preflight (§3.3 step 2, as amended at 12-03), before
+   touching the tree, and exits 1; it does not append. A segment
+   changed after preflight is likewise not appended over.
+10. Capture over an empty tree → refused before creating any store
+    (F-167), and no snapshot the core will hold:
     `replay`/`holds` refuse a zero-entry manifest and
     `decide_current`/`decide_recorded` return `None` on an empty manifest
     list, so no file is removed and the tree is untouched. An
@@ -327,8 +359,10 @@ marked complete only when its own success criteria are evidenced.
 - **Rollback removes post-snapshot files** — "returns to a recorded
   state" (ROADMAP goal) admits no other reading; a keep-extras rollback
   would leave the tree in a state that was never recorded. (§2.3)
-- **Verify-all, then apply; record last, and say so if recording
-  fails** — a partial restore decided by the shell, or a silent missing
-  ledger record, are both worse than a loud partial outcome. (§3.3)
+- **Verify-all, preflight the segment, then apply; record last, and
+  say so if recording fails** — a partial restore decided by the shell,
+  or a silent missing ledger record, are both worse than a loud
+  partial outcome; and a segment that cannot take the record is known
+  before the tree is touched, not after. (§3.3, as amended at 12-03)
 - **Method code `0x1201` for the rollback record**, subject to the
   collision check named in §3.3.
