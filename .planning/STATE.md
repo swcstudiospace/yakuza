@@ -402,6 +402,7 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   stay gated on D-C.
 
 
+
 ## W10 Phase 11 plan (2026-12-31, Kata-in-Rattle continuation)
 
 - Phase 11 (threshold secret release) was the census's untouched-but-buildable
@@ -414,3 +415,22 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   inside the proved rule, with Phase 10's revocation finality applied twice
   (a deploy Phase 10 does not admit, and any enrolled verifier's revocation
   of the release, both refuse it). Units 11-02 to 11-05 follow in order.
+## W11 plan-first: Phase 12 phase plan (2026-12-31, Kata-in-Rattle continuation)
+
+- Phase 12's phase plan is authored at `.planning/phase-12-plan.md` and
+  the ROADMAP Phase 12 Plans line now names its four units (12-01 to
+  12-04). This unit is plan authoring only: no snapshot or rollback code
+  was written.
+- The plan builds the phase on the landed Phase 7 ledger exactly as
+  W3-05 states it: a snapshot is a chained manifest of file entries
+  (path digest, content digest, length) bound in its header to a ledger
+  checkpoint supplied from outside the snapshot store, verified the way
+  `ledger_verify` verifies a segment; rollback is decided by the proved
+  core, applied by the Rust-dialect tool only after the whole snapshot
+  verifies, and recorded in the ledger segment itself as a record with
+  method 0x1201. Design choices the record left open are taken and
+  recorded in the plan's section 6 (files not guest memory; path
+  digests in the core; rollback removes post-snapshot files; the
+  ledger's SHA-256 copied into the core and pinned by test vectors).
+- Next units: 12-02 (proved //snapshot core), 12-03 (//snapshot_tool),
+  12-04 (CI evidence leg + ROADMAP tick on evidenced criteria).
