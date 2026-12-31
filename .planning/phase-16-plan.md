@@ -334,9 +334,10 @@ baseline in the environment of §3.2.
   `yakuza_ffi_sched_core_create` / `yakuza_ffi_sched_core_share_from` /
   `yakuza_ffi_sched_core_get`: PR_SCHED_CORE as three named operations,
   scope words admitted by the shim. Landed with its real-call cases
-  in `ffi_selftest`: the create call's target (pid 0, the calling
-  process) and the single-u64 cookie layout are as landed in
-  `ffi_shim.c` / `lib.rt`.
+  in `ffi_selftest`: get/create at every admitted scope (1
+  cross-thread; 0, 2/PGID and 3/SID on the caller via pid 0), the
+  create call's target (pid 0, the calling process) and the
+  single-u64 cookie layout are as landed in `ffi_shim.c` / `lib.rt`.
 - **16-06 Evidence write-back and downstream freeze.** STATE.md and this
   plan updated with what the evidence shows; the boundary version (§6)
   frozen as v1 with its FFI-LIST hash; the ROADMAP Phase 16 criterion

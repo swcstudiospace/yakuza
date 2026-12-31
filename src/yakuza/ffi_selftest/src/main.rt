@@ -135,11 +135,14 @@ fn kernel_has_sched_core() -> Option<bool> {
     // decompress it through a piped child process instead of a
     // temporary file: no shell redirection, no by-name reopen, and
     // no TMPDIR race. The read is bounded (same cap as
-    // read_text_file) and the child is killed once the cap is hit,
-    // so a huge or crafted config.gz cannot exhaust memory or hang
-    // this case; an oversized read fails closed (None). The config
-    // path is a fixed argv element, never interpolated into a shell
-    // string.
+    // read_text_file), the child's stdout is dropped before it is
+    // killed and waited for, and a failed or oversized read
+    // continues to the next program, so a huge or crafted
+    // config.gz cannot exhaust memory or hang this case and a
+    // gzip-specific failure cannot prevent the zcat attempt; only
+    // a successful bounded read returns a result, and failing
+    // that both attempts fail closed (None). The config path is a
+    // fixed argv element, never interpolated into a shell string.
     const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
     for program in ["gzip", "zcat"] {
         let mut command = process::Command::new(program);
@@ -155,7 +158,17 @@ fn kernel_has_sched_core() -> Option<bool> {
         };
         let mut bytes: Vec<u8> = Vec::new();
         let read_ok = match child.stdout.take() {
-            Some(mut out) => out.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).is_ok(),
+            Some(stdout) => {
+                let mut limited = stdout.take(MAX_CONFIG_BYTES + 1);
+                let ok = limited.read_to_end(&mut bytes).is_ok();
+                // Drop the capped reader (and with it the child's
+                // stdout pipe) explicitly, before kill/wait below:
+                // closing the read end gives a producer blocked on
+                // a full pipe SIGPIPE instead of leaving wait()
+                // blocked on a still-running child.
+                drop(limited);
+                ok
+            }
             None => false,
         };
         let _ = child.kill();
@@ -163,9 +176,33 @@ fn kernel_has_sched_core() -> Option<bool> {
         if read_ok && (bytes.len() as u64) <= MAX_CONFIG_BYTES {
             return sched_core_config(&String::from_utf8_lossy(&bytes));
         }
-        return None;
+        continue;
     }
     None
+}
+
+/// Real create/get at one non-TGID scope (0, 2 or 3), on the
+/// calling thread: get(scope) must succeed (pid 0 resolves to the
+/// caller at every scope, ffi_shim.c), create(scope) must succeed
+/// or be EBUSY (a cookie already exists for that scope/entity,
+/// e.g. the TGID cookie just created), and the following
+/// get(scope) must read back a non-zero cookie. A shim that
+/// refused the scope, transposed the pid/type words, or resolved
+/// pid 0 to a named pid/PGID/SID answers EINVAL/ESRCH/EPERM or
+/// reads zero here instead. Only called from the Success arm,
+/// where create(1) already proved a core-scheduling kernel.
+fn sched_core_scope_ok(scope: u32) -> bool {
+    let mut before: Vec<u8> = vec![0; 16];
+    if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before)) {
+        return false;
+    }
+    let created = ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(scope));
+    if !matches!(created, ffi::Errno::Success | ffi::Errno::Busy) {
+        return false;
+    }
+    let mut after: Vec<u8> = vec![0; 16];
+    is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut after))
+        && (0..8).any(|i| after[i] != 0)
 }
 
 /// Signalling through the handle: the live process is found, a bad
@@ -636,6 +673,28 @@ fn run() -> u32 {
                         ffi::Errno::Busy
                     ),
                 );
+                // Scopes 0, 2 (PGID) and 3 (SID) get the same
+                // real-call treatment as scope 1 above, on this
+                // thread via pid 0 (see sched_core_scope_ok): a
+                // pid-0/PGID or pid-0/SID dispatch bug in the shim
+                // (refused scope, transposed words, pid 0 resolved
+                // to a named group/session) fails here instead of
+                // passing untested. PGID/SID are group/session-wide,
+                // so the cross-thread distinction scope 1 gets is
+                // meaningless for them; same-thread create/readback
+                // is the observable contract.
+                cases.check(
+                    "sched_core create/get at scope 0 via pid 0 acts on the caller",
+                    sched_core_scope_ok(0),
+                );
+                cases.check(
+                    "sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller",
+                    sched_core_scope_ok(2),
+                );
+                cases.check(
+                    "sched_core create/get at scope 3 (SID) via pid 0 acts on the caller",
+                    sched_core_scope_ok(3),
+                );
             }
             // ENOSYS/EOPNOTSUPP/ENODEV mean "no core scheduling here"
             // (a kernel built without CONFIG_SCHED_CORE answers
@@ -661,6 +720,9 @@ fn run() -> u32 {
                     cases.check("a created cookie reads back non-zero", false);
                     cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
                     cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                    cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
+                    cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
+                    cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
                 } else {
                     cases.note(
                         "a created cookie reads back non-zero",
@@ -674,6 +736,9 @@ fn run() -> u32 {
                         "share_from the caller's own process with an active cookie is EBUSY",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
+                    cases.note("sched_core create/get at scope 0 via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
+                    cases.note("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
+                    cases.note("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
                 }
             }
             ffi::Errno::Invalid => {
@@ -708,6 +773,9 @@ fn run() -> u32 {
                         "share_from the caller's own process with an active cookie is EBUSY",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
+                    cases.note("sched_core create/get at scope 0 via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
+                    cases.note("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
+                    cases.note("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
                 } else {
                     println!(
                         "# sched_core create returned EINVAL but get(1)/get(0) probes returned raw errnos {} {}",
@@ -716,6 +784,9 @@ fn run() -> u32 {
                     cases.check("a created cookie reads back non-zero", false);
                     cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
                     cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                    cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
+                    cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
+                    cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
                 }
             }
             _other => {
@@ -723,6 +794,9 @@ fn run() -> u32 {
                 cases.check("a created cookie reads back non-zero", false);
                 cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
                 cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
+                cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
+                cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
             }
         }
     }
