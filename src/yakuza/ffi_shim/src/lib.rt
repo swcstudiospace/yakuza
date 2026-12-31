@@ -102,13 +102,18 @@ unsafe extern "C" {
 
     /// Creates a core-scheduling cookie for the caller's `scope`
     /// (16-09, inventory delta D3; 0 thread, 1 thread group, 2
-    /// process group — the kernel's pid_type words).
+    /// process group — the kernel's pid_type words). The admitted
+    /// scopes are this pinned subset only: any scope >= 3 is EINVAL
+    /// from the shim before any syscall (3 is the kernel enum's
+    /// PIDTYPE_MAX sentinel, not a usable scope, and any future
+    /// kernel scopes stay refused until this subset is widened).
     #[total]
     pub safe fn yakuza_ffi_sched_core_create(scope: u32) -> u32
         ensures { result < 4096 };
 
     /// Adopts the core-scheduling cookie of the process `pid` for
-    /// the caller's `scope` (16-09; PR_SCHED_CORE_SHARE_FROM).
+    /// the caller's `scope` (16-09; PR_SCHED_CORE_SHARE_FROM; the
+    /// same pinned scope subset as create).
     /// `pid` 0 denotes the calling process itself; a pid naming no
     /// process (ESRCH) or one the caller may not share from (EPERM)
     /// is returned as that raw errno value.
@@ -116,12 +121,14 @@ unsafe extern "C" {
     pub safe fn yakuza_ffi_sched_core_share_from(pid: u32, scope: u32) -> u32
         ensures { result < 4096 };
 
-    /// Reads the caller's core-scheduling cookie for `scope` into
-    /// the 16 opaque bytes of `out_cookie` (16-09): two u64 halves,
+    /// Reads the caller's core-scheduling cookie for `scope` (the
+    /// same pinned scope subset as create) into the first 16 opaque
+    /// bytes of `out_cookie` (16-09): two u64 halves,
     /// each kernel unsigned long zero-extended into its u64 slot, so
     /// the layout is identical on 32- and 64-bit long platforms (a
     /// zero cookie means none exists). `out_cookie` must have room
-    /// for exactly 16 bytes.
+    /// for at least 16 bytes; a larger buffer is accepted, its
+    /// first 16 bytes are written and the rest are untouched.
     #[total]
     pub safe fn yakuza_ffi_sched_core_get(scope: u32, out_cookie: &mut [u8]) -> u32
         ensures { result < 4096 };

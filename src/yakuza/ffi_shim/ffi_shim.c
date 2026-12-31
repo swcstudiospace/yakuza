@@ -549,7 +549,14 @@ uint32_t yakuza_ffi_netns_persist(const uint8_t *source, size_t source_len,
 // dumpable and no-new-privs only, so PR_SCHED_CORE crosses here as
 // three named operations. The scope word is the kernel's pid_type:
 // 0 thread, 1 thread group, 2 process group; any other word is
-// refused by the shim before the syscall.
+// refused by the shim before the syscall. This is a pinned subset,
+// not the kernel's full enum: the kernel's pid_type runs to
+// PIDTYPE_MAX (4), whose value 3 is the enum's end sentinel rather
+// than a usable scope, and the kernel currently returns EINVAL for
+// scope 3 anyway, so refusing scope >= 3 here matches today's
+// kernel. If a future kernel admits scope 3 (or adds scopes), this
+// shim will keep refusing them until the limit and the proved
+// side's scope words are widened together.
 #define SCHED_CORE_SCOPE_LIMIT 3u
 
 uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
@@ -581,8 +588,11 @@ uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
   return 0;
 }
 
-// Reads the caller's cookie for `scope` into the 16 fixed bytes the
-// proved side treats as opaque (two u64 halves). Each kernel
+// Reads the caller's cookie for `scope` into the first 16 bytes of
+// `out_cookie` (a buffer holding more than 16 bytes is accepted and
+// its bytes past 16 are left untouched; fewer than 16 is EINVAL).
+// The proved side treats those 16 bytes as opaque (two u64 halves).
+// Each kernel
 // unsigned long is widened into its own u64 slot (zero-extended), so
 // the layout is the same on 32-bit (4-byte long, high half zero) and
 // 64-bit (8-byte long) platforms. A zero cookie means no cookie
@@ -592,7 +602,7 @@ uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
   }
-  if (out_len != 16 || out_cookie == NULL) {
+  if (out_len < 16 || out_cookie == NULL) {
     return as_errno(EINVAL);
   }
   unsigned long cookie[2] = {0, 0};
