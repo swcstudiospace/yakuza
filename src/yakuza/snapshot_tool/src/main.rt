@@ -847,6 +847,16 @@ fn prune_created_dirs(
         let mut prefix = String::new();
         let components: Vec<_> = rel.components().collect();
         for (index, component) in components.iter().enumerate() {
+            // F-124: a lexical fallback rel with `.`/`..` can never
+            // prove a dir already pruned: pushing `..` onto the
+            // resolved tree would check the parent and could skip a
+            // symlink-swapped component. Fail closed (not pruned).
+            if matches!(
+                component,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            ) {
+                return false;
+            }
             if !prefix.is_empty() {
                 prefix.push('/');
             }
@@ -1087,6 +1097,38 @@ fn open_root_dir(path: &Path) -> Run<fs::File> {
                 match component {
                     Component::Normal(name) => effective.push(name),
                     Component::ParentDir => {
+                        // F-123: a `..` popping a symlink must refuse
+                        // exactly as the plain symlink spelling does:
+                        // lexically popping it and opening the parent
+                        // silently follows the link the kernel resolves
+                        // through. Fail closed on a missing/non-dir
+                        // popped component too (as `resolved_path` does
+                        // for `..` after a nonexistent component).
+                        if let Some(_) = effective.last() {
+                            let mut popped_path = PathBuf::from("/");
+                            for name in &effective {
+                                popped_path.push(name);
+                            }
+                            match fs::symlink_metadata(&popped_path) {
+                                Ok(metadata)
+                                    if metadata.file_type().is_symlink()
+                                        || !metadata.is_dir() =>
+                                {
+                                    return refused(format!(
+                                        "{} is not a real directory",
+                                        path.display()
+                                    ));
+                                }
+                                Ok(_) => {}
+                                Err(error) if error.kind() == ErrorKind::NotFound => {
+                                    return refused(format!(
+                                        "{} contains .. after a component that does not exist; cannot resolve it safely",
+                                        path.display()
+                                    ));
+                                }
+                                Err(error) => return Err(io_fail(error)),
+                            }
+                        }
                         effective.pop();
                     }
                     _ => {}
@@ -1588,7 +1630,6 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_set: &HashSet<String>)
                         io_fail(error)
                     }
                 })?;
-                let mut files: Vec<(String, Vec<u8>)> = Vec::new();
                 // F-140: fresh counters here are weaker than the main
                 // `tree_files` walk (which counts the whole tree before
                 // any restore is validated in `rollback`), so this walk
@@ -1597,21 +1638,30 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_set: &HashSet<String>)
                 // `rollback` reaches validation only after the main
                 // walk passed, and `collect_pinned` re-checks
                 // `MAX_DIRS` before `remove_empty_dir_tree` applies.
+                // F-126: streamed membership check, one file at a
+                // time, instead of holding the whole subtree's bytes
+                // beside the loaded/current records.
                 let (mut total, mut count, mut dirs) = (0u64, 0u64, 0u64);
                 walk(
-                    &dir_fd, &target, "", &mut files, &mut total, &mut count, &mut dirs, 0,
+                    &dir_fd,
+                    &target,
+                    "",
+                    &mut total,
+                    &mut count,
+                    &mut dirs,
+                    0,
+                    &mut |child: &str, _bytes: Vec<u8>| {
+                        if remove_set.contains(&format!("{rel}/{child}")) {
+                            Ok(())
+                        } else {
+                            refused(format!(
+                                "{} is a directory holding files that stay",
+                                target.display()
+                            ))
+                        }
+                    },
                 )?;
-                if files
-                    .iter()
-                    .all(|(child, _)| remove_set.contains(&format!("{rel}/{child}")))
-                {
-                    Ok(())
-                } else {
-                    refused(format!(
-                        "{} is a directory holding files that stay",
-                        target.display()
-                    ))
-                }
+                Ok(())
             } else {
                 refused(format!("{} is not a regular file", target.display()))
             }
@@ -2272,11 +2322,14 @@ fn walk(
     dir: &fs::File,
     real: &Path,
     prefix: &str,
-    out: &mut Vec<(String, Vec<u8>)>,
     total: &mut u64,
     count: &mut u64,
     dirs: &mut u64,
     depth: usize,
+    // F-126: streamed per file instead of accumulating a second
+    // WALK_BOUND-sized record set in callers that only digest or
+    // membership-check each file.
+    on_file: &mut dyn FnMut(&str, Vec<u8>) -> Run<()>,
 ) -> Run<()> {
     // Pinned walk: entries are read from the directory fd and every
     // recursion/read opens its child beneath that fd, so a dir swapped
@@ -2324,7 +2377,16 @@ fn walk(
                 }
                 Err(error) => return Err(io_fail(error)),
             };
-            walk(&child, &real.join(name), &rel, out, total, count, dirs, depth + 1)?;
+            walk(
+                &child,
+                &real.join(name),
+                &rel,
+                total,
+                count,
+                dirs,
+                depth + 1,
+                on_file,
+            )?;
         } else if kind.is_file() {
             // Only files count toward MAX_ENTRIES (F-97): directories
             // add no manifest entry.
@@ -2344,7 +2406,7 @@ fn walk(
             if *total > WALK_BOUND {
                 return refused("the tree exceeds the aggregate size bound".to_string());
             }
-            out.push((rel, bytes));
+            on_file(&rel, bytes)?;
         } else {
             return refused(format!("{rel} is not a regular file"));
         }
@@ -2369,11 +2431,14 @@ fn tree_files(root: &Path) -> Run<Vec<(String, Vec<u8>)>> {
         &root_file,
         root,
         "",
-        &mut files,
         &mut 0,
         &mut 0,
         &mut dir_count,
         0,
+        &mut |rel: &str, bytes: Vec<u8>| {
+            files.push((rel.to_string(), bytes));
+            Ok(())
+        },
     )?;
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     Ok(files)
@@ -3507,7 +3572,10 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 // (`ENAMETOOLONG`), before the tree is touched,
                 // instead of proving a short probe name writable and
                 // failing only at append time.
-                let probe_name = segment_name.to_string_lossy().into_owned();
+                // F-125: exact OsStr name, never lossy: a non-UTF-8
+                // basename would otherwise probe a differently-named
+                // file and miss ENAMETOOLONG on the real name.
+                let probe_name = segment_name.to_os_string();
                 let probe_path = proc_fd_path(&parent_fd).join(&probe_name);
                 match fs::OpenOptions::new()
                     .write(true)
@@ -4132,30 +4200,75 @@ fn undo_applied(
         // `resolved_path(base)`, so lexical equality/`starts_with`
         // never matches for such spellings and a legitimately
         // restored blocking file is misreported as a prune leftover.
-        let resolve_or = |path: &Path| resolved_path(path).unwrap_or_else(|_| path.to_path_buf());
-        let resolved_created: Vec<PathBuf> =
-            created_dirs.iter().map(|dir| resolve_or(dir)).collect();
-        let resolved_removed: Vec<PathBuf> =
-            removed_dirs.iter().map(|dir| resolve_or(dir)).collect();
-        let resolved_undo_created: Vec<PathBuf> =
-            undo_created.iter().map(|dir| resolve_or(dir)).collect();
-        let resolved_undo_restore_created: Vec<PathBuf> = undo_restore_created
-            .iter()
-            .map(|dir| resolve_or(dir))
-            .collect();
-        let prior_state_files: HashSet<PathBuf> = restored_files
-            .iter()
-            .filter(|path| {
-                let resolved = resolve_or(path);
-                resolved_created.iter().any(|dir| resolved == *dir)
-                    || resolved_removed.iter().any(|dir| resolved.starts_with(dir))
-                    || resolved_undo_created.iter().any(|dir| resolved.starts_with(dir))
-                    || resolved_undo_restore_created
-                        .iter()
-                        .any(|dir| resolved.starts_with(dir))
+        // F-124: no lexical `resolve_or` fallback (it can mismatch
+        // caller-spelled restored files against resolved created dirs,
+        // or accept a symlink-swapped spelling). Compare relative
+        // component strings only: created/removed dirs are recorded
+        // under the resolved tree or the caller tree spelling, and
+        // restored files under `tree.join(rel)`, so stripping either
+        // base gives a comparable rel without resolving descendants
+        // of a restored blocking file (ENOTDIR). Any path under
+        // neither base, or with `.`/`..`, fails closed.
+        let resolved_tree = match resolved_path(tree) {
+            Ok(resolved) => resolved,
+            Err(fail) => return Err(fail_text(fail)),
+        };
+        let rel_of = |path: &Path| -> Option<String> {
+            let rel = path
+                .strip_prefix(&resolved_tree)
+                .ok()
+                .or_else(|| path.strip_prefix(tree).ok())?;
+            let mut parts: Vec<String> = Vec::new();
+            for component in rel.components() {
+                match component {
+                    std::path::Component::Normal(name) => {
+                        parts.push(name.to_string_lossy().into_owned())
+                    }
+                    _ => return None,
+                }
+            }
+            Some(parts.join("/"))
+        };
+        let rels_of = |paths: &[PathBuf]| -> Result<Vec<String>, String> {
+            paths
+                .iter()
+                .map(|path| {
+                    rel_of(path).ok_or_else(|| {
+                        format!(
+                            "{} cannot be resolved under {}; not a restored prior-state path",
+                            path.display(),
+                            tree.display()
+                        )
+                    })
+                })
+                .collect()
+        };
+        let created_rels = rels_of(created_dirs)?;
+        let removed_rels = rels_of(removed_dirs)?;
+        let undo_created_rels = rels_of(&undo_created)?;
+        let undo_restore_rels = rels_of(&undo_restore_created)?;
+        let under_any = |rel: &str, dirs: &[String]| {
+            dirs.iter().any(|dir| {
+                dir.is_empty() || rel == dir.as_str() || rel.starts_with(&format!("{dir}/"))
             })
-            .cloned()
-            .collect();
+        };
+        let mut prior_state_files: HashSet<PathBuf> = HashSet::new();
+        for path in &restored_files {
+            let rel = rel_of(path).ok_or_else(|| {
+                format!(
+                    "{} cannot be resolved under {}; not a restored prior-state path",
+                    path.display(),
+                    tree.display()
+                )
+            })?;
+            if created_rels.iter().any(|dir| rel == *dir)
+                || under_any(&rel, &removed_rels)
+                || under_any(&rel, &undo_created_rels)
+                || under_any(&rel, &undo_restore_rels)
+            {
+                prior_state_files.insert(path.clone());
+            }
+        }
         let mut all_created: Vec<PathBuf> = created_dirs.to_vec();
         all_created.extend(undo_restore_created.iter().cloned());
         let prune_failures = prune_created_dirs(tree, &all_created, &prior_state_files);
@@ -4180,11 +4293,70 @@ fn undo_applied(
 /// undo only restores applied/removed entries, so a Keep file modified
 /// or a file planted during apply survives it; "tree is as it was" may
 /// be claimed after an undo only when this re-walk proves it.
+/// Streaming form of `tree_files`+`recorded` item comparison (F-126):
+/// each file is digested and matched against the digest-sorted
+/// `expected` items by binary search, then dropped, so no second
+/// WALK_BOUND-sized record set is held beside the live ones.
+fn tree_items_match(root: &Path, expected: &[u8]) -> Run<bool> {
+    let kind = fs::symlink_metadata(root).map_err(io_fail)?.file_type();
+    if kind.is_symlink() || !kind.is_dir() {
+        return refused(format!("{} is not a directory", root.display()));
+    }
+    let root_file = open_root_dir(root)?;
+    if expected.len() % snapshot::ITEM != 0 {
+        return Ok(false);
+    }
+    let expected_count = (expected.len() / snapshot::ITEM) as u64;
+    let mut matched = 0u64;
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    let mut mismatch = false;
+    let mut dir_count = 0u64;
+    walk(
+        &root_file,
+        root,
+        "",
+        &mut 0,
+        &mut 0,
+        &mut dir_count,
+        0,
+        &mut |rel: &str, bytes: Vec<u8>| {
+            if mismatch {
+                return Ok(());
+            }
+            let Some(path_digest) = snapshot::digest(rel.as_bytes()) else {
+                return refused(format!("the path {rel} exceeds the digest bound"));
+            };
+            let Some(content_digest) = snapshot::digest(&bytes) else {
+                return refused(format!("{rel} exceeds the digest bound"));
+            };
+            let mut item = [0u8; snapshot::ITEM];
+            item[0..32].copy_from_slice(&path_digest);
+            item[32..64].copy_from_slice(&content_digest);
+            item[64..72].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+            if !seen.insert(path_digest) {
+                mismatch = true;
+                return Ok(());
+            }
+            let index = expected
+                .chunks_exact(snapshot::ITEM)
+                .partition_point(|chunk| &chunk[0..32] < &path_digest[..]);
+            if index < expected_count as usize
+                && &expected[index * snapshot::ITEM..(index + 1) * snapshot::ITEM] == &item[..]
+            {
+                matched += 1;
+            } else {
+                mismatch = true;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(!mismatch
+        && matched == expected_count
+        && seen.len() as u64 == expected_count)
+}
+
 fn tree_matches(tree: &Path, expected: &[u8]) -> bool {
-    matches!(
-        tree_files(tree).and_then(recorded),
-        Ok(records) if items(&records) == expected
-    )
+    matches!(tree_items_match(tree, expected), Ok(true))
 }
 
 fn outcome_of(fail: Fail) -> Outcome {
@@ -4421,17 +4593,18 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     // nothing restored instead of silently surviving a rollback that
     // claims the recorded state. (The segment lock only serialises
     // cooperating rollbacks; it does not lock the tree.)
-    {
-        let rechecked = match tree_files(tree).and_then(recorded) {
-            Ok(rechecked) => rechecked,
-            Err(fail) => return outcome_of(fail),
-        };
-        if items(&rechecked) != current_items {
+    // F-126: streamed digest comparison instead of a fresh
+    // `tree_files`+`recorded` WALK_BOUND-sized copy beside the
+    // loaded/current records and both item lists.
+    match tree_items_match(tree, &current_items) {
+        Ok(true) => {}
+        Ok(false) => {
             return Outcome::Refused(
                 "the tree changed since the rollback was decided; nothing was restored"
                     .to_string(),
             );
         }
+        Err(fail) => return outcome_of(fail),
     }
     // F-125: build staged paths only from a present staging area; a
     // missing one with pending restores is an error before any mutation,
@@ -6474,6 +6647,22 @@ mod tests {
             preflight_segment(&segment_path),
             Err(Fail::Refused(_))
         ));
+        assert_eq!(fs::read_dir(&sub).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn preflight_missing_segment_probes_exact_non_utf8_name() {
+        // F-125: 254-byte name (fits NAME_MAX) whose lossy form
+        // (258 bytes) would exceed it; the exact-name probe succeeds
+        // and leaves nothing behind.
+        use std::os::unix::ffi::OsStringExt as _;
+        let area = Scratch::new("preflight-nonutf8-name");
+        let sub = area.0.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let mut name_bytes = vec![b'a'; 252];
+        name_bytes.extend([0xff, 0xfe]);
+        let segment_path = sub.join(std::ffi::OsString::from_vec(name_bytes));
+        assert!(preflight_segment(&segment_path).is_ok());
         assert_eq!(fs::read_dir(&sub).unwrap().count(), 0);
     }
 
