@@ -1899,6 +1899,9 @@ fn items(records: &[Recorded]) -> Vec<u8> {
 }
 
 /// The manifest for a recorded list bound to `at`: header and chained entries.
+/// Metadata only (F-91): digests and lengths come from each record's item,
+/// never from re-reading or re-digesting `bytes`, so a list whose bytes were
+/// already written to the mirror (and dropped) still manifests correctly.
 fn manifest(at: &ledger::Checkpoint, records: &[Recorded]) -> Run<Vec<u8>> {
     let header = snapshot::header(at, records.len() as u64);
     let Some(mut root) = snapshot::begin(&header) else {
@@ -1910,7 +1913,7 @@ fn manifest(at: &ledger::Checkpoint, records: &[Recorded]) -> Run<Vec<u8>> {
         let path = record.path_digest();
         let mut content = [0u8; 32];
         content.copy_from_slice(&record.item[32..64]);
-        let entry = match snapshot::write(&root, path, content, record.bytes.len() as u64) {
+        let entry = match snapshot::write(&root, path, content, snapshot::len(&record.item)) {
             Some(entry) => entry,
             None => return error("the snapshot has too many entries to number"),
         };
@@ -2118,7 +2121,11 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     // leaves no newly created store, parent directories or lock file
     // behind. The manifest/mirror checks repeat under the lock below,
     // which is what serializes against a concurrent capture.
-    let records = recorded(tree_files(tree)?)?;
+    // F-91: `recorded` moves each file's bytes out of `tree_files`' list
+    // (no clone, no second copy), so at most `WALK_BOUND` of file bytes is
+    // held here; the manifest is built below only after those bytes are
+    // written out and dropped, never alongside them.
+    let mut records = recorded(tree_files(tree)?)?;
     // F-167: refuse an empty tree before creating the store or its
     // lock. `load` unconditionally refuses a zero-entry manifest (the
     // core's `replay` never holds one), so succeeding here would leave
@@ -2126,7 +2133,6 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     if records.is_empty() {
         return refused("the tree is empty; there is nothing to capture".to_string());
     }
-    let manifest = manifest(at, &records)?;
     match fs::symlink_metadata(store) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -2216,13 +2222,18 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     // failure; the manifest is removed only if this run attempted it.
     let mut manifest_attempted = false;
     let attempt = (|| -> Run<()> {
-        for record in &records {
+        for record in &mut records {
             let path = mirror.join(&record.rel);
             if let Some(parent) = path.parent() {
                 ensure_dir_chain(store, parent)?;
             }
-            write_new_pinned(store, &format!("files/{}", record.rel), &record.bytes)?;
+            // F-91: take each file's bytes out of the list as it is written,
+            // so retained file bytes only shrink during the mirror loop and
+            // are all gone before the manifest (up to `TOTAL_BOUND`) is built.
+            let bytes = std::mem::take(&mut record.bytes);
+            write_new_pinned(store, &format!("files/{}", record.rel), &bytes)?;
         }
+        let manifest = manifest(at, &records)?;
         // The manifest is created last, at its destination, with O_EXCL
         // semantics (`write_new`): it appears only whole and never replaces an
         // existing file or symlink raced in after the check above. A crash
