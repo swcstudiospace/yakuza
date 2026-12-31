@@ -166,7 +166,7 @@ fn main() {
         if run(&mut client, &mut stream, seam::Method::Create, b"config-span").is_none() {
             std::process::exit(1);
         }
-        if call(
+        if run(
             &mut client,
             &mut stream,
             seam::Method::SetGuestMemoryBlockSize,
