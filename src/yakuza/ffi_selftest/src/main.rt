@@ -1281,8 +1281,8 @@ fn run() -> u32 {
                         && on_caller)
                 {
                     println!(
-                        "# sched_core success-arm failure shape: create_raw={} leader_get_raw={} creator_create_raw={} creator_get_raw={} leader_cookie_nonzero={} on_caller={}",
-                        create_raw, raw, cc_raw, cg_raw,
+                        "# sched_core success-arm failure shape: create_raw={} leader_get_raw={} creator_get_raw={} leader_cookie_nonzero={} on_caller={}",
+                        create_raw, raw, cg_raw,
                         (0..8).any(|i| cookie[i] != 0), on_caller
                     );
                 }
