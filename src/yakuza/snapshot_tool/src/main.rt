@@ -298,7 +298,7 @@ fn resolved_path(path: &Path) -> Run<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        env::current_dir().unwrap_or_default().join(path)
+        env::current_dir().map_err(io_fail)?.join(path)
     };
     let mut current = PathBuf::from("/");
     let mut prev_was_symlink = false;
@@ -790,6 +790,17 @@ fn prune_created_dirs(
             Err(fail) => failures.push(fail_text(fail)),
         }
     }
+    // F-124: precompute every ancestor-or-self of every normalized
+    // restored path once, so the non-empty-directory check below is a
+    // set lookup per entry instead of scanning all restored paths (and
+    // formatting a prefix per comparison) for each entry.
+    let mut restored_ancestors: HashSet<String> = HashSet::new();
+    for restored in &normalized_restored {
+        let parts: Vec<&str> = restored.split('/').collect();
+        for end in 1..=parts.len() {
+            restored_ancestors.insert(parts[..end].join("/"));
+        }
+    }
     // F-131: deepest-first by component count, not whole-vec reversal:
     // interleaved `ensure_dir_chain_tracked` calls do not guarantee a
     // later-created shallow dir sits after an earlier deep one.
@@ -889,10 +900,7 @@ fn prune_created_dirs(
                                                     name.to_string_lossy()
                                                 );
                                                 let expected =
-                                                    normalized_restored.iter().any(|r| {
-                                                        r == &cand_rel
-                                                            || r.starts_with(&format!("{cand_rel}/"))
-                                                    });
+                                                    restored_ancestors.contains(cand_rel.as_str());
                                                 if pinned_bad || !expected {
                                                     bad_entry = true;
                                                 }
@@ -2137,6 +2145,44 @@ fn items(records: &[Recorded]) -> Vec<u8> {
     out
 }
 
+/// The rollback decision as one linear merge over both digest-sorted
+/// record lists (F-123): the per-index core decision on lists already
+/// validated once by `sorted_unique` — manifest-only or differing item
+/// -> Restore, identical -> Keep, current-only -> Remove. Calling
+/// `decide_recorded`/`decide_current` per index revalidated both lists
+/// on every call, which is quadratic on a maximal-but-legal tree.
+fn decide_merge(
+    manifest_records: &[Recorded],
+    current_records: &[Recorded],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut restores: Vec<usize> = Vec::new();
+    let mut removes: Vec<usize> = Vec::new();
+    let (mut recorded_at, mut current_at) = (0, 0);
+    while recorded_at < manifest_records.len() || current_at < current_records.len() {
+        if current_at == current_records.len()
+            || (recorded_at < manifest_records.len()
+                && manifest_records[recorded_at].path_digest()
+                    < current_records[current_at].path_digest())
+        {
+            restores.push(recorded_at);
+            recorded_at += 1;
+        } else if recorded_at == manifest_records.len()
+            || current_records[current_at].path_digest()
+                < manifest_records[recorded_at].path_digest()
+        {
+            removes.push(current_at);
+            current_at += 1;
+        } else {
+            if manifest_records[recorded_at].item != current_records[current_at].item {
+                restores.push(recorded_at);
+            }
+            recorded_at += 1;
+            current_at += 1;
+        }
+    }
+    (restores, removes)
+}
+
 /// The manifest for a recorded list bound to `at`: header and chained entries.
 /// Metadata only (F-91): digests and lengths come from each record's item,
 /// never from re-reading or re-digesting `bytes`, so a list whose bytes were
@@ -2375,6 +2421,14 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
             .open(path)
         {
             Ok(file) => {
+                // F-126: check the opened handle's type before any
+                // chmod through it, as the racer-created branch below
+                // and `apply_existing_mode` do: a FIFO or directory
+                // swapped in after the `symlink_metadata` precheck
+                // must be refused, never tightened to `0600` first.
+                if !file.metadata().map_err(io_fail)?.is_file() {
+                    return refused(format!("{} is not a regular file", path.display()));
+                }
                 // F-119: an existing lock file may have been planted
                 // permissively (e.g. mode `0666` by another user);
                 // tighten it to owner-only through this handle, or
@@ -3212,8 +3266,25 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
         // solely a prefix of our record, never truncating a concurrent
         // writer's record appended in the window.
         if tail_is_record_prefix(file, sapp.end_len, &sapp.record) {
-            if file.set_len(sapp.end_len).is_ok() {
-                let _ = file.sync_all();
+            // F-127: as in the `sync_all`-failure truncation below, a
+            // failed truncation sync is a durability error: without it
+            // a crash can resurrect the partial record, so report it
+            // may be present rather than simply not recorded.
+            match file.set_len(sapp.end_len) {
+                Ok(()) => match file.sync_all() {
+                    Ok(()) => {}
+                    Err(sync_error) => {
+                        may_be_present = true;
+                        return Err(format!(
+                            "appending the rollback record: {error}; the segment was truncated back but the truncation could not be synced: {sync_error}"
+                        ));
+                    }
+                },
+                Err(truncate_error) => {
+                    return Err(format!(
+                        "appending the rollback record: {error}; truncating the segment back failed: {truncate_error}"
+                    ));
+                }
             }
         }
         return Err(format!("appending the rollback record: {error}"));
@@ -3616,40 +3687,21 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     let manifest_items = items(&loaded.records);
     let current_items = items(&current);
     // Decide everything before touching anything: a refusal here
-    // leaves the tree as it was. F-168: validate both item lists in
-    // the core exactly once, then decide by a single merge over the
-    // two digest-sorted lists (the merge is the per-index
-    // `decide_recorded`/`decide_current` decision on validated sorted
-    // lists: absent or differing item -> Restore, identical -> Keep,
-    // current-only -> Remove). Calling the per-index core functions
-    // in a loop revalidated both lists on every index, which is
-    // quadratic on a maximal-but-legal tree.
+    // leaves the tree as it was. F-123/F-168: validate both item lists
+    // in the core exactly once, then decide by the single linear merge
+    // in `decide_merge` over the validated digest-sorted lists (the
+    // per-index `decide_recorded`/`decide_current` decision: absent or
+    // differing item -> Restore, identical -> Keep, current-only ->
+    // Remove). Calling the per-index core functions in a loop
+    // revalidated both lists on every index, which is quadratic on a
+    // maximal-but-legal tree.
     if manifest_items.is_empty()
         || !snapshot::sorted_unique(&manifest_items)
         || !snapshot::sorted_unique(&current_items)
     {
         return Outcome::Refused("the core refused an item list".to_string());
     }
-    // F-152: the decision itself is the proved core's per-index
-    // `decide_recorded`/`decide_current`, called here for every index —
-    // not a shell reimplementation of the merge. Any `None` (or an act
-    // the other side cannot produce) refuses the whole rollback.
-    let mut restores: Vec<usize> = Vec::new();
-    let mut removes: Vec<usize> = Vec::new();
-    for index in 0..loaded.records.len() {
-        match snapshot::decide_recorded(&manifest_items, &current_items, index) {
-            Some(snapshot::Act::Restore) => restores.push(index),
-            Some(snapshot::Act::Keep) => {}
-            _ => return Outcome::Refused("the core refused an item list".to_string()),
-        }
-    }
-    for index in 0..current.len() {
-        match snapshot::decide_current(&manifest_items, &current_items, index) {
-            Some(snapshot::Act::Remove) => removes.push(index),
-            Some(snapshot::Act::Keep) => {}
-            _ => return Outcome::Refused("the core refused an item list".to_string()),
-        }
-    }
+    let (restores, removes) = decide_merge(&loaded.records, &current);
     // Preflight the segment before touching anything: replay it and
     // build the record at its end. The lock itself was acquired before
     // load/decide (F-65), so it is already held here.
@@ -5473,6 +5525,30 @@ mod tests {
             snapshot::decide_current(&sorted, &sorted, 0),
             Some(snapshot::Act::Keep)
         ));
+    }
+
+    #[test]
+    fn decide_merge_restores_removes_and_keeps() {
+        // F-123: the linear merge reproduces the per-index core
+        // decision: identical item keeps, differing item restores,
+        // manifest-only restores, current-only removes.
+        let record = |tag: u8, content: u8| {
+            let mut item = [0u8; snapshot::ITEM];
+            item[0] = tag;
+            item[32] = content;
+            Recorded {
+                rel: String::new(),
+                bytes: Vec::new(),
+                item,
+            }
+        };
+        let manifest = vec![record(1, 9), record(3, 9), record(4, 9)];
+        let current = vec![record(1, 9), record(2, 9), record(3, 8)];
+        let (restores, removes) = decide_merge(&manifest, &current);
+        assert_eq!(restores, vec![1, 2]);
+        assert_eq!(removes, vec![1]);
+        let (restores, removes) = decide_merge(&current, &current);
+        assert!(restores.is_empty() && removes.is_empty());
     }
 
     #[test]
