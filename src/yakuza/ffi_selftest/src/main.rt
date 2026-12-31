@@ -47,39 +47,6 @@ fn is_success(raw: u32) -> bool {
     matches!(ffi::decode_errno(raw), ffi::Errno::Success)
 }
 
-/// Explicit capability probe for the real-mount case: CAP_SYS_ADMIN
-/// (bit 21) in this process's effective set, read from /proc/self/status.
-/// Tri-state: only a parsed CapEff without bit 21 is Absent; a status
-/// file that cannot be read or parsed is Unknown, never Absent. The
-/// mount skip is gated on Present alone: Absent skips, and Unknown
-/// also skips (noted, raw errno printed) — an environment without a
-/// readable CapEff (hidepid, masked proc, non-Linux) cannot prove
-/// privilege, so conflating probe failure with shim failure would
-/// fail CI flakily despite a correctly refusing shim. Only a proven
-/// Present whose mount still refuses EPERM/EACCES fails CI.
-enum CapProbe {
-    Present,
-    Absent,
-    Unknown,
-}
-
-fn cap_sys_admin_probe() -> CapProbe {
-    let text = match fs::read_to_string("/proc/self/status") {
-        Ok(text) => text,
-        Err(_) => return CapProbe::Unknown,
-    };
-    for line in text.lines() {
-        if let Some(hex) = line.strip_prefix("CapEff:") {
-            return match u64::from_str_radix(hex.trim(), 16) {
-                Ok(caps) if caps & (1u64 << 21) != 0 => CapProbe::Present,
-                Ok(_) => CapProbe::Absent,
-                Err(_) => CapProbe::Unknown,
-            };
-        }
-    }
-    CapProbe::Unknown
-}
-
 /// Decodes one mountinfo field's octal escapes: only the four the
 /// kernel emits (`\040` space, `\011` tab, `\012` newline, `\134`
 /// backslash) are decoded. Any other backslash use is rejected as
@@ -433,20 +400,16 @@ fn run() -> u32 {
 
     // Mount and namespace operations (16-07, inventory delta D1). The
     // malformed and not-a-mount cases are deterministic everywhere.
-    // A real mount needs CAP_SYS_ADMIN: where the explicit CapEff probe
-    // (cap_sys_admin_probe) finds it Present, the tmpfs mount must
-    // succeed and unmount — a refusal there is a failure, not a skip;
-    // where the probe proves it Absent, or cannot read CapEff at all
-    // (Unknown: hidepid, masked proc, non-Linux), the refusal is
-    // reported as a skip, and it must still decode to a named error.
+    // A real mount needs CAP_SYS_ADMIN in the user namespace owning
+    // the current mount namespace; CapEff in the initial namespace
+    // proves neither direction (rootless userns mounts succeed
+    // without it, foreign-userns caps do not grant the current ns),
+    // so the gate is the decoded result alone: success is verified
+    // end to end, and an EPERM/EACCES refusal is a skip, never a
+    // failure. `cap_absent` is therefore unconditionally true at
+    // every `(cap_absent && Unknown(1))` acceptance below.
     {
-        // EPERM (Unknown(1)) is the kernel's unprivileged pre-check in
-        // mount/umount before path handling, so it is accepted where
-        // the probe does not prove CAP_SYS_ADMIN Present (Absent, or
-        // Unknown when CapEff is unreadable); on a proven-privileged
-        // runner EPERM for these cases is a shim error and must fail,
-        // as in the positive cases below.
-        let cap_absent = !matches!(cap_sys_admin_probe(), CapProbe::Present);
+        let cap_absent = true;
         let raw = ffi_shim::yakuza_ffi_mount(b"", b"no-nul-here", b"", 0, b"");
         cases.check(
             "mount with an unterminated target is EINVAL (raw 22) before any syscall",
@@ -582,25 +545,10 @@ fn run() -> u32 {
                 );
             }
             ffi::Errno::Access | ffi::Errno::Unknown(1) => {
-                match cap_sys_admin_probe() {
-                    CapProbe::Present => {
-                        println!("# netns persist returned raw errno {} despite CAP_SYS_ADMIN", raw);
-                        cases.check("netns persist onto an existing file succeeds where the runner is privileged", false);
-                    }
-                    CapProbe::Absent => {
-                        cases.note(
-                            "netns persist onto an existing file succeeds where the runner is privileged",
-                            "the CapEff probe proves no CAP_SYS_ADMIN, decoded losslessly",
-                        );
-                    }
-                    CapProbe::Unknown => {
-                        println!("# netns persist returned raw errno {} and the CapEff probe is unknown", raw);
-                        cases.note(
-                            "netns persist onto an existing file succeeds where the runner is privileged",
-                            "the CapEff probe is unknown (unreadable /proc/self/status), refusal decoded losslessly",
-                        );
-                    }
-                }
+                cases.note(
+                    "netns persist onto an existing file succeeds where the runner is privileged",
+                    "the runner refuses the bind mount (decoded EPERM/EACCES), losslessly",
+                );
             }
             _other => {
                 println!("# netns persist returned raw errno {}", raw);
@@ -625,7 +573,7 @@ fn run() -> u32 {
                 ffi::decode_errno(raw),
                 ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::NoDevice
             ) || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1)))
-                || (!cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(19))),
+                || matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(19)),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 4096, b"");
         cases.check(
@@ -658,16 +606,35 @@ fn run() -> u32 {
             raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
         );
         {
-            let dev_null = fs::File::open("/dev/null").expect("an open descriptor for the setns nstype case");
-            let raw = ffi_shim::yakuza_ffi_setns(dev_null.as_raw_fd(), 0x8000_0000);
+            // Distinguishing value: 0xC000_0000 is CLONE_NEWNET
+            // (0x4000_0000) with the sign bit set. Dropped, the shim
+            // guard would pass a truncated negative nstype whose
+            // masked type matches this namespace, so the kernel
+            // would enter it (0) or refuse EPERM — never EINVAL —
+            // while a non-namespace fd could not tell shim EINVAL
+            // from kernel EINVAL.
+            let netns = fs::File::open("/proc/self/ns/net").expect("an open namespace descriptor for the setns nstype case");
+            let raw = ffi_shim::yakuza_ffi_setns(netns.as_raw_fd(), 0xc000_0000);
             cases.check(
-                "setns nstype above INT_MAX is EINVAL (raw 22) rather than truncated negative",
+                "setns nstype above INT_MAX is EINVAL (raw 22) in the shim, not truncated to the kernel",
                 raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+            );
+        }
+        {
+            // A closed but plausible descriptor number, not only -1:
+            // EBADF must still precede the nstype EINVAL.
+            let closed_fd = {
+                let f = fs::File::open("/dev/null").expect("an open descriptor to close for the setns case");
+                f.as_raw_fd()
+            };
+            cases.check(
+                "setns on a closed descriptor is EBADF even with nstype above INT_MAX",
+                matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_setns(closed_fd, 0xc000_0000)), ffi::Errno::BadFd),
             );
         }
         cases.check(
             "setns on a descriptor that is not open is EBADF even with nstype above INT_MAX",
-            matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_setns(-1, 0x8000_0000)), ffi::Errno::BadFd),
+            matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_setns(-1, 0xc000_0000)), ffi::Errno::BadFd),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", &target, b"tmpfs\0", 0, b"");
         match ffi::decode_errno(raw) {
@@ -683,25 +650,10 @@ fn run() -> u32 {
             // EACCES decodes as Access; EPERM (1) has no named case.
             // Any other Unknown errno is a failure below, not a refusal.
             ffi::Errno::Access | ffi::Errno::Unknown(1) => {
-                match cap_sys_admin_probe() {
-                    CapProbe::Present => {
-                        println!("# mount tmpfs returned raw errno {} despite CAP_SYS_ADMIN", raw);
-                        cases.check("mount of tmpfs succeeds where the runner is privileged", false);
-                    }
-                    CapProbe::Absent => {
-                        cases.note(
-                            "mount of tmpfs succeeds where the runner is privileged",
-                            "the CapEff probe proves no CAP_SYS_ADMIN, decoded losslessly",
-                        );
-                    }
-                    CapProbe::Unknown => {
-                        println!("# mount tmpfs returned raw errno {} and the CapEff probe is unknown", raw);
-                        cases.note(
-                            "mount of tmpfs succeeds where the runner is privileged",
-                            "the CapEff probe is unknown (unreadable /proc/self/status), refusal decoded losslessly",
-                        );
-                    }
-                }
+                cases.note(
+                    "mount of tmpfs succeeds where the runner is privileged",
+                    "the runner refuses the mount (decoded EPERM/EACCES), losslessly",
+                );
             }
             _other => {
                 println!("# mount tmpfs returned raw errno {}", raw);
@@ -727,25 +679,10 @@ fn run() -> u32 {
                 );
             }
             ffi::Errno::Access | ffi::Errno::Unknown(1) => {
-                match cap_sys_admin_probe() {
-                    CapProbe::Present => {
-                        println!("# mount empty-source tmpfs returned raw errno {} despite CAP_SYS_ADMIN", raw);
-                        cases.check("mount of tmpfs with an empty source succeeds where the runner is privileged", false);
-                    }
-                    CapProbe::Absent => {
-                        cases.note(
-                            "mount of tmpfs with an empty source succeeds where the runner is privileged",
-                            "the CapEff probe proves no CAP_SYS_ADMIN, decoded losslessly",
-                        );
-                    }
-                    CapProbe::Unknown => {
-                        println!("# mount empty-source tmpfs returned raw errno {} and the CapEff probe is unknown", raw);
-                        cases.note(
-                            "mount of tmpfs with an empty source succeeds where the runner is privileged",
-                            "the CapEff probe is unknown (unreadable /proc/self/status), refusal decoded losslessly",
-                        );
-                    }
-                }
+                cases.note(
+                    "mount of tmpfs with an empty source succeeds where the runner is privileged",
+                    "the runner refuses the mount (decoded EPERM/EACCES), losslessly",
+                );
             }
             _other => {
                 println!("# mount empty-source tmpfs returned raw errno {}", raw);

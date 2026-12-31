@@ -448,10 +448,14 @@ static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
 
 // Heap-copies one wire-form string into a NUL-terminated buffer sized
 // exactly to it; the caller owns and frees it (free(NULL) is a no-op).
-// No fixed length cap and no stack buffer: an overlong string reaches
-// the kernel, which reports its own errno (e.g. ENAMETOOLONG for a
-// path past PATH_MAX) instead of a shim-invented EINVAL, so no
+// No stack buffer, and a finite cap far above PATH_MAX (1 MiB of
+// wire bytes): within it an overlong string reaches the kernel,
+// which reports its own errno (e.g. ENAMETOOLONG for a path past
+// PATH_MAX) instead of a shim-invented EINVAL, so no
 // truncation-class failure is masked as a malformed-buffer error.
+// Past the cap the answer is ENAMETOOLONG without scanning or
+// copying the caller's claimed length, so a huge buffer cannot
+// force a huge allocation the kernel would have rejected cheaply.
 // EINVAL is reserved for the malformed wire form (no NUL, bytes after
 // the NUL, or a lone NUL where a string is required); allocation
 // failure is ENOMEM. `empty_mode` says what an empty buffer means:
@@ -490,12 +494,15 @@ static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
     *out = empty;
     return 0;
   }
+  // Refuse past 1 MiB before scanning or copying: len <= cap keeps
+  // n + 1 overflow-free, and the cap sits far above PATH_MAX so no
+  // path the kernel could accept is refused here.
+  if (len > 1024u * 1024u) {
+    return as_errno(ENAMETOOLONG);
+  }
   size_t n = 0;
   if (wire_len(bytes, len, &n) != 0 || (n == 0 && empty_mode != 2)) {
     return as_errno(EINVAL);
-  }
-  if (n >= SIZE_MAX) {
-    return as_errno(ENOMEM);
   }
   char *copy = malloc(n + 1);
   if (copy == NULL) {
@@ -603,11 +610,27 @@ uint32_t yakuza_ffi_umount(const uint8_t *target, size_t target_len,
 // duplicate also preserves EBADF-before-EINVAL ordering for an
 // out-of-range nstype. Callers must still not close/reuse `fd`
 // concurrently with this call absent exclusive ownership up to the
-// duplicate.
+// duplicate. setns itself needs no new descriptor, so when the
+// duplicate fails only because the process is at its descriptor
+// limit (EMFILE/ENFILE) or out of memory (ENOMEM) the call falls
+// back to a direct syscall on `fd` rather than failing a valid
+// namespace entry the kernel could have performed; the failed
+// duplicate already proved `fd` open, so the nstype guard still
+// fires after that EBADF proof.
 uint32_t yakuza_ffi_setns(int32_t fd, uint32_t nstype) {
   int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
   if (dup_fd < 0) {
-    return current_errno();
+    int dup_err = errno;
+    if (dup_err == EMFILE || dup_err == ENFILE || dup_err == ENOMEM) {
+      if (nstype > (uint32_t)INT_MAX) {
+        return as_errno(EINVAL);
+      }
+      if (syscall(SYS_setns, fd, (int)nstype) != 0) {
+        return current_errno();
+      }
+      return 0;
+    }
+    return as_errno(dup_err);
   }
   if (nstype > (uint32_t)INT_MAX) {
     close(dup_fd);

@@ -99,10 +99,13 @@ unsafe extern "C" {
     /// (as for umount/setns). At the C ABI, a NULL byte pointer with
     /// len > 0 is likewise EINVAL for every string argument here
     /// (the Rust `&[u8]` wrappers cannot express it).
-    /// Strings are heap-copied at their exact wire length with no
-    /// fixed cap, so an overlong path reaches the kernel and returns
-    /// its raw errno (e.g. ENAMETOOLONG) rather than a shim EINVAL;
-    /// EINVAL covers only a malformed wire form, ENOMEM a failed copy.
+    /// Strings are heap-copied at their exact wire length up to a
+    /// 1 MiB cap far above PATH_MAX, so an overlong path within the
+    /// cap reaches the kernel and returns its raw errno (e.g.
+    /// ENAMETOOLONG) rather than a shim EINVAL, while a wire buffer
+    /// past the cap is refused ENAMETOOLONG without being scanned
+    /// or copied; EINVAL covers only a malformed wire form, ENOMEM
+    /// a failed copy.
     #[total]
     pub safe fn yakuza_ffi_mount(source: &[u8], target: &[u8], fstype: &[u8], flags: u32, data: &[u8]) -> u32
         ensures { result < 4096 };
@@ -120,7 +123,12 @@ unsafe extern "C" {
     /// shim duplicates the descriptor first, pinning the same open
     /// file description against concurrent close/reuse; the caller
     /// must still hold exclusive ownership of `fd` up to that
-    /// duplicate (no concurrent close/reuse during the call).
+    /// duplicate (no concurrent close/reuse during the call). If
+    /// the duplicate alone fails at the descriptor limit
+    /// (EMFILE/ENFILE) or out of memory (ENOMEM), the shim falls
+    /// back to a direct syscall on `fd` — setns needs no new
+    /// descriptor — keeping the EBADF-before-EINVAL proof the
+    /// duplicate's failure already gives.
     #[total]
     pub safe fn yakuza_ffi_setns(fd: i32, nstype: u32) -> u32
         ensures { result < 4096 };
