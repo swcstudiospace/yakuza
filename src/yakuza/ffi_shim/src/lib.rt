@@ -124,8 +124,9 @@ unsafe extern "C" {
     /// same pinned scope subset as create) into the first 16 opaque
     /// bytes of `out_cookie` (16-09): the kernel's current single
     /// u64 cookie in the first 8 bytes, the following 8 bytes
-    /// zero padding today (unused; retained for the 16-byte wire
-    /// layout; callers must not rely on their contents) (a
+    /// unspecified (the shim currently writes zero there; unused,
+    /// retained for the 16-byte wire layout; callers must not
+    /// rely on their contents) (a
     /// zero cookie means none exists). `out_cookie` must have room
     /// for at least 16 bytes; a larger buffer is accepted, its
     /// first 16 bytes are written and the rest are untouched.

@@ -65,11 +65,21 @@ fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno
 }
 
 fn read_text_file(path: &std::path::Path) -> Option<String> {
+    // Bounded read: a kernel config is well under this cap, and an
+    // oversized or crafted file must fail closed (None) rather than
+    // exhaust memory in read_to_end.
+    const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
     match fs::File::open(path) {
         Ok(mut file) => {
             let mut bytes: Vec<u8> = Vec::new();
-            match file.read_to_end(&mut bytes) {
-                Ok(_) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            match file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes) {
+                Ok(_) => {
+                    if (bytes.len() as u64) <= MAX_CONFIG_BYTES {
+                        Some(String::from_utf8_lossy(&bytes).into_owned())
+                    } else {
+                        None
+                    }
+                }
                 Err(_) => None,
             }
         }
@@ -122,67 +132,40 @@ fn kernel_has_sched_core() -> Option<bool> {
         None => {}
     }
     // /proc/config.gz is gzip-compressed and std has no decoder here;
-    // decompress it through the shell the cases above already use,
-    // into a temporary file, and remove that file again. The path is
-    // never interpolated into the shell command: it travels as a
-    // separate argv element that the (fixed) script expands as the
-    // quoted "$1", so a TMPDIR holding quotes or shell metacharacters
-    // cannot break out of the redirection. The file lives in a
-    // fresh owner-only (0700) directory created for this attempt and
-    // is created with create_new (O_EXCL, mode 0600): the shell's
-    // later redirection reopens it by name, so O_EXCL alone at a
-    // predictable path in a shared TMPDIR would not stop another
-    // user replacing the file between creation and spawn, but no
-    // other user can traverse or replace entries in the private
-    // directory. On a collision the next numbered name is tried.
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let mut created: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
-    for attempt in 0..100u32 {
-        let dir = std::env::temp_dir().join(format!(
-            "yakuza-sched-core-config-{}-{}",
-            process::id(),
-            attempt
-        ));
-        if fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
-            continue;
+    // decompress it through a piped child process instead of a
+    // temporary file: no shell redirection, no by-name reopen, and
+    // no TMPDIR race. The read is bounded (same cap as
+    // read_text_file) and the child is killed once the cap is hit,
+    // so a huge or crafted config.gz cannot exhaust memory or hang
+    // this case; an oversized read fails closed (None). The config
+    // path is a fixed argv element, never interpolated into a shell
+    // string.
+    const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+    for program in ["gzip", "zcat"] {
+        let mut command = process::Command::new(program);
+        if program == "gzip" {
+            command.arg("-dc");
         }
-        let candidate = dir.join("config");
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate)
-        {
-            Ok(_) => {
-                created = Some((dir, candidate));
-                break;
-            }
-            Err(_) => {
-                let _ = fs::remove_dir(&dir);
-            }
+        command.arg("/proc/config.gz");
+        command.stdout(process::Stdio::piped());
+        command.stderr(process::Stdio::null());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => continue,
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        let read_ok = match child.stdout.take() {
+            Some(mut out) => out.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).is_ok(),
+            None => false,
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        if read_ok && (bytes.len() as u64) <= MAX_CONFIG_BYTES {
+            return sched_core_config(&String::from_utf8_lossy(&bytes));
         }
+        return None;
     }
-    let (tmp_dir, tmp) = match created {
-        Some(pair) => pair,
-        None => return None,
-    };
-    let mut args: Vec<u8> = b"-c\0".to_vec();
-    args.extend(b"zcat /proc/config.gz > \"$1\" 2>/dev/null || gzip -dc /proc/config.gz > \"$1\"");
-    args.push(0);
-    args.extend(b"sh\0");
-    args.extend(format!("{}", tmp.display()).as_bytes());
-    args.push(0);
-    args.push(0);
-    let mut found: Option<bool> = None;
-    if matches!(spawn_and_wait(b"/bin/sh\0", &args), Ok(ffi::ExitState::Exited(0))) {
-        match read_text_file(&tmp) {
-            Some(text) => found = sched_core_config(&text),
-            None => {}
-        }
-    }
-    let _ = fs::remove_file(&tmp);
-    let _ = fs::remove_dir(&tmp_dir);
-    found
+    None
 }
 
 /// Signalling through the handle: the live process is found, a bad
@@ -575,79 +558,56 @@ fn run() -> u32 {
                 ffi::Errno::Invalid
             ),
         );
-        // Spawn and park the witness thread *before* creating the
-        // cookie. Spawn alone does not synchronise the sibling
-        // reaching its read, so the witness first writes a ready
-        // byte back on the same pair, and main reads that byte
-        // before calling create: only then is the sibling known
-        // to be parked (about to block in its release read)
-        // pre-creation, rather than merely spawned and free to
-        // read the already-buffered release byte after create
-        // returns. This proves only that the cookie is on the
-        // caller's thread group (not pid 1), not TGID-vs-PID scope
-        // handling: a core cookie is stored on the thread-group
-        // leader and shared by the whole group, and
-        // sched_core_create(PIDTYPE_PID, any tid in the group)
-        // sets it via sched_core_get_group on that leader. Main is
-        // the leader, so even if create/get ignored scope and used
-        // PIDTYPE_PID(main tid), the parked sibling's get(1) would
-        // read the identical cookie. Do not rely on this witness to
-        // validate scope dispatch. The parked thread waits on one
-        // byte of a socket pair released after create returns.
-        let (mut release, parked_rx) = UnixStream::pair().expect("a socket pair to park the witness thread");
-        let parked = std::thread::spawn(move || {
-            let mut parked_rx = parked_rx;
-            let _ = parked_rx.write_all(&[1u8]);
-            let mut byte: Vec<u8> = vec![0; 1];
-            let _ = parked_rx.read(&mut byte);
-            let mut thread_cookie: Vec<u8> = vec![0; 16];
-            let thread_raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut thread_cookie);
-            (thread_raw, thread_cookie)
+        // A non-leader thread creates the TGID cookie, so scope
+        // dispatch is actually distinguished: main is the thread-
+        // group leader, the creator is not. If create(1) were
+        // (mis)dispatched as PIDTYPE_PID, the cookie would land on
+        // the creator thread alone and the leader's get(1) below
+        // would read zero; if get(1) were misdispatched as
+        // PIDTYPE_PID, the creator's own get(1) would read zero
+        // while the leader's TGID get(1) reads the cookie. The
+        // Success arm asserts both threads read the same non-zero
+        // u64 cookie, which fails under either misdispatch. Join
+        // synchronises creator and leader; no parked socket pair is
+        // needed. A panicked creator joins as Err and FAILs below.
+        let creator = std::thread::spawn(move || {
+            let create_raw = ffi_shim::yakuza_ffi_sched_core_create(1);
+            let mut creator_cookie: Vec<u8> = vec![0; 16];
+            let get_raw = if is_success(create_raw) {
+                ffi_shim::yakuza_ffi_sched_core_get(1, &mut creator_cookie)
+            } else {
+                create_raw
+            };
+            (create_raw, get_raw, creator_cookie)
         });
-        let mut ready_byte: Vec<u8> = vec![0; 1];
-        let parked_ready = matches!(release.read(&mut ready_byte), Ok(1)) && ready_byte[0] == 1;
-        let raw = ffi_shim::yakuza_ffi_sched_core_create(1);
-        // The release write's result is checked, and the parked
-        // thread is joined (and its result checked) before any
-        // get(1) below runs: if the write failed, dropping `release`
-        // closes the pair so the parked read ends instead of
-        // blocking forever, and if the parked closure panicked its
-        // join reports Err here, before main's get(1) can race a
-        // thread that never read the cookie. The parked get itself
-        // is scope 1, PIDTYPE_TGID explicitly, above.
-        let released = release.write_all(&[1u8]).is_ok();
-        if !released {
-            drop(release);
-        }
-        let parked_result = parked.join();
-        let parked_panicked = parked_result.is_err();
+        let creator_result = creator.join();
+        let creator_panicked = creator_result.is_err();
+        let raw = match &creator_result {
+            Ok((create_raw, _, _)) => *create_raw,
+            Err(_) => 4095,
+        };
         match ffi::decode_errno(raw) {
             ffi::Errno::Success => {
                 let mut cookie: Vec<u8> = vec![0; 16];
                 let raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut cookie);
-                // The created cookie must be on the calling thread
-                // group, not on pid 1: the parked-before-creation
-                // sibling reads the same cookie at scope 1. As noted
-                // above this does not distinguish TGID from PID scope
-                // handling, since the cookie lives on the group leader.
                 // Only the wire contract is asserted: the cookie
                 // reads back non-zero in its first 8 bytes (the
-                // kernel's current single-u64 cookie). Bytes 8..16
-                // are not asserted: the shim zero-pads them today,
-                // but their contents are not part of the wire
-                // contract, and a kernel writing a full 16-byte
-                // cookie must not fail this case spuriously.
-                // `parked_result` was already joined and checked
-                // above, before this thread's get(1) ran.
-                let expected = cookie.clone();
-                let on_caller = parked_ready
-                    && released
-                    && match parked_result {
-                        Ok((thread_raw, thread_cookie)) => {
-                            is_success(thread_raw) && thread_cookie == expected
-                        }
-                        Err(_) => false,
-                    };
+                // kernel's current single-u64 cookie) and the
+                // non-leader creator read the same first 8 bytes at
+                // scope 1 (see above for why this distinguishes TGID
+                // from PID dispatch). Bytes 8..16 are never asserted:
+                // their contents are not part of the wire contract
+                // (lib.rt: callers must not rely on them), so neither
+                // the shim's current zero padding nor a future full
+                // 16-byte kernel cookie may fail this case.
+                // `creator_result` was already joined above.
+                let on_caller = match creator_result {
+                    Ok((_, creator_get_raw, creator_cookie)) => {
+                        is_success(creator_get_raw)
+                            && (0..8).all(|i| creator_cookie[i] == cookie[i])
+                    }
+                    Err(_) => false,
+                };
                 cases.check(
                     "a created cookie reads back non-zero",
                     is_success(raw)
@@ -656,10 +616,13 @@ fn run() -> u32 {
                 );
                 let mut wide: Vec<u8> = vec![0xA5; 32];
                 let raw_wide = ffi_shim::yakuza_ffi_sched_core_get(1, &mut wide);
+                // Only the documented contract: first 8 bytes are
+                // the u64 cookie; bytes 8..16 are unspecified (not
+                // asserted); bytes past 16 are untouched.
                 cases.check(
                     "sched_core get into a wider-than-16 buffer succeeds",
                     is_success(raw_wide)
-                        && (0..16).all(|i| wide[i] == cookie[i])
+                        && (0..8).all(|i| wide[i] == cookie[i])
                         && (16..32).all(|i| wide[i] == 0xA5),
                 );
                 // SHARE_FROM only succeeds when the caller has no
@@ -692,10 +655,9 @@ fn run() -> u32 {
             // are registered as SKIP so the case count matches the
             // Success arm.
             ffi::Errno::NoSys | ffi::Errno::NotSupported => {
-                // `parked_result` was joined and checked above: a
-                // panicked (or never-released) witness is a failure,
-                // not a kernel refusal, so it cannot SKIP.
-                if parked_panicked || !parked_ready || !released {
+                // `creator_result` was joined above: a panicked
+                // creator is a failure, not a kernel refusal.
+                if creator_panicked {
                     cases.check("a created cookie reads back non-zero", false);
                     cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
                     cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
@@ -724,16 +686,19 @@ fn run() -> u32 {
                 // create/get argument bug both return it, so treating
                 // it as unavailable would mask the bug as a SKIP.
                 // Kernel-config evidence is authoritative when a
-                // source states it; with none, only ENOSYS/EOPNOTSUPP/
-                // ENODEV on both probes SKIPs, and a successful
+                // source states it; with none, only ENOSYS/EOPNOTSUPP
+                // on both probes SKIPs, and a successful
                 // known-good get(0) probe (pid 0, calling thread)
                 // proves a core-scheduling kernel, so EINVAL on
-                // create FAILs. EINVAL probes with no config evidence
-                // therefore FAIL closed.
+                // create FAILs. ENODEV is not "unavailable": a kernel
+                // without CONFIG_SCHED_CORE answers EINVAL, so ENODEV
+                // signals a different failure (e.g. wrong pidtype
+                // handling) and must FAIL, not SKIP. EINVAL probes
+                // with no config evidence therefore FAIL closed.
                 let unavailable = |raw: u32| {
                     matches!(
                         ffi::decode_errno(raw),
-                        ffi::Errno::NoSys | ffi::Errno::NotSupported | ffi::Errno::NoDevice
+                        ffi::Errno::NoSys | ffi::Errno::NotSupported
                     )
                 };
                 let kernel_without = match kernel_has_sched_core() {
@@ -741,7 +706,7 @@ fn run() -> u32 {
                     Some(true) => false,
                     None => unavailable(probe_raw) && unavailable(probe0_raw),
                 };
-                if !parked_panicked && parked_ready && released && kernel_without {
+                if !creator_panicked && kernel_without {
                     cases.note(
                         "a created cookie reads back non-zero",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
