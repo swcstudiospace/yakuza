@@ -19,6 +19,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::{fs, process};
 
@@ -46,6 +47,7 @@ impl Cases {
             self.note(name, "create succeeded but no cookie materialised on this kernel (core scheduling not applied here, e.g. no SMT topology); the layer's answers decoded losslessly");
         } else {
             self.check(name, ok);
+        }
     }
 }
 
@@ -99,6 +101,10 @@ fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno
         other => Err(other),
     }
 }
+
+/// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer
+/// unless this is set (the ledger_verify/chainfile pattern).
+const O_NONBLOCK: i32 = 0o4000;
 
 /// Bounded, non-blocking read of a regular file only, returning its
 /// text and opened-file identity (dev, ino). A FIFO or other
@@ -1367,4 +1373,4 @@ fn main() {
         process::exit(sched_core_fresh_share_probe(&argv[2], &argv[3]));
     }
     process::exit(run() as i32);
-}}
+}
