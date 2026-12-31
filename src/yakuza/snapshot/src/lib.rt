@@ -3,7 +3,9 @@
 //! Snapshots of a sandbox's recorded files, bound to a ledger checkpoint, and the decision of
 //! what a rollback must do.
 //!
-//! A snapshot is taken over a sorted list of files. An item is 72 bytes: the SHA-256 digest of
+//! A snapshot is taken over a list of files sorted by path digest, byte-wise ascending —
+//! not by path text, whose order digest order does not follow. The shell must sort items
+//! by path digest before writing a manifest or deciding a rollback. An item is 72 bytes: the SHA-256 digest of
 //! the file's relative path (32 bytes), the SHA-256 digest of its contents (32 bytes) and its
 //! length (8 bytes, most significant first). An entry is an item chained like a ledger record:
 //! the digest of the entry before it (32 bytes) in front of the item, 104 bytes in all. A
@@ -23,7 +25,16 @@
 //! Rollback is decided here, not in the tool that applies it: for each recorded item, keep it
 //! if the current tree's item is identical and restore it otherwise (a missing file's item is
 //! simply absent); for each current item with no recorded one, remove it. Either list being
-//! unsorted or holding a path digest twice is a refusal, never a partial plan.
+//! unsorted by path digest or holding a path digest twice is a refusal, never a partial plan. An empty
+//! manifest is a refusal everywhere, not only in the `decide` functions: `replay` (and so `holds`)
+//! refuses a zero-entry manifest, and both `decide` functions refuse an empty item list, so no caller
+//! can authorise a zero-entry snapshot as valid. A failed walk that produced no items must never
+//! authorise removing every current file.
+//!
+//! Work is bounded in the core, not only described for the shell: item lists and manifests over
+//! `MAX_ITEMS` entries, and inputs over the digest bound in `sha256`, are refused before any
+//! scanning or hashing. The per-index `decide`/`find` scans are linear in the list, so the bound
+//! is what caps the repeated work when a shell iterates every index.
 
 #![targets("x86_64-linux")]
 #![total]
@@ -39,8 +50,16 @@ pub const ITEM: usize = 72;
 /// The length of the manifest header.
 pub const HEADER: usize = 48;
 
-/// The digest of a byte string: a file's contents, or its relative path's bytes.
-pub fn digest(bytes: &[u8]) -> [u8; 32] {
+/// The most entries an item list or manifest may hold in the core. Over
+/// this, every entry point below refuses before scanning or hashing, so
+/// the linear `sorted_unique`/`find` scans a per-index `decide` repeats
+/// cannot be forced into unbounded quadratic/cubic work by an oversized
+/// input (the shell may impose a tighter bound, never a looser one).
+pub const MAX_ITEMS: usize = 65_536;
+
+/// The digest of a byte string: a file's contents, or its relative path's bytes, or `None`
+/// if the input exceeds the digest bound or a block does not view as 64 bytes.
+pub fn digest(bytes: &[u8]) -> Option<[u8; 32]> {
     sha256::digest(bytes)
 }
 
@@ -69,23 +88,24 @@ fn binds(header: &[u8; HEADER], at: &ledger::Checkpoint, entries: u64) -> bool {
         && header[40..48] == at.count.to_be_bytes()[..]
 }
 
-/// The root of a manifest with no entries yet: the chain starts at its header.
-pub fn begin(header: &[u8; HEADER]) -> Root {
-    Root {
-        count: 0,
-        head: sha256::digest(header),
-    }
+/// The root of a manifest with no entries yet: the chain starts at its header, or `None`
+/// if the header's digest cannot be taken (see `digest`).
+pub fn begin(header: &[u8; HEADER]) -> Option<Root> {
+    let Some(head) = sha256::digest(header) else {
+        return None;
+    };
+    Some(Root { count: 0, head })
 }
 
 /// The entry that comes after `at`, recording the item (path digest, content digest, length),
-/// or `None` if no more can be numbered.
+/// or `None` if `MAX_ITEMS` entries already exist.
 pub fn write(
     at: &Root,
     path: [u8; 32],
     content: [u8; 32],
     len: u64,
 ) -> Option<[u8; ENTRY]> {
-    if at.count == u64::MAX {
+    if at.count >= MAX_ITEMS as u64 {
         return None;
     }
     let mut entry = [0u8; ENTRY];
@@ -101,33 +121,41 @@ fn follows(at: &Root, entry: &[u8; ENTRY]) -> bool {
     entry[0..32] == at.head[..]
 }
 
-/// The root after one more entry, or `None` if the entry does not follow `at`.
+/// The root after one more entry, or `None` if the entry does not follow `at` or
+/// `MAX_ITEMS` entries already exist.
 pub fn advance(at: &Root, entry: &[u8; ENTRY]) -> Option<Root> {
-    if at.count == u64::MAX || !follows(at, entry) {
+    if at.count >= MAX_ITEMS as u64 || !follows(at, entry) {
         return None;
     }
+    let Some(head) = sha256::digest(entry) else {
+        return None;
+    };
     Some(Root {
         count: at.count + 1,
-        head: sha256::digest(entry),
+        head,
     })
 }
 
 /// Where a manifest ends if it is bound to `at`, has the header's number of entries, and each
 /// of its entries follows from its header, or `None` if one does not, the header does not
-/// bind, or the manifest ends inside an entry.
+/// bind, the manifest ends inside an entry, the manifest is empty (a zero-entry header never
+/// holds, whoever the caller is), or it exceeds `MAX_ITEMS` entries — the last two refused
+/// before any hashing.
 pub fn replay(
     at: &ledger::Checkpoint,
     header: &[u8; HEADER],
     manifest: &[u8],
 ) -> Option<Root> {
-    if manifest.len() % ENTRY != 0 {
+    if manifest.is_empty() || manifest.len() % ENTRY != 0 || manifest.len() > MAX_ITEMS * ENTRY {
         return None;
     }
     let entries = (manifest.len() / ENTRY) as u64;
     if !binds(header, at, entries) {
         return None;
     }
-    let mut at = begin(header);
+    let Some(mut at) = begin(header) else {
+        return None;
+    };
     for chunk in manifest.chunks_exact(ENTRY) {
         let Ok(entry) = <[u8; ENTRY]>::try_from(chunk) else {
             return None;
@@ -184,7 +212,7 @@ pub fn len(item: &[u8; ITEM]) -> u64 {
 /// Whether a list of items is strictly sorted by path digest: no duplicates, none out of
 /// order. A list that is not a whole number of items is not sorted.
 pub fn sorted_unique(items: &[u8]) -> bool {
-    if items.len() % ITEM != 0 {
+    if items.len() % ITEM != 0 || items.len() > MAX_ITEMS * ITEM {
         return false;
     }
     let mut previous: Option<[u8; 32]> = None;
@@ -206,15 +234,22 @@ pub fn sorted_unique(items: &[u8]) -> bool {
 /// The index of the item with path digest `path` in a sorted list, or `None` if there is none
 /// (or the list is not a whole number of items).
 pub fn find(items: &[u8], want: &[u8; 32]) -> Option<usize> {
-    if items.len() % ITEM != 0 {
+    if items.len() % ITEM != 0 || items.len() > MAX_ITEMS * ITEM {
         return None;
     }
     for (index, chunk) in items.chunks_exact(ITEM).enumerate() {
         let Ok(item) = <[u8; ITEM]>::try_from(chunk) else {
             return None;
         };
-        if path(&item)[..] == want[..] {
+        let held = path(&item);
+        if held[..] == want[..] {
             return Some(index);
+        }
+        // The list is sorted by path digest (the precondition above and
+        // every caller's validation), so past `want` it cannot appear:
+        // stop instead of scanning the rest.
+        if held[..] > want[..] {
+            return None;
         }
     }
     None
@@ -232,10 +267,11 @@ pub enum Act {
 }
 
 /// The act for the recorded item at `index` in a manifest's item list, against the current
-/// tree's item list — or `None` if there is no such item or either list is not sorted and
-/// unique, in which case no act at all may be taken from the pair of lists.
+/// tree's item list — or `None` if the manifest is empty, there is no such item or either
+/// list is not sorted by path digest and unique, in which case no act at all may be taken
+/// from the pair of lists.
 pub fn decide_recorded(manifest: &[u8], current: &[u8], index: usize) -> Option<Act> {
-    if !sorted_unique(manifest) || !sorted_unique(current) {
+    if manifest.is_empty() || !sorted_unique(manifest) || !sorted_unique(current) {
         return None;
     }
     let chunk = manifest.chunks_exact(ITEM).nth(index)?;
@@ -264,9 +300,10 @@ pub fn decide_recorded(manifest: &[u8], current: &[u8], index: usize) -> Option<
 
 /// The act for the current item at `index` in the current tree's item list, against a
 /// manifest's item list — the mirror of `decide_recorded`, for files the snapshot never
-/// recorded.
+/// recorded. `None` if the manifest is empty (see `decide_recorded`): an empty manifest
+/// never decides `Remove` for every current file.
 pub fn decide_current(manifest: &[u8], current: &[u8], index: usize) -> Option<Act> {
-    if !sorted_unique(manifest) || !sorted_unique(current) {
+    if manifest.is_empty() || !sorted_unique(manifest) || !sorted_unique(current) {
         return None;
     }
     let chunk = current.chunks_exact(ITEM).nth(index)?;

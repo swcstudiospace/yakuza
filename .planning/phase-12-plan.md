@@ -63,8 +63,12 @@ old snapshots (retention is an operator policy, not a correctness rule).
 
 The state this phase snapshots is a directory tree of regular files —
 the sandbox's recorded files, which is what the ROADMAP criterion names
-("restores files"). A snapshot is taken over a finite, sorted list of
-entries. An **entry** is 72 bytes:
+("restores files"). A snapshot is taken over a finite list of entries
+sorted by path digest, byte-wise ascending — **not** by path text:
+digest order is unrelated to text order, and the core's
+`sorted_unique`/`find`/`decide_*` compare path digests, so the shell
+must sort items by path digest before chaining a manifest or deciding
+a rollback (§3.1). An **entry** is 72 bytes:
 
 | Bytes | Content |
 | --- | --- |
@@ -141,9 +145,19 @@ path digest, exactly one of:
   created after the snapshot is not part of that state.
 - **Keep** — the entries are identical: touch nothing.
 
-`decide` is total: duplicate path digests in either list, or a current
-list that is not sorted as the manifest is, are refusals (`None`), never
-a partial plan. The shell applies a decision only whole (§3.3).
+`decide` is total: duplicate path digests in either list, or either
+list not sorted by path digest as §2.1 requires (path-text order is
+not digest order), are refusals (`None`), never a partial plan. An
+empty manifest is likewise a refusal everywhere: `replay`/`holds`
+refuse a zero-entry manifest (never only the decide functions, so no
+caller gating on `holds` alone can authorise one), and both decide
+functions refuse an empty item list — it must never decide `Remove`
+for every current file (a failed walk producing an empty list would
+otherwise authorise mass deletion). The core also enforces its own
+bounds before scanning or hashing (`MAX_ITEMS` entries for item
+lists/manifests; the §3.1 per-file byte bound in `digest`), so the
+per-index linear scans cannot be forced into unbounded work. The
+shell applies a decision only whole (§3.3).
 
 ### 2.4 Core interface (names are the plan's; signatures follow the ledger's style)
 
@@ -181,10 +195,18 @@ component.
 ### 3.1 `capture <tree> <store> <count> <head>`
 
 Walks `<tree>` recursively, collects regular files, sorts their relative
-paths byte-wise, and refuses if two paths digest-collide in the sorted
+paths byte-wise for a deterministic walk, digests each path and contents,
+then sorts the resulting 72-byte items by path digest byte-wise (§2.1) —
+that digest order, not the path-text order, is the manifest and `decide`
+order, and both capture and load/rollback rebuild items in it so the
+byte-for-byte mirror comparison (§3.1 below) holds. It refuses if two
+paths digest-collide in the sorted
 list or any single file exceeds the size bound (2^31 bytes — a recorded
 state is read whole, as `ledger_verify` reads its segment; the bound is
-named here so the refusal is a rule, not a surprise). Writes into
+named here so the refusal is a rule, not a surprise). Both bounds are
+also enforced in the proved core (§2.3: per-file bound in `digest`,
+entry-count bound `MAX_ITEMS`), refused before scanning or hashing,
+not only in this shell. Writes into
 `<store>`: a `files/` mirror of the tree and `manifest` (header +
 entries) built through the core. The mirror is how a rollback knows the
 paths — the manifest holds only path digests — and it is not trusted:
@@ -256,11 +278,19 @@ or a leg of unit 12-04's script:
 8. A symlink planted in the tree or the store → refusal, never followed.
 9. A segment that does not replay (a record byte changed) → rollback
    reports "restored, not recorded" and exits 1; it does not append.
-10. Capture over an empty tree → a valid snapshot with zero entries;
-    rollback to it removes every file in the target tree.
-11. Duplicate path digests / unsorted current list at the core boundary →
-    `decide` refuses (core-level test in the tool's test module, where
-    the ledger puts its core tests too — in `ledger_verify`).
+10. Capture over an empty tree → no snapshot the core will hold:
+    `replay`/`holds` refuse a zero-entry manifest and
+    `decide_current`/`decide_recorded` return `None` on an empty manifest
+    list, so no file is removed and the tree is untouched. An
+    empty-snapshot rollback that deletes the whole tree is never
+    authorised by the core, by any caller path.
+11. Duplicate path digests / a list not sorted by path digest (including
+    one sorted only by path text, whose digest order differs) / an empty
+    manifest against a non-empty current list at the core boundary →
+    `decide` refuses (`None`); a digest-sorted pair decides
+    Keep/Restore/Remove as §2.3 (core-level test in the tool's test
+    module, where the ledger puts its core tests too — in
+    `ledger_verify`).
 
 ## 5. Build sequence and gates
 

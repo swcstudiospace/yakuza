@@ -322,6 +322,11 @@ baseline in the environment of §3.2.
   §3.2 environment, and the baseline suite run against the FFI-layer
   environment, recorded per §3.3. This is the first parity record of
   v5.0 and the template Phases 17-20 copy.
+- **16-07 Mount and namespace operations** (filed by 17-01, inventory §14 D1).
+  `yakuza_ffi_mount` / `yakuza_ffi_umount` (the runtime's own resource
+  mounts, under the §2 rules) and the netns pair `yakuza_ffi_netns_persist`
+  / `yakuza_ffi_setns` (create is confine bit 2 or a spawned holder plus
+  persist). Landed with its real-call cases in `ffi_selftest`.
 - **16-08 Signal a process by pidfd** (filed by 17-01, inventory §14 D2).
   `yakuza_ffi_pidfd_signal`: signal number in, lossless errno out, never
   a bare pid. Landed with its real-call cases in `ffi_selftest`.
