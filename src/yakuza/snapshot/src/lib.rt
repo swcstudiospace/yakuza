@@ -98,14 +98,14 @@ pub fn begin(header: &[u8; HEADER]) -> Option<Root> {
 }
 
 /// The entry that comes after `at`, recording the item (path digest, content digest, length),
-/// or `None` if no more can be numbered.
+/// or `None` if `MAX_ITEMS` entries already exist.
 pub fn write(
     at: &Root,
     path: [u8; 32],
     content: [u8; 32],
     len: u64,
 ) -> Option<[u8; ENTRY]> {
-    if at.count == u64::MAX {
+    if at.count >= MAX_ITEMS as u64 {
         return None;
     }
     let mut entry = [0u8; ENTRY];
@@ -121,9 +121,10 @@ fn follows(at: &Root, entry: &[u8; ENTRY]) -> bool {
     entry[0..32] == at.head[..]
 }
 
-/// The root after one more entry, or `None` if the entry does not follow `at`.
+/// The root after one more entry, or `None` if the entry does not follow `at` or
+/// `MAX_ITEMS` entries already exist.
 pub fn advance(at: &Root, entry: &[u8; ENTRY]) -> Option<Root> {
-    if at.count == u64::MAX || !follows(at, entry) {
+    if at.count >= MAX_ITEMS as u64 || !follows(at, entry) {
         return None;
     }
     let Some(head) = sha256::digest(entry) else {

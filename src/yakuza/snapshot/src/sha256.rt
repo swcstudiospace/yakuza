@@ -118,7 +118,7 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 /// The largest input this module digests: the shell's per-file bound
 /// (2^31 bytes, phase-12-plan §3.1), enforced here so an oversized input
 /// is refused before any hashing rather than hashed repeatedly.
-const MAX_BYTES: usize = 2_147_483_647;
+const MAX_BYTES: usize = 2_147_483_648;
 
 /// The digest of `data`, or `None` if `data` exceeds `MAX_BYTES` or a
 /// full block does not view as `[u8; 64]` — never a digest of a
