@@ -565,7 +565,11 @@ uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
 
 // Shares the caller's cookie FROM the process `pid` (the C call's
 // PR_SCHED_CORE_SHARE_FROM): the daemon adopts the cookie of the
-// process that created it.
+// process that created it. `pid` 0 denotes the calling process
+// itself (the kernel's pid==0 alias); it is passed through as given,
+// not rejected. A pid naming no process (ESRCH) or one the caller
+// may not share from (EPERM) is returned as that raw errno, like
+// every other failure here.
 uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
@@ -593,8 +597,13 @@ uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
             (unsigned long)cookie) != 0) {
     return current_errno();
   }
+  // The kernel writes two unsigned longs; copy each by its own size
+  // instead of assuming an 8-byte long (a fixed 16-byte memcpy would
+  // over-read `cookie` where long is 4 bytes). The zero fill above
+  // covers any remainder of the 16-byte buffer.
   memset(out_cookie, 0, 16);
-  memcpy(out_cookie, cookie, 16);
+  memcpy(out_cookie, &cookie[0], sizeof(cookie[0]));
+  memcpy(out_cookie + sizeof(cookie[0]), &cookie[1], sizeof(cookie[1]));
   return 0;
 }
 

@@ -109,6 +109,9 @@ unsafe extern "C" {
 
     /// Adopts the core-scheduling cookie of the process `pid` for
     /// the caller's `scope` (16-09; PR_SCHED_CORE_SHARE_FROM).
+    /// `pid` 0 denotes the calling process itself; a pid naming no
+    /// process (ESRCH) or one the caller may not share from (EPERM)
+    /// is returned as that raw errno value.
     #[total]
     pub safe fn yakuza_ffi_sched_core_share_from(pid: u32, scope: u32) -> u32
         ensures { result < 4096 };
