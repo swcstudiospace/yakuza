@@ -88,9 +88,11 @@ note() { echo "# $1"; }
 
 cleanup() {
 	# The throwaway daemons carry this run's unique tree path in their
-	# command lines; nothing else on the host matches it.
-	pkill -f "dockerd --config-file ${DOCKER_CFG}" 2>/dev/null || true
-	pkill -f "containerd --config ${CTRD_CFG}" 2>/dev/null || true
+	# command lines; nothing else on the host matches it. They run
+	# privileged (PRIV), so the kills run privileged too — an
+	# unprivileged pkill cannot signal a root-owned daemon.
+	"${PRIV[@]}" pkill -f "dockerd --config-file ${DOCKER_CFG}" 2>/dev/null || true
+	"${PRIV[@]}" pkill -f "containerd --config ${CTRD_CFG}" 2>/dev/null || true
 	local waited=0
 	while pgrep -f "${WORK}" >/dev/null 2>&1 && [[ "${waited}" -lt 10 ]]; do
 		sleep 1
@@ -99,8 +101,8 @@ cleanup() {
 	# A daemon that ignored SIGTERM does not get to outlive the run on
 	# a reused runner: escalate, then remove the tree.
 	if pgrep -f "${WORK}" >/dev/null 2>&1; then
-		pkill -9 -f "dockerd --config-file ${DOCKER_CFG}" 2>/dev/null || true
-		pkill -9 -f "containerd --config ${CTRD_CFG}" 2>/dev/null || true
+		"${PRIV[@]}" pkill -9 -f "dockerd --config-file ${DOCKER_CFG}" 2>/dev/null || true
+		"${PRIV[@]}" pkill -9 -f "containerd --config ${CTRD_CFG}" 2>/dev/null || true
 		sleep 1
 	fi
 	# The daemons ran privileged, so parts of the tree are root-owned.
@@ -200,15 +202,13 @@ if command -v dockerd >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
 		bad "throwaway Docker daemon config validates with the ${RUNTIME_NAME} runtime registered"
 	fi
 	"${PRIV[@]}" dockerd --config-file "${DOCKER_CFG}" >"${DOCKER_DIR}/dockerd.log" 2>&1 &
-	# The daemon creates its socket root-owned (0660, docker group);
-	# the client checks and the suite below run as the caller, so the
-	# throwaway socket — in this run's own temporary tree, removed on
-	# exit — is opened to them once it exists.
-	if wait_for "throwaway dockerd socket" test -S "${DOCKER_SOCK}"; then
-		"${PRIV[@]}" chmod 0666 "${DOCKER_SOCK}" || true
-	fi
-	if wait_for "throwaway dockerd" docker -H "unix://${DOCKER_SOCK}" info; then
-		runtimes="$(docker -H "unix://${DOCKER_SOCK}" info --format '{{json .Runtimes}}' 2>/dev/null || true)"
+	# The daemon creates its socket root-owned (0660, docker group),
+	# so the client checks and the suite below run through PRIV, the
+	# same privilege the daemon itself was started with. The socket
+	# is never widened: a Docker socket is root-equivalent and stays
+	# 0660 for the daemon's whole life.
+	if wait_for "throwaway dockerd" "${PRIV[@]}" docker -H "unix://${DOCKER_SOCK}" info; then
+		runtimes="$("${PRIV[@]}" docker -H "unix://${DOCKER_SOCK}" info --format '{{json .Runtimes}}' 2>/dev/null || true)"
 		if grep -q "\"${RUNTIME_NAME}\":{" <<<"${runtimes}"; then
 			ok "throwaway Docker daemon lists the ${RUNTIME_NAME} runtime"
 			docker_ok=1
@@ -229,7 +229,7 @@ fi
 #    runtime is absent.
 if [[ "${docker_ok}" -eq 1 ]]; then
 	dry_tap="${OUT_DIR}/dry-run.tap"
-	if DOCKER_HOST="unix://${DOCKER_SOCK}" BASELINE_RUNTIME="${RUNTIME_NAME}" \
+	if "${PRIV[@]}" env DOCKER_HOST="unix://${DOCKER_SOCK}" BASELINE_RUNTIME="${RUNTIME_NAME}" \
 		bash "${SUITE}" --dry-run >"${dry_tap}" 2>&1; then
 		ok "baseline suite dry-run passes against the throwaway daemon"
 	else
