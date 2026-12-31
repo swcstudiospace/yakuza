@@ -3478,6 +3478,11 @@ struct SegmentAppend {
     /// after preflight leaves no empty segment file behind for a
     /// later verify to mistake for an existing empty chain.
     reserved_name: Option<std::ffi::OsString>,
+    /// F-114: `(dev, ino)` of the reserved inode, recorded at preflight
+    /// so `Drop` can still recognise (and only) that inode if the file
+    /// handle itself is gone; `(0, 0)` when nothing is reserved.
+    reserved_dev: u64,
+    reserved_ino: u64,
     /// F-120: for a missing segment, the parent directory fd pinned at
     /// preflight (when the probe proved it writable) and held through
     /// append creation, so append never reopens the parent by path: a
@@ -3513,8 +3518,31 @@ fn remove_reserved_segment(parent: &fs::File, name: &std::ffi::OsStr, file: &fs:
 
 impl Drop for SegmentAppend {
     fn drop(&mut self) {
-        if let (Some(name), Some(parent), Some(file)) = (&self.reserved_name, &self.parent, &self.file) {
-            remove_reserved_segment(parent, name, file);
+        // F-114: abandonment after preflight (e.g. the checkpoint check
+        // in `rollback`) must remove the still-empty reserved file even
+        // if its handle is no longer held; the recorded `(dev, ino)`
+        // still identifies exactly the reserved inode, never a swapped-in
+        // replacement. A successful append clears `reserved_name`, so
+        // this can never unlink a recorded segment.
+        if let (Some(name), Some(parent)) = (&self.reserved_name, &self.parent) {
+            if let Some(file) = &self.file {
+                remove_reserved_segment(parent, name, file);
+            } else if self.reserved_ino != 0 {
+                let path = proc_fd_path(parent).join(name);
+                if fs::symlink_metadata(&path)
+                    .map(|m| {
+                        !m.file_type().is_symlink()
+                            && m.is_file()
+                            && m.len() == 0
+                            && m.dev() == self.reserved_dev
+                            && m.ino() == self.reserved_ino
+                    })
+                    .unwrap_or(false)
+                {
+                    let _ = fs::remove_file(&path);
+                    let _ = sync_pinned_dir(parent);
+                }
+            }
         }
     }
 }
@@ -3648,6 +3676,8 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             Ok(SegmentAppend {
                 file: Some(file),
                 reserved_name: None,
+                reserved_dev: 0,
+                reserved_ino: 0,
                 parent: None,
                 bytes,
                 end,
@@ -3671,6 +3701,8 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             let mut probe_checked = false;
             // F-134: the created file is retained as the reservation.
             let mut reserved: Option<fs::File> = None;
+            let mut reserved_dev: u64 = 0;
+            let mut reserved_ino: u64 = 0;
             for _ in 0..64 {
                 let _attempt = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
                 // F-114: probe under the segment's exact final name,
@@ -3746,7 +3778,8 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                         // append. On abandonment without append,
                         // `SegmentAppend::drop` removes it (F-138).
                         let _ = &probe_path;
-                        let _ = created;
+                        reserved_dev = created.dev();
+                        reserved_ino = created.ino();
                         reserved = Some(probe);
                         probe_checked = true;
                         break;
@@ -3789,6 +3822,8 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             Ok(SegmentAppend {
                 file: reserved,
                 reserved_name: Some(segment_name.clone()),
+                reserved_dev,
+                reserved_ino,
                 parent: Some(parent_fd),
                 bytes: Vec::new(),
                 end,
@@ -4163,6 +4198,11 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
             format!("syncing the segment's parent directory after creating it: {error}")
         })?;
     }
+    // F-114: the record verified, so the reservation is discharged:
+    // dropping this append must never unlink the recorded segment
+    // (and no longer relies on its non-zero length alone to spare it).
+    sapp.reserved_name = None;
+    sapp.reserved_ino = 0;
     Ok(())
     })();
     result.map_err(|message| {
@@ -6825,6 +6865,28 @@ mod tests {
         // it, so a refusal after preflight leaves no empty segment.
         drop(sapp);
         assert_eq!(fs::read_dir(&sub).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn reserved_missing_segment_cleanup_survives_a_missing_handle() {
+        // F-114: abandoning a reservation whose file handle is gone
+        // still removes only the still-empty reserved inode, while a
+        // successfully appended record is never removed on drop.
+        let area = Scratch::new("reserved-no-handle");
+        let segment_path = area.0.join("segment");
+        let mut sapp = preflight_segment(&segment_path).unwrap();
+        assert!(segment_path.exists());
+        sapp.file = None;
+        drop(sapp);
+        assert!(!segment_path.exists());
+        let segment_path = area.0.join("segment2");
+        let mut sapp = preflight_segment(&segment_path).unwrap();
+        append_segment_record(&segment_path, &mut sapp).unwrap();
+        drop(sapp);
+        assert_eq!(
+            fs::metadata(&segment_path).unwrap().len(),
+            ledger::RECORD as u64
+        );
     }
 
     #[test]
