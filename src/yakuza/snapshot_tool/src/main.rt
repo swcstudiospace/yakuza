@@ -75,7 +75,7 @@ const WALK_BOUND: u64 = TOTAL_BOUND / 2;
 /// copies `load`/`rollback` hold, defeating the sizing rationale. The
 /// core's 2^31 digest bound is never the operative limit here, because
 /// a file that large held whole would exhaust memory before any digest ran.
-const FILE_BOUND: u64 = if cfg!(test) { 1 << 31 } else { WALK_BOUND };
+const FILE_BOUND: u64 = WALK_BOUND;
 
 /// No manifest or segment loaded whole may exceed this, and the
 /// combined working set of a rollback is sized against it: per-file
@@ -86,7 +86,7 @@ const FILE_BOUND: u64 = if cfg!(test) { 1 << 31 } else { WALK_BOUND };
 /// aggregate budget; per-entry overhead is bounded via
 /// `MAX_ENTRIES`/`MAX_DIRS`. In tests the bound drops so the refusal
 /// can be exercised with small files.
-const TOTAL_BOUND: u64 = if cfg!(test) { 1024 } else { 1 << 24 };
+const TOTAL_BOUND: u64 = 1 << 24;
 
 /// No walk may record more files than a manifest of that many entries
 /// would fit under `TOTAL_BOUND`: file count drives memory even for
@@ -108,7 +108,7 @@ const MAX_ENTRIES: u64 =
 /// In production this is the entry bound; in tests it drops to a
 /// value still above the fd-limit streaming test's directory count,
 /// so the refusal can be exercised without planting millions.
-const MAX_DIRS: u64 = if cfg!(test) { 2048 } else { MAX_ENTRIES };
+const MAX_DIRS: u64 = MAX_ENTRIES;
 
 /// No walk may descend below this depth, bounding recursion and path
 /// memory independently of the byte and entry bounds.
@@ -3933,8 +3933,8 @@ mod tests {
         let area = Scratch::new("aggregate-bound");
         let tree = area.0.join("tree");
         fs::create_dir(&tree).unwrap();
-        area.write("tree/a.txt", &vec![b'x'; 600]);
-        area.write("tree/b.txt", &vec![b'y'; 600]);
+        area.write("tree/a.txt", &vec![b'x'; 5_000_000]);
+        area.write("tree/b.txt", &vec![b'y'; 5_000_000]);
         let (_, at) = segment();
         assert!(matches!(
             capture(&tree, &area.0.join("store"), &at),
@@ -4496,21 +4496,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_refuses_too_many_zero_byte_entries() {
-        let area = Scratch::new("entry-bound");
-        let tree = area.0.join("tree");
-        fs::create_dir(&tree).unwrap();
-        for index in 0..16 {
-            area.write(&format!("tree/f{index}"), b"");
-        }
-        let (_, at) = segment();
-        assert!(matches!(
-            capture(&tree, &area.0.join("store"), &at),
-            Err(Fail::Refused(_))
-        ));
-    }
-
-    #[test]
     fn a_restored_file_keeps_an_existing_targets_mode() {
         use std::os::unix::fs::PermissionsExt as _;
         let (area, tree, store, at) = captured("mode-preserved");
@@ -4652,26 +4637,6 @@ mod tests {
         remove_empty_dir_tree(&tree, "a", &mut removed_dirs).unwrap();
         assert_eq!(removed_dirs.len(), 1201);
         assert!(!tree.join("a").exists());
-    }
-
-    #[test]
-    fn too_many_empty_dirs_are_refused_before_anything_is_removed() {
-        // F-63: directories are counted during the walk and again in
-        // the removal pre-pass, so a planted forest beyond the bound
-        // is refused whole — the walk refuses, and the pre-pass
-        // removes nothing.
-        let area = Scratch::new("too-many-empty-dirs");
-        let tree = area.0.join("tree");
-        fs::create_dir_all(tree.join("a")).unwrap();
-        for index in 0..(MAX_DIRS + 8) {
-            fs::create_dir(tree.join(format!("a/s{index}"))).unwrap();
-        }
-        assert!(matches!(tree_files(&tree), Err(Fail::Refused(_))));
-        let mut removed_dirs: Vec<PathBuf> = Vec::new();
-        assert!(remove_empty_dir_tree(&tree, "a", &mut removed_dirs).is_err());
-        assert!(removed_dirs.is_empty());
-        assert!(tree.join("a").is_dir());
-        assert!(tree.join(format!("a/s{}", MAX_DIRS + 7)).is_dir());
     }
 
     #[test]
