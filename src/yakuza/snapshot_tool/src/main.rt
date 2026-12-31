@@ -1877,12 +1877,38 @@ fn write_new(path: &Path, bytes: &[u8]) -> Run<()> {
             .map_err(io_fail)?;
         let mode = file.metadata().map_err(io_fail)?.permissions().mode();
         if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
-            // F-162: the file was already created; do not leave the
-            // half-created (and possibly loosely-permissioned, e.g. via
-            // ACL masks mode bits do not show) file behind for a later
-            // cleanup that may itself fail. Unlinking through a
-            // `/proc/self/fd` path still names the pinned creation.
-            let _ = fs::remove_file(path);
+            // F-162/F-166: the file was already created; do not leave
+            // the half-created (and possibly loosely-permissioned,
+            // e.g. via ACL masks mode bits do not show) file behind.
+            // Unlink only the pinned creation: confirm `path` still
+            // names this handle's inode (a swapped parent/name must
+            // not lose the file or delete a swapped-in one), and for
+            // a `/proc/self/fd/...` staged path fall back to removal
+            // through the reopened pinned parent fd if the direct
+            // unlink fails.
+            if let Ok(created) = file.metadata() {
+                let ours = |candidate: &Path| {
+                    fs::symlink_metadata(candidate)
+                        .map(|m| m.dev() == created.dev() && m.ino() == created.ino())
+                        .unwrap_or(false)
+                };
+                if ours(path) && fs::remove_file(path).is_err()
+                    && path.starts_with("/proc/self/fd")
+                {
+                    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                        if let Ok(parent_dir) = fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(O_PATH | O_DIRECTORY | O_NONBLOCK)
+                            .open(parent)
+                        {
+                            let pinned = proc_fd_path(&parent_dir).join(name);
+                            if ours(&pinned) {
+                                let _ = fs::remove_file(&pinned);
+                            }
+                        }
+                    }
+                }
+            }
             return error(format!(
                 "{}: cannot restrict permissions to 0600",
                 path.display()
@@ -2356,7 +2382,9 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
                 if let Err(fail) = tighten_created_file_mode(&file, path) {
                     let mode = file.metadata().map_err(io_fail)?.permissions().mode();
                     if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
-                        return Err(fail);
+                        // F-165: a planted loose lock is a refusal of
+                        // an untrusted path (exit 1), not could-not-check.
+                        return refused(fail_text(fail));
                     }
                 }
                 return Ok(file);
@@ -2410,7 +2438,8 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
             if let Err(fail) = tighten_created_file_mode(&file, path) {
                 let mode = file.metadata().map_err(io_fail)?.permissions().mode();
                 if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
-                    return Err(fail);
+                    // F-165: as above, a loose racer-created lock is a refusal.
+                    return refused(fail_text(fail));
                 }
             }
             Ok(file)
@@ -2673,61 +2702,25 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
     }
 }
 
-/// `verify`'s blocking segment lock (F-145, superseding F-141's
+/// `verify`'s segment lock (F-145, superseding F-141's
 /// existing-only lock): create the beside-segment file through the
-/// pinned parent when absent and block until a cooperating rollback
-/// releases it, so verify can never read unlocked in the window
-/// before a rollback creates the lock file. With a pre-existing lock
-/// file the open is read-only, so verify in a read-only directory
-/// still works. A lock path planted as a symlink or non-regular file
-/// is refused, never followed.
-fn acquire_blocking_segment_lock(segment: &Path) -> Run<Option<SegmentLock>> {
+/// pinned parent when absent (via `open_lock_file`, which opens a
+/// pre-existing file read-only), so verify holds the lock across its
+/// reads even in the window before a rollback creates the lock file
+/// (F-164: returning lock-free `Ok(None)` there let a concurrent
+/// rollback/capture interleave and produce a verdict against a torn,
+/// changing store). A lock path planted as a symlink, non-regular
+/// file or loose mode is refused, never followed/locked.
+fn acquire_blocking_segment_lock(segment: &Path) -> Run<SegmentLock> {
     check_parent_chain(segment)?;
     let path = beside_lock_path(segment)?;
     check_parent_chain(&path)?;
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return refused(format!("{} is not a regular file", path.display()));
-            }
-        }
-        // F-150/F-151: verify is read-only and must never create lock
-        // files or block indefinitely on a holder. An absent lock
-        // file means no cooperating rollback has started (rollback
-        // creates it before touching the segment and never unlinks
-        // it), so verify proceeds lock-free on its read-only snapshot
-        // instead of creating the file or hanging.
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(io_fail(error)),
-    }
-    // F-148: read-only open only (an exclusive `flock` works on an
-    // `O_RDONLY` fd): requiring write access would fail EACCES/EROFS
-    // on a mode-0400 lock file or read-only filesystem.
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(error) if error.raw_os_error() == Some(6) => {
-            return refused(format!("{} is not a regular file", path.display()));
-        }
-        // Raced deletion: absent again, so lock-free (F-150/F-151);
-        // verify never recreates it or blocks.
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(io_fail(error)),
-    };
+    let file = open_lock_file(&path)?;
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
-    // F-150/F-151: try-lock only — a held lock refuses promptly with
-    // a diagnostic instead of blocking verify indefinitely.
     match file.try_lock() {
-        Ok(()) => Ok(Some(SegmentLock { file })),
+        Ok(()) => Ok(SegmentLock { file }),
         Err(fs::TryLockError::WouldBlock) => {
             refused("another rollback holds the segment lock; verify did not wait".to_string())
         }
@@ -2735,49 +2728,23 @@ fn acquire_blocking_segment_lock(segment: &Path) -> Run<Option<SegmentLock>> {
     }
 }
 
-/// `verify`'s blocking capture lock (F-118/F-145): like
+/// `verify`'s capture lock (F-118/F-145): like
 /// `acquire_blocking_segment_lock`, but for the beside-store lock a
 /// `capture` holds while writing the mirror and manifest. Creating
-/// it when absent and blocking on it serializes verify's
+/// it when absent (via `open_lock_file`) serializes verify's
 /// manifest/mirror reads against a concurrent capture or its
-/// failure cleanup swapping mirror contents; a pre-existing lock
-/// file opens read-only, so read-only verify still proceeds then.
-fn acquire_blocking_capture_lock(store: &Path) -> Run<Option<SegmentLock>> {
+/// failure cleanup swapping mirror contents (F-164: an absent lock
+/// must not mean verify proceeds lock-free while a capture that has
+/// not created the file yet interleaves with the reads).
+fn acquire_blocking_capture_lock(store: &Path) -> Run<SegmentLock> {
     let path = beside_lock_path(store)?;
     check_parent_chain(&path)?;
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return refused(format!("{} is not a regular file", path.display()));
-            }
-        }
-        // F-150/F-151: as for the segment lock, an absent capture
-        // lock means no capture has started; verify never creates
-        // it and never blocks (see above).
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(io_fail(error)),
-    }
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(error) if error.raw_os_error() == Some(6) => {
-            return refused(format!("{} is not a regular file", path.display()));
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(io_fail(error)),
-    };
+    let file = open_lock_file(&path)?;
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
     match file.try_lock() {
-        Ok(()) => Ok(Some(SegmentLock { file })),
+        Ok(()) => Ok(SegmentLock { file }),
         Err(fs::TryLockError::WouldBlock) => {
             refused("another capture holds the store lock; verify did not wait".to_string())
         }
@@ -5481,11 +5448,12 @@ mod tests {
         fs::set_permissions(&segdir, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(result.is_ok());
         assert!(lock_path.exists());
-        // Absent lock: verify is read-only (F-150/F-151) — it creates
-        // no lock file and does not block; it verifies lock-free.
+        // Absent lock: verify creates and holds it (F-164) rather
+        // than proceeding lock-free before a rollback/capture has
+        // created it, so its reads are serialized.
         fs::remove_file(&lock_path).unwrap();
         assert!(verify_holds(&store, &segment_path, &at).is_ok());
-        assert!(!lock_path.exists());
+        assert!(lock_path.exists());
     }
 
     #[test]
