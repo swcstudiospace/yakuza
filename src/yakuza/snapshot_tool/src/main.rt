@@ -168,10 +168,11 @@ fn open_regular_meta(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
                 ));
             }
         }
-        // F-42: a missing path is classified by the caller from this
-        // error, not silently turned into an open below.
-        Err(error) if error.kind() == ErrorKind::NotFound => return Err(error),
-        Err(_) => {}
+        // F-42/F-135: a missing path is classified by the caller from
+        // this error, and any other stat error (EACCES, ENOTDIR, ...)
+        // is propagated as-is rather than swallowed into an open that
+        // would re-report it less precisely.
+        Err(error) => return Err(error),
     }
     let file = fs::OpenOptions::new()
         .read(true)
@@ -1997,6 +1998,55 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     let store_lock = beside_lock_path(store)?;
     check_disjoint(tree, "tree", &store_lock, "store lock")?;
     check_disjoint(store, "store", &store_lock, "store lock")?;
+    // F-134: every refusal decidable without touching the store is
+    // decided before anything is created: walk and digest the tree
+    // and probe an existing store (real directory, no manifest yet,
+    // empty mirror) read-only first, so a refused capture (a
+    // symlinked tree, an existing manifest, a non-empty mirror, ...)
+    // leaves no newly created store, parent directories or lock file
+    // behind. The manifest/mirror checks repeat under the lock below,
+    // which is what serializes against a concurrent capture.
+    let records = recorded(tree_files(tree)?)?;
+    let manifest = manifest(at, &records)?;
+    match fs::symlink_metadata(store) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return refused(format!("{} is not a real directory", store.display()));
+            }
+            match fs::symlink_metadata(store.join("manifest")) {
+                Ok(_) => return refused("the store already holds a snapshot"),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(io_fail(error)),
+            }
+            let mirror = store.join("files");
+            match fs::symlink_metadata(&mirror) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return refused(format!("{} is not a real directory", mirror.display()));
+                    }
+                    let (mirror_parent, mirror_name) =
+                        pinned_parent(store, "files").map_err(Fail::Error)?;
+                    let mirror_dir = open_child(&mirror_parent, std::ffi::OsStr::new(&mirror_name)).map_err(|error| {
+                        if matches!(error.raw_os_error(), Some(20) | Some(40)) {
+                            Fail::Refused(format!("{} is not a real directory", mirror.display()))
+                        } else {
+                            io_fail(error)
+                        }
+                    })?;
+                    if fs::read_dir(proc_fd_path(&mirror_dir)).map_err(io_fail)?.next().is_some() {
+                        return refused(format!(
+                            "{} is not empty; refusing to capture into a non-empty mirror",
+                            mirror.display()
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(io_fail(error)),
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(io_fail(error)),
+    }
     let _held = acquire_capture_lock(store)?;
     // Ensure (creating if missing) and verify the store itself as a real
     // directory before probing store/manifest through it (F-135):
@@ -2012,8 +2062,6 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(io_fail(error)),
     }
-    let records = recorded(tree_files(tree)?)?;
-    let manifest = manifest(at, &records)?;
     // Every directory created or traversed below the store is created
     // stepwise and re-checked as a real directory: a pre-planted symlink
     // at store, store/files, or an intermediate parent is a refusal,
@@ -2159,6 +2207,44 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
         }
         Err(fs::TryLockError::Error(error)) => Err(io_fail(error)),
     }
+}
+
+/// `verify`'s read-only lock (F-141): lock the beside-segment file
+/// only when one already exists, blocking until a cooperating
+/// rollback releases it; never create it, so verify in a read-only
+/// directory (or before any rollback ever ran) proceeds unlocked
+/// instead of failing to create the lock file. A lock path planted
+/// as a symlink or non-regular file is still refused, never followed.
+fn acquire_existing_segment_lock(segment: &Path) -> Run<Option<SegmentLock>> {
+    check_parent_chain(segment)?;
+    let path = beside_lock_path(segment)?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return refused(format!("{} is not a regular file", path.display()));
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_fail(error)),
+    }
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(6) => {
+            return refused(format!("{} is not a regular file", path.display()));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_fail(error)),
+    };
+    if !file.metadata().map_err(io_fail)?.is_file() {
+        return refused(format!("{} is not a regular file", path.display()));
+    }
+    file.lock().map_err(io_fail)?;
+    Ok(Some(SegmentLock { file }))
 }
 
 /// A segment preflighted for appending: for an existing segment the very
@@ -3089,22 +3175,47 @@ fn verify_holds(store: &Path, segment: &Path, at: &ledger::Checkpoint) -> Run<St
     ] {
         check_disjoint(first, first_name, second, second_name)?;
     }
-    let _held = acquire_segment_lock(segment)?;
-    // F-130: a missing segment in verify is could-not-check (exit 2),
-    // not a refusal: `read_regular` classifies NotFound as Refused for
-    // its other callers, so reclassify here when the segment is absent.
-    let bytes = match read_regular(segment) {
-        Ok(bytes) => bytes,
-        Err(Fail::Refused(message)) => match fs::symlink_metadata(segment) {
-            Err(error)
-                if error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(20) =>
-            {
-                return Err(Fail::Error(message));
-            }
-            _ => return Err(Fail::Refused(message)),
-        },
-        Err(fail) => return Err(fail),
-    };
+    // F-141: verify is read-only, so it never creates the lock file:
+    // lock the beside-segment file only when one already exists
+    // (blocking until a cooperating rollback releases it, as F-91
+    // requires), and proceed unlocked when there is none, so a
+    // read-only segment directory still verifies instead of exiting 2.
+    let _held = acquire_existing_segment_lock(segment)?;
+    // F-130/F-141: a missing segment in verify is could-not-check
+    // (exit 2), classified at this single open, not by a second stat
+    // after `read_regular` already classified it (which a swap between
+    // the read and the re-stat could misclassify).
+    let (segment_file, segment_meta) = open_regular_meta(segment).map_err(|error| {
+        if error.kind() == ErrorKind::InvalidData {
+            Fail::Refused(error.to_string())
+        } else if error.kind() == ErrorKind::NotFound {
+            Fail::Error(format!(
+                "{} does not exist; not a regular file",
+                segment.display()
+            ))
+        } else {
+            io_fail(error)
+        }
+    })?;
+    if segment_meta.len() > TOTAL_BOUND {
+        return refused(format!(
+            "{} exceeds the {}-byte size bound",
+            segment.display(),
+            TOTAL_BOUND
+        ));
+    }
+    let mut bytes = Vec::new();
+    segment_file
+        .take(TOTAL_BOUND.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io_fail)?;
+    if bytes.len() as u64 > TOTAL_BOUND {
+        return refused(format!(
+            "{} exceeds the {}-byte size bound",
+            segment.display(),
+            TOTAL_BOUND
+        ));
+    }
     if !checkpoint_on_segment(&bytes, at) {
         return refused("the supplied checkpoint is not on the segment");
     }
@@ -4222,6 +4333,38 @@ mod tests {
             Err(Fail::Refused(_))
         ));
         assert_eq!(fs::read_dir(&lock_store).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn capture_refusal_creates_no_store_or_parents() {
+        // F-134: a symlinked tree refuses before the store, its
+        // missing parents or the lock file are created.
+        let area = Scratch::new("capture-refusal-debris");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        area.write("tree/top.txt", b"top\n");
+        symlink(tree.join("top.txt"), tree.join("link")).unwrap();
+        let (_, at) = segment();
+        let store = area.0.join("newparent").join("store");
+        assert!(matches!(capture(&tree, &store, &at), Err(Fail::Refused(_))));
+        assert!(!area.0.join("newparent").exists());
+    }
+
+    #[test]
+    fn verify_holds_in_a_readonly_directory_creates_no_lock() {
+        // F-141: verify is read-only; with no lock file beside the
+        // segment it proceeds unlocked instead of failing to create
+        // one in a read-only directory.
+        let (area, _tree, store, at) = captured("verify-readonly");
+        let segdir = area.0.join("segdir");
+        fs::create_dir(&segdir).unwrap();
+        let segment_path = segdir.join("segment");
+        fs::write(&segment_path, &segment().0).unwrap();
+        fs::set_permissions(&segdir, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = verify_holds(&store, &segment_path, &at);
+        fs::set_permissions(&segdir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_ok());
+        assert!(!segdir.join("segment.snapshot-lock").exists());
     }
 }
 
