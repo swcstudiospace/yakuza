@@ -418,12 +418,16 @@ uint32_t yakuza_ffi_pidfd_signal(int32_t pidfd, uint32_t signal) {
 // NULL), every failure is the raw errno, and nothing is retried.
 //
 // Reads the wire length of one string argument: the index of its NUL,
-// or -1 when the buffer holds no NUL (the proved side checks the form
-// before the call; the shim refuses a malformed buffer rather than
-// reading past it).
+// or -1 when the buffer holds no NUL or holds bytes after that NUL
+// (the proved side checks the form before the call; the shim refuses
+// a malformed buffer rather than reading past it or silently
+// truncating trailing bytes).
 static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
   for (size_t i = 0; i < len; i++) {
     if (bytes[i] == '\0') {
+      if (i + 1 != len) {
+        return -1;
+      }
       *out = i;
       return 0;
     }
@@ -433,7 +437,9 @@ static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
 
 // Copies one wire-form string into a NUL-terminated buffer. An empty
 // buffer yields NULL (the C call's "no string" case) when allow_empty
-// is set, and is EINVAL otherwise.
+// is set, and is EINVAL otherwise. A lone NUL (the empty string) is
+// EINVAL in both cases: the empty buffer is the canonical form for
+// NULL/empty, so b"\0" must not reach the C call as "".
 static uint32_t wire_copy(const uint8_t *bytes, size_t len, int allow_empty,
                           char *buf, size_t buf_len) {
   if (len == 0) {
@@ -444,7 +450,7 @@ static uint32_t wire_copy(const uint8_t *bytes, size_t len, int allow_empty,
     return as_errno(EINVAL);
   }
   size_t n = 0;
-  if (wire_len(bytes, len, &n) != 0 || n + 1 > buf_len) {
+  if (wire_len(bytes, len, &n) != 0 || n == 0 || n + 1 > buf_len) {
     return as_errno(EINVAL);
   }
   memcpy(buf, bytes, n);

@@ -367,6 +367,31 @@ fn run() -> u32 {
             "mount with no target is EINVAL",
             matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
         );
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", b"\0", b"tmpfs\0", 0, b"");
+        cases.check(
+            "mount with a lone-NUL target is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"\0", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
+        cases.check(
+            "mount with a lone-NUL source is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0garbage", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
+        cases.check(
+            "mount with bytes after the source NUL is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_umount(b"\0", 0);
+        cases.check(
+            "umount with a lone-NUL target is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_netns_persist(b"\0", b"/yakuza-no-such-target\0");
+        cases.check(
+            "netns persist with a lone-NUL source is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
         let raw = ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0);
         cases.check(
             "umount of a path that is not a mount point is a named error",
@@ -403,7 +428,9 @@ fn run() -> u32 {
                     is_success(ffi_shim::yakuza_ffi_umount(&target, 0)),
                 );
             }
-            ffi::Errno::Access | ffi::Errno::Unknown(_) => {
+            // EACCES decodes as Access; EPERM (1) has no named case.
+            // Any other Unknown errno is a failure below, not a refusal.
+            ffi::Errno::Access | ffi::Errno::Unknown(1) => {
                 cases.note(
                     "mount of tmpfs succeeds where the runner is privileged",
                     "the runner refuses the mount, decoded losslessly",
