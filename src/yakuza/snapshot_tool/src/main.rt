@@ -22,7 +22,7 @@
 #![dialect(Rust)]
 
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs, process};
@@ -178,9 +178,14 @@ fn read_regular(path: &Path) -> Run<Vec<u8>> {
     read_regular_bounded(path, TOTAL_BOUND)
 }
 
-/// The absolute, `..`-collapsed form of `path` with its longest existing
-/// prefix canonicalized (resolving symlinks in ancestors that exist), so
-/// overlap checks see through a symlinked ancestor as well as `..`.
+/// The absolute form of `path` with existing components canonicalized
+/// stepwise (resolving symlinks as they are met) *before* any following
+/// `..` is collapsed, so overlap checks see through a symlinked ancestor
+/// the way the kernel resolves it: for `<tree>/../store` where `<tree>`
+/// is a symlink, the `..` comes off the link's real target, not lexically
+/// off the link's name. Components that do not exist yet are appended
+/// lexically (and a `..` over one pops it lexically); once a component
+/// exists again it is canonicalized as before.
 fn resolved_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let absolute = if path.is_absolute() {
@@ -188,38 +193,24 @@ fn resolved_path(path: &Path) -> PathBuf {
     } else {
         env::current_dir().unwrap_or_default().join(path)
     };
-    let mut normalized = PathBuf::new();
+    let mut current = PathBuf::from("/");
     for component in absolute.components() {
         match component {
-            Component::RootDir => normalized.push("/"),
+            Component::RootDir => current = PathBuf::from("/"),
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                current.pop();
             }
-            Component::Normal(name) => normalized.push(name),
+            Component::Normal(name) => {
+                current.push(name);
+                if let Ok(canonical) = fs::canonicalize(&current) {
+                    current = canonical;
+                }
+            }
             _ => {}
         }
     }
-    let mut probe = normalized.clone();
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        match fs::canonicalize(&probe) {
-            Ok(canonical) => {
-                let mut out = canonical;
-                for name in suffix.iter().rev() {
-                    out.push(name);
-                }
-                return out;
-            }
-            Err(_) => match probe.file_name() {
-                Some(name) => {
-                    suffix.push(name.to_os_string());
-                    probe.pop();
-                }
-                None => return normalized,
-            },
-        }
-    }
+    current
 }
 
 /// Refuses when two of the run's paths overlap (equal, or one inside the
@@ -326,6 +317,14 @@ fn check_dir_chain(base: &Path, dir: &Path) -> Run<()> {
 /// Like `check_dir_chain`, but creates missing components stepwise as real
 /// directories, re-checking each one after creation.
 fn ensure_dir_chain(base: &Path, dir: &Path) -> Run<()> {
+    let mut created: Vec<PathBuf> = Vec::new();
+    ensure_dir_chain_tracked(base, dir, &mut created)
+}
+
+/// `ensure_dir_chain` recording each directory it actually created (in
+/// creation order) in `created`, so a failed rollback can prune exactly
+/// the empty directories it introduced — no more, no fewer.
+fn ensure_dir_chain_tracked(base: &Path, dir: &Path, created: &mut Vec<PathBuf>) -> Run<()> {
     check_real_dir(base)?;
     let Ok(rel) = dir.strip_prefix(base) else {
         return refused(format!(
@@ -349,11 +348,21 @@ fn ensure_dir_chain(base: &Path, dir: &Path) -> Run<()> {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 fs::create_dir(&current).map_err(io_fail)?;
                 check_real_dir(&current)?;
+                created.push(current.clone());
             }
             Err(error) => return Err(io_fail(error)),
         }
     }
     Ok(())
+}
+
+/// Best-effort removal of the directories in `created`, deepest first.
+/// `remove_dir` only succeeds on an empty directory, so a directory that
+/// by undo time holds a (re)restored file — or anything else — is left.
+fn prune_created_dirs(created: &[PathBuf]) {
+    for dir in created.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 /// Refuses a target that is a symlink or a non-regular file at apply time;
@@ -393,6 +402,87 @@ fn revalidate_target(tree: &Path, target: &Path, allow_missing: bool) -> Run<()>
     check_target(target, allow_missing)
 }
 
+/// Whether removing `remove_rel` unblocks restoring `restore_rel`: the
+/// remove is a proper ancestor of the restore (a file where a directory
+/// must be), or the restore is a proper ancestor of the remove (a file
+/// where a directory now stands). Equal paths do not block: a rename
+/// overwrites a regular file.
+fn remove_blocks(remove_rel: &str, restore_rel: &str) -> bool {
+    remove_rel != restore_rel
+        && (restore_rel.starts_with(&format!("{remove_rel}/"))
+            || remove_rel.starts_with(&format!("{restore_rel}/")))
+}
+
+/// Validates a restore target as it will stand *after* the removes in
+/// `remove_rels` are applied: a parent-chain component that is itself a
+/// remove (a blocking file) passes and everything below it will be
+/// created fresh; a target that is a directory passes only when every
+/// file under it is a remove (it will be emptied, then removed before
+/// the rename). Anything else blocking — a symlink, a non-remove file,
+/// a kept file under a would-be file — is refused before anything moves.
+fn validate_restore_target(tree: &Path, rel: &str, remove_rels: &[String]) -> Run<()> {
+    let mut prefix = String::new();
+    let mut current = tree.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        prefix = if prefix.is_empty() { part.to_string() } else { format!("{prefix}/{part}") };
+        if remove_rels.iter().any(|r| r == &prefix) {
+            // The blocking file is removed first; the chain below it is
+            // created fresh, so the target necessarily validates.
+            return Ok(());
+        }
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return refused(format!("{} is not a real directory", current.display()));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Err(error) => return Err(io_fail(error)),
+        }
+    }
+    if remove_rels.iter().any(|r| r == rel) {
+        return Ok(());
+    }
+    let target = tree.join(rel);
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                refused(format!("{} is a symlink", target.display()))
+            } else if metadata.is_file() {
+                Ok(())
+            } else if metadata.is_dir() {
+                let files = tree_files(&target)?;
+                if files.iter().all(|(child, _)| remove_rels.iter().any(|r| r == &format!("{rel}/{child}"))) {
+                    Ok(())
+                } else {
+                    refused(format!("{} is a directory holding files that stay", target.display()))
+                }
+            } else {
+                refused(format!("{} is not a regular file", target.display()))
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_fail(error)),
+    }
+}
+
+/// Removes `path` and the empty directories under it, deepest first.
+/// Refuses (leaving what it could not) on any non-directory entry.
+fn remove_empty_dir_tree(path: &Path) -> Result<(), String> {
+    for entry in fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?.file_type();
+        if kind.is_dir() && !kind.is_symlink() {
+            remove_empty_dir_tree(&entry.path())?;
+        } else {
+            return Err(format!("{} is not empty", path.display()));
+        }
+    }
+    fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// A staging directory beside (never inside) the tree it serves, removed
 /// on drop. Staging inside the tree under a target-derived name such as
 /// `<target>.snapshot-staged` collides with a legitimate recorded file of
@@ -413,21 +503,43 @@ static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Creates a fresh staging directory beside `tree` (same filesystem, so a
 /// staged file renames onto its target), unique per process and attempt.
 fn staging_area(tree: &Path) -> Result<StagingArea, String> {
+    // No world-writable temp-dir fallback: staged restore bytes must not
+    // sit at a predictable path in a shared directory. A tree with no
+    // parent/file name (e.g. `/`) is refused instead.
+    let (Some(parent), Some(name)) = (tree.parent(), tree.file_name()) else {
+        return Err(format!("staging beside {}: tree has no parent directory", tree.display()));
+    };
     for _ in 0..64 {
         let attempt = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = match (tree.parent(), tree.file_name()) {
-            (Some(parent), Some(name)) => parent.join(format!(
-                ".{}.snapshot-staging-{}-{attempt}",
-                name.to_string_lossy(),
-                process::id()
-            )),
-            _ => env::temp_dir().join(format!(
-                "snapshot-staging-{}-{attempt}",
-                process::id()
-            )),
-        };
-        match fs::create_dir(&dir) {
-            Ok(()) => return Ok(StagingArea { dir }),
+        let dir = parent.join(format!(
+            ".{}.snapshot-staging-{}-{attempt}",
+            name.to_string_lossy(),
+            process::id()
+        ));
+        // Exclusive creation (fails if anything, link included, is there)
+        // with owner-only permissions, so no other user can predict,
+        // pre-plant, or observe the staged bytes.
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&dir) {
+            Ok(()) => {
+                let mode = fs::symlink_metadata(&dir)
+                    .map_err(|e| format!("staging beside {}: {e}", tree.display()))?
+                    .permissions()
+                    .mode();
+                if mode & 0o077 != 0 {
+                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                    let mode = fs::symlink_metadata(&dir)
+                        .map_err(|e| format!("staging beside {}: {e}", tree.display()))?
+                        .permissions()
+                        .mode();
+                    if mode & 0o077 != 0 {
+                        let _ = fs::remove_dir(&dir);
+                        return Err(format!("staging beside {}: cannot restrict permissions to 0700", tree.display()));
+                    }
+                }
+                return Ok(StagingArea { dir });
+            }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(format!("staging beside {}: {error}", tree.display())),
         }
@@ -869,6 +981,7 @@ fn undo_applied(
     tree: &Path,
     applied: &[(String, Option<Vec<u8>>)],
     removed: &[(String, Vec<u8>)],
+    created_dirs: &[PathBuf],
 ) -> Result<(), String> {
     let mut failures: Vec<String> = Vec::new();
     for (rel, prior) in applied.iter().rev() {
@@ -969,20 +1082,30 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         Ok(sapp) => sapp,
         Err(fail) => return outcome_of(fail),
     };
-    // Validate every target (parent chain and the path itself) before
-    // staging: a symlink swapped in since the walk fails closed here,
-    // with no target yet mutated.
-    for &index in &restores {
-        let record = &loaded.records[index];
+    let remove_rels: Vec<String> = removes.iter().map(|&i| current[i].rel.clone()).collect();
+    let restore_rels: Vec<String> = restores.iter().map(|&i| loaded.records[i].rel.clone()).collect();
+    let blocking_removes: Vec<usize> = removes
+        .iter()
+        .copied()
+        .filter(|&idx| restore_rels.iter().any(|s| remove_blocks(&current[idx].rel, s)))
+        .collect();
+    // Validate every remove, and every restore as it will stand after
+    // its blocking removes, before touching anything: a symlink swapped
+    // in since the walk fails closed here.
+    for &index in &removes {
+        let record = &current[index];
         let target = tree.join(&record.rel);
-        if let Err(fail) = revalidate_target(tree, &target, true) {
+        if let Err(fail) = revalidate_target(tree, &target, false) {
             return outcome_of(fail);
         }
     }
-    // Stage outside the tree (see `StagingArea`): a staged name derived
-    // from the target inside the tree could be a legitimate recorded
-    // file (`x` beside `x.snapshot-staged`), and applying one restore
-    // could then rename over another's staged bytes.
+    for &index in &restores {
+        let record = &loaded.records[index];
+        if let Err(fail) = validate_restore_target(tree, &record.rel, &remove_rels) {
+            return outcome_of(fail);
+        }
+    }
+    // Stage outside the tree (see `StagingArea`).
     let staging = match staging_area(tree) {
         Ok(area) => area,
         Err(message) => return Outcome::Error(message),
@@ -991,23 +1114,50 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     for slot in 0..restores.len() {
         staged_paths.push(staging.dir.join(slot.to_string()));
     }
-    for &index in &removes {
+    let mut applied: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    let mut removed: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    // Unblock first: apply the removes that stand where a restore
+    // belongs (a file for a needed directory, or files under a needed
+    // file), recording them for undo like any other remove.
+    for &index in &blocking_removes {
         let record = &current[index];
         let target = tree.join(&record.rel);
-        if let Err(fail) = revalidate_target(tree, &target, false) {
-            return outcome_of(fail);
+        let failure = revalidate_target(tree, &target, false)
+            .map_err(fail_text)
+            .and_then(|()| fs::remove_file(&target).map_err(|e| format!("removing {}: {e}", record.rel)));
+        if let Err(message) = failure {
+            prune_created_dirs(&created_dirs);
+            return match undo_applied(tree, &applied, &removed, &created_dirs) {
+                Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
+                Err(undo) => Outcome::NotRecorded(format!("{message}; partially restored (removed: {}); undo failed: {undo}", removed.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>().join(", "))),
+            };
+        }
+        removed.push((record.rel.clone(), record.bytes.clone()));
+    }
+    // A restore target that is a directory emptied by those removes must
+    // go before its file can be renamed into place.
+    for &index in &restores {
+        let record = &loaded.records[index];
+        let target = tree.join(&record.rel);
+        let is_dir = fs::symlink_metadata(&target).map(|m| m.is_dir() && !m.file_type().is_symlink()).unwrap_or(false);
+        if is_dir {
+            if let Err(message) = remove_empty_dir_tree(&target) {
+                return match undo_applied(tree, &applied, &removed, &created_dirs) {
+                    Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
+                    Err(undo) => Outcome::NotRecorded(format!("{message}; undo failed: {undo}")),
+                };
+            }
         }
     }
-    // Stage all restores whole, in their targets' own directories, and
-    // create missing parent directories as real directories below the
-    // tree. A failure here has mutated no recorded path; staged files are
-    // cleaned up.
+    // Stage all restores whole, creating missing parent directories
+    // (tracked, so a failed rollback can prune the ones it made).
     for (slot, &index) in restores.iter().enumerate() {
         let record = &loaded.records[index];
         let target = tree.join(&record.rel);
         let staged = &staged_paths[slot];
         let failure = match target.parent() {
-            Some(parent) => ensure_dir_chain(tree, parent)
+            Some(parent) => ensure_dir_chain_tracked(tree, parent, &mut created_dirs)
                 .and_then(|()| write_new(staged, &record.bytes))
                 .map_err(fail_text),
             None => write_new(staged, &record.bytes).map_err(fail_text),
@@ -1016,14 +1166,19 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             for path in &staged_paths {
                 let _ = fs::remove_file(path);
             }
-            return Outcome::Error(message);
+            if removed.is_empty() {
+                prune_created_dirs(&created_dirs);
+                return Outcome::Error(message);
+            }
+            return match undo_applied(tree, &applied, &removed, &created_dirs) {
+                Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
+                Err(undo) => Outcome::NotRecorded(format!("{message}; undo failed: {undo}")),
+            };
         }
     }
     // Apply: re-validate each target immediately before its rename/remove.
     // A failure undoes the applies so far; if the undo itself fails the
     // partial application is reported explicitly on stdout.
-    let mut applied: Vec<(String, Option<Vec<u8>>)> = Vec::new();
-    let mut removed: Vec<(String, Vec<u8>)> = Vec::new();
     for (slot, &index) in restores.iter().enumerate() {
         let record = &loaded.records[index];
         let target = tree.join(&record.rel);
@@ -1038,7 +1193,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             for path in &staged_paths {
                 let _ = fs::remove_file(path);
             }
-            return match undo_applied(tree, &applied, &removed) {
+            return match undo_applied(tree, &applied, &removed, &created_dirs) {
                 Ok(()) => Outcome::Error(format!("{message}; earlier restores were rolled back, the tree is as it was")),
                 Err(undo) => Outcome::NotRecorded(format!(
                     "{message}; partially restored (applied: {}); undo failed: {undo}",
@@ -1056,7 +1211,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             .map_err(fail_text)
             .and_then(|()| fs::remove_file(&target).map_err(|error| format!("removing {}: {error}", record.rel)));
         if let Err(message) = failure {
-            return match undo_applied(tree, &applied, &removed) {
+            return match undo_applied(tree, &applied, &removed, &created_dirs) {
                 Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
                 Err(undo) => Outcome::NotRecorded(format!(
                     "{message}; partially restored (removed: {}); undo failed: {undo}",
