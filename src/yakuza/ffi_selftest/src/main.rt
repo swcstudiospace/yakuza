@@ -123,15 +123,38 @@ fn kernel_has_sched_core() -> Option<bool> {
     }
     // /proc/config.gz is gzip-compressed and std has no decoder here;
     // decompress it through the shell the cases above already use,
-    // into a private temporary file, and remove that file again.
-    let tmp = std::env::temp_dir().join(format!("yakuza-sched-core-config-{}", process::id()));
-    let mut cmd = String::from("zcat /proc/config.gz > '");
-    cmd.push_str(&format!("{}", tmp.display()));
-    cmd.push_str("' 2>/dev/null || gzip -dc /proc/config.gz > '");
-    cmd.push_str(&format!("{}", tmp.display()));
-    cmd.push_str("'");
+    // into a temporary file, and remove that file again. The path is
+    // never interpolated into the shell command: it travels as a
+    // separate argv element that the (fixed) script expands as the
+    // quoted "$1", so a TMPDIR holding quotes or shell metacharacters
+    // cannot break out of the redirection. The file is created with
+    // create_new (O_EXCL), never following a pre-planted symlink at
+    // the predictable pid-based name; on a collision the next
+    // numbered name is tried.
+    let mut created: Option<std::path::PathBuf> = None;
+    for attempt in 0..100u32 {
+        let candidate = std::env::temp_dir().join(format!(
+            "yakuza-sched-core-config-{}-{}",
+            process::id(),
+            attempt
+        ));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => {
+                created = Some(candidate);
+                break;
+            }
+            Err(_) => {}
+        }
+    }
+    let tmp = match created {
+        Some(path) => path,
+        None => return None,
+    };
     let mut args: Vec<u8> = b"-c\0".to_vec();
-    args.extend(cmd.as_bytes());
+    args.extend(b"zcat /proc/config.gz > \"$1\" 2>/dev/null || gzip -dc /proc/config.gz > \"$1\"");
+    args.push(0);
+    args.extend(b"sh\0");
+    args.extend(format!("{}", tmp.display()).as_bytes());
     args.push(0);
     args.push(0);
     let mut found: Option<bool> = None;

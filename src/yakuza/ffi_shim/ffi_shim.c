@@ -554,16 +554,51 @@ uint32_t yakuza_ffi_netns_persist(const uint8_t *source, size_t source_len,
 // Scopes 0..3 are admitted, any word >= 4 is refused by the shim
 // before the syscall. All three commands use the kernel's
 // (command, pid, type, ...) prctl layout
-// (prctl(PR_SCHED_CORE, cmd, pid, type, addr)): CREATE passes
-// pid 0 (the calling process itself) and the scope as the
-// pid_type (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0, scope, 0)).
+// (prctl(PR_SCHED_CORE, cmd, pid, type, addr)). CREATE and GET act
+// on the caller itself, and they never pass pid 0 for it: the pid-0
+// alias is documented only for the calling thread, so a literal 0
+// at PGID/SID scope would name the (nonexistent) group/session 0
+// rather than the caller's. sched_core_caller_id resolves the
+// caller explicitly per scope instead: 0 its tid, 1 its tgid
+// (getpid), 2 its process group (getpgrp), 3 its session
+// (getsid(0)).
 #define SCHED_CORE_SCOPE_LIMIT 4u
+
+static int sched_core_caller_id(uint32_t scope, unsigned long *out_id) {
+  pid_t id;
+  switch (scope) {
+    case 0:
+      id = (pid_t)syscall(SYS_gettid);
+      break;
+    case 1:
+      id = getpid();
+      break;
+    case 2:
+      id = getpgrp();
+      break;
+    case 3:
+      id = getsid(0);
+      break;
+    default:
+      errno = EINVAL;
+      return -1;
+  }
+  if (id < 0) {
+    return -1;
+  }
+  *out_id = (unsigned long)id;
+  return 0;
+}
 
 uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
   }
-  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0,
+  unsigned long caller = 0;
+  if (sched_core_caller_id(scope, &caller) != 0) {
+    return current_errno();
+  }
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, caller,
             (unsigned long)scope, 0) != 0) {
     return current_errno();
   }
@@ -573,15 +608,21 @@ uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
 // Shares the caller's cookie FROM the process `pid` (the C call's
 // PR_SCHED_CORE_SHARE_FROM): the daemon adopts the cookie of the
 // process that created it. `pid` 0 denotes the calling process
-// itself (the kernel's pid==0 alias); it is passed through as given,
-// not rejected. A pid naming no process (ESRCH) or one the caller
-// may not share from (EPERM) is returned as that raw errno, like
-// every other failure here.
+// itself; it is resolved to the caller's id for `scope` exactly as
+// CREATE/GET resolve it, not passed to the kernel as a literal 0
+// (which at PGID/SID scope would name group/session 0). Any other
+// `pid` is passed through as given, not rejected. A pid naming no
+// process (ESRCH) or one the caller may not share from (EPERM) is
+// returned as that raw errno, like every other failure here.
 uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
   }
-  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_SHARE_FROM, (unsigned long)pid,
+  unsigned long target = (unsigned long)pid;
+  if (pid == 0 && sched_core_caller_id(scope, &target) != 0) {
+    return current_errno();
+  }
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_SHARE_FROM, target,
             (unsigned long)scope, 0) != 0) {
     return current_errno();
   }
@@ -604,9 +645,13 @@ uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
   if (out_len < 16 || out_cookie == NULL) {
     return as_errno(EINVAL);
   }
+  unsigned long caller = 0;
+  if (sched_core_caller_id(scope, &caller) != 0) {
+    return current_errno();
+  }
   uint64_t cookie = 0;
-  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, 0, (unsigned long)scope,
-            (unsigned long)&cookie) != 0) {
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, caller,
+            (unsigned long)scope, (unsigned long)&cookie) != 0) {
     return current_errno();
   }
   uint64_t cookie64[2] = {cookie, 0};
