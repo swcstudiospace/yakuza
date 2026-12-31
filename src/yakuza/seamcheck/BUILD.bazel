@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The structural client of the Phase 17 hypervisor seam (unit
+# 17-04): drives //seam's client decisions against a seamd socket —
+# the lifecycle, the absent-helper refusal and the died-mid-lifecycle
+# failure — for toolchain/test-seam.sh.
+rattle_binary(
+    name = "seamcheck",
+    cc_deps = [],
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//seam",
+        "@rattle//library/std",
+    ],
+)

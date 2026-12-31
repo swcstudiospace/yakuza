@@ -1,0 +1,293 @@
+#![dialect(Rust)]
+
+//! The structural client of the Phase 17 hypervisor seam (unit
+//! 17-04): drives the proved core's client decisions (//seam)
+//! against a seamd socket, for toolchain/test-seam.sh. The client
+//! never decides anything itself: each call goes through
+//! `client_send`, each answer through `client_respond`, and a broken
+//! transport through `client_helper_died` — the shell only moves
+//! bytes and prints the core's named outcomes.
+//!
+//! Usage: seamcheck <absent|lifecycle|midlife> <socket-path>
+//!   absent    — no helper is there: the connect fails and the
+//!               core's refusal is HelperAbsent.
+//!   lifecycle — the full VM lifecycle against the helper, with the
+//!               sized answers checked.
+//!   midlife   — Create and PrepareVm land, then the script kills
+//!               the helper and touches <socket>.kill; the next call
+//!               must surface HelperDied from the broken transport.
+
+use std::io::Read;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+/// The name of one seam error, as the record prints it.
+fn error_name(error: seam::Error) -> &'static str {
+    match error {
+        seam::Error::VmmFailure => "VmmFailure",
+        seam::Error::Malformed => "Malformed",
+        seam::Error::WrongState => "WrongState",
+        seam::Error::Unimplemented => "Unimplemented",
+        seam::Error::HelperDied => "HelperDied",
+        seam::Error::HelperAbsent => "HelperAbsent",
+    }
+}
+
+/// Why reading one frame failed: the transport is gone, or the
+/// bytes were not the protocol's shape. The core names them
+/// differently (HelperDied vs Malformed), so the shell must too.
+enum ReadFail {
+    /// The connection closed or broke.
+    Closed,
+    /// A length claim beyond the frame cap.
+    Oversize,
+}
+
+/// Reads one frame's wire bytes from the connection.
+fn read_wire(stream: &mut UnixStream) -> Result<Vec<u8>, ReadFail> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).map_err(|_| ReadFail::Closed)?;
+    let len = ((len_buf[0] as usize) * 16777216)
+        + ((len_buf[1] as usize) * 65536)
+        + ((len_buf[2] as usize) * 256)
+        + (len_buf[3] as usize);
+    if len > seam::MAX_FRAME as usize {
+        return Err(ReadFail::Oversize);
+    }
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&len_buf);
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).map_err(|_| ReadFail::Closed)?;
+    wire.extend_from_slice(&payload);
+    Ok(wire)
+}
+
+/// One call through the core's decisions. Ok carries the response
+/// body; Err carries the named outcome the core decided — a refusal
+/// from `client_send`, an error answer through `client_respond`, or
+/// HelperDied from `client_helper_died` when the transport breaks.
+fn call(
+    client: &mut seam::Client,
+    stream: &mut UnixStream,
+    method: seam::Method,
+    body: &[u8],
+) -> Result<Vec<u8>, seam::Error> {
+    let (next, decision) = seam::client_send(*client, method);
+    *client = next;
+    let sent = match decision {
+        seam::Decision::Refuse(error) => return Err(error),
+        seam::Decision::Send(sent) => sent,
+    };
+    let wire = seam::encode_frame(seam::KIND_REQUEST, seam::method_id(sent), 0, body);
+    if stream.write_all(&wire).is_err() {
+        let (next, error) = seam::client_helper_died(*client);
+        *client = next;
+        return Err(error);
+    }
+    let response = match read_wire(stream) {
+        Ok(response) => response,
+        Err(ReadFail::Closed) => {
+            let (next, error) = seam::client_helper_died(*client);
+            *client = next;
+            return Err(error);
+        }
+        Err(ReadFail::Oversize) => {
+            let (next, error) = seam::client_frame_malformed(*client);
+            *client = next;
+            return Err(error);
+        }
+    };
+    // The frame must be a response, and must name the call in
+    // flight: anything else is Malformed through the core, never
+    // accepted as this call's answer and never misread as a death.
+    let frame = match seam::parse_frame(&response) {
+        Some(frame) => frame,
+        None => {
+            let (next, error) = seam::client_frame_malformed(*client);
+            *client = next;
+            return Err(error);
+        }
+    };
+    if frame.kind != seam::KIND_RESPONSE || frame.method != seam::method_id(sent) {
+        let (next, error) = seam::client_frame_malformed(*client);
+        *client = next;
+        return Err(error);
+    }
+    let (next, error) = seam::client_respond(*client, sent, frame.status as u32, &frame.body);
+    *client = next;
+    match error {
+        Some(error) => Err(error),
+        None => Ok(frame.body),
+    }
+}
+
+/// `call`, with the named outcome printed: Ok bodies pass through,
+/// errors print their name and become None.
+fn run(
+    client: &mut seam::Client,
+    stream: &mut UnixStream,
+    method: seam::Method,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    match call(client, stream, method, body) {
+        Ok(body) => Some(body),
+        Err(error) => {
+            println!("{}", error_name(error));
+            None
+        }
+    }
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() != 3 {
+        eprintln!("usage: seamcheck <absent|lifecycle|midlife> <socket-path>");
+        std::process::exit(2);
+    }
+    let scenario = argv[1].as_str();
+    let socket = argv[2].clone();
+
+    if scenario == "absent" {
+        // The core refuses before any byte moves: with no spawn
+        // recorded, the first call is HelperAbsent. The socket must
+        // also not be there.
+        let client = seam::client_new();
+        let (_client, decision) = seam::client_send(client, seam::Method::Create);
+        match decision {
+            seam::Decision::Refuse(seam::Error::HelperAbsent) => {}
+            _ => std::process::exit(1),
+        }
+        if UnixStream::connect(&socket).is_ok() {
+            std::process::exit(1);
+        }
+        println!("HelperAbsent");
+        return;
+    }
+
+    let mut stream = match UnixStream::connect(&socket) {
+        Ok(stream) => stream,
+        Err(_) => {
+            println!("HelperAbsent");
+            std::process::exit(1);
+        }
+    };
+    let mut client = seam::client_connected(seam::client_new());
+
+    if scenario == "lifecycle" {
+        let steps: Vec<(seam::Method, Vec<u8>)> = vec![
+            (seam::Method::Create, b"config-span".to_vec()),
+            (seam::Method::SetGuestMemoryBlockSize, seam::u64_body(268435456)),
+            (seam::Method::PrepareVm, Vec::new()),
+            (seam::Method::StartVm, seam::u64_body(30)),
+            (seam::Method::PauseVm, Vec::new()),
+            (seam::Method::ResumeVm, Vec::new()),
+            (seam::Method::StopVm, Vec::new()),
+            (seam::Method::Cleanup, Vec::new()),
+        ];
+        // The sized answers are checked where they land.
+        if run(&mut client, &mut stream, seam::Method::Create, b"config-span").is_none() {
+            std::process::exit(1);
+        }
+        if run(
+            &mut client,
+            &mut stream,
+            seam::Method::SetGuestMemoryBlockSize,
+            &seam::u64_body(268435456),
+        )
+        .is_none()
+        {
+            std::process::exit(1);
+        }
+        match run(&mut client, &mut stream, seam::Method::GuestMemoryBlockSize, &[]) {
+            Some(body) => {
+                if seam::body_u64(&body) != Some(268435456) {
+                    std::process::exit(1);
+                }
+            }
+            None => std::process::exit(1),
+        }
+        for (method, body) in steps.iter().skip(2) {
+            if run(&mut client, &mut stream, *method, body).is_none() {
+                std::process::exit(1);
+            }
+        }
+        // GetPids is a query on a live instance; run a second, short
+        // lifecycle to stand one up and read it.
+        if run(&mut client, &mut stream, seam::Method::Create, b"config-span").is_none() {
+            std::process::exit(1);
+        }
+        if run(&mut client, &mut stream, seam::Method::PrepareVm, &[]).is_none() {
+            std::process::exit(1);
+        }
+        if run(&mut client, &mut stream, seam::Method::StartVm, &seam::u64_body(30)).is_none() {
+            std::process::exit(1);
+        }
+        match run(&mut client, &mut stream, seam::Method::GetPids, &[]) {
+            Some(body) => match seam::body_u64(&body) {
+                Some(pid) => {
+                    if pid == 0 {
+                        std::process::exit(1);
+                    }
+                }
+                None => std::process::exit(1),
+            },
+            None => std::process::exit(1),
+        }
+        match run(&mut client, &mut stream, seam::Method::SaveState, &[]) {
+            Some(body) => {
+                if body.len() != 1 {
+                    std::process::exit(1);
+                }
+            }
+            None => std::process::exit(1),
+        }
+        if run(&mut client, &mut stream, seam::Method::StopVm, &[]).is_none() {
+            std::process::exit(1);
+        }
+        if run(&mut client, &mut stream, seam::Method::Cleanup, &[]).is_none() {
+            std::process::exit(1);
+        }
+        println!("lifecycle ok");
+        return;
+    }
+
+    if scenario == "midlife" {
+        if run(&mut client, &mut stream, seam::Method::Create, b"config-span").is_none() {
+            std::process::exit(1);
+        }
+        if run(&mut client, &mut stream, seam::Method::PrepareVm, &[]).is_none() {
+            std::process::exit(1);
+        }
+        // Tell the script the lifecycle is genuinely mid-flight, so
+        // its kill cannot land before the connect or inside a call.
+        if std::fs::write(format!("{}.ready", socket), b"ready").is_err() {
+            std::process::exit(1);
+        }
+        // Wait for the script to kill the helper and say so.
+        let flag = format!("{}.kill", socket);
+        let mut waited = 0;
+        while !std::path::Path::new(&flag).exists() {
+            std::thread::sleep(Duration::from_millis(100));
+            waited += 1;
+            if waited > 300 {
+                std::process::exit(1);
+            }
+        }
+        // The next call's transport is broken: the core must name
+        // HelperDied, and the lifecycle must stand Failed.
+        match run(&mut client, &mut stream, seam::Method::StartVm, &seam::u64_body(30)) {
+            Some(_) => std::process::exit(1),
+            None => {
+                if client.vm == seam::VmState::Failed && !client.helper_alive {
+                    println!("failed closed");
+                    return;
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+
+    eprintln!("usage: seamcheck <absent|lifecycle|midlife> <socket-path>");
+    std::process::exit(2);
+}

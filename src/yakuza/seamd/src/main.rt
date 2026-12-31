@@ -1,0 +1,123 @@
+#![dialect(Rust)]
+
+//! The unproved shell of the Phase 17 hypervisor seam helper (unit
+//! 17-04): a unix-socket server around the proved core in //seam.
+//! Everything decidable lives in the core; this file only moves
+//! bytes.
+//!
+//! The stand-in helper answers from the core's canned shapes, with
+//! its own pid as the VMM fact. The real helper hosts the Rust
+//! `hypervisor` crate behind this same protocol — Phase 19's
+//! substitution point — and replaces only the answers, never the
+//! wire: the frame codec, the lifecycle table and the named errors
+//! are the core's either way.
+//!
+//! Usage: seamd --socket <path>
+
+use std::io::Read;
+use std::io::Write;
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
+
+/// The guest memory block size the stand-in is configured with.
+const MEMORY_BLOCK_SIZE: u64 = 134217728;
+
+/// Reads one frame's wire bytes (length prefix plus payload) from
+/// the connection. None when the connection closes or breaks.
+fn read_wire(stream: &mut UnixStream) -> Option<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).ok()?;
+    let len = ((len_buf[0] as usize) * 16777216)
+        + ((len_buf[1] as usize) * 65536)
+        + ((len_buf[2] as usize) * 256)
+        + (len_buf[3] as usize);
+    if len > seam::MAX_FRAME as usize {
+        return None;
+    }
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&len_buf);
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).ok()?;
+    wire.extend_from_slice(&payload);
+    Some(wire)
+}
+
+/// Serves one connection until it closes, a frame does not parse, or
+/// a frame is not a request — each of which ends the connection, as
+/// the core's codec refusal prescribes.
+fn serve(stream: &mut UnixStream, facts: seam::Facts) {
+    let mut helper = seam::helper_new(facts);
+    loop {
+        let wire = match read_wire(stream) {
+            Some(wire) => wire,
+            None => return,
+        };
+        let frame = match seam::parse_frame(&wire) {
+            Some(frame) => frame,
+            None => return,
+        };
+        if frame.kind != seam::KIND_REQUEST {
+            return;
+        }
+        let method = match seam::method_from_id(frame.method) {
+            Some(method) => method,
+            None => return,
+        };
+        let (next, status, body) = seam::helper_serve(helper, method, &frame.body, facts);
+        helper = next;
+        let response = seam::encode_frame(
+            seam::KIND_RESPONSE,
+            frame.method,
+            status as u8,
+            &body,
+        );
+        if stream.write_all(&response).is_err() {
+            return;
+        }
+    }
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    let mut socket = String::new();
+    let mut i = 1;
+    while i < argv.len() {
+        if argv[i] == "--socket" && i + 1 < argv.len() {
+            socket = argv[i + 1].clone();
+            i += 2;
+        } else {
+            eprintln!("usage: seamd --socket <path>");
+            std::process::exit(2);
+        }
+    }
+    if socket.is_empty() {
+        eprintln!("usage: seamd --socket <path>");
+        std::process::exit(2);
+    }
+    // A stale socket file from a dead helper is unlinked, as the
+    // shim's Start does: the path is the helper's to claim.
+    let _ = std::fs::remove_file(&socket);
+    let listener = match UnixListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("seamd: cannot bind {}: {}", socket, e);
+            std::process::exit(1);
+        }
+    };
+    // The socket is owner-only: whoever can write to it can drive
+    // the whole lifecycle, so the path is not left at the umask.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+    }
+    let facts = seam::Facts {
+        vmm_pid: std::process::id(),
+        memory_block_size: MEMORY_BLOCK_SIZE,
+    };
+    for connection in listener.incoming() {
+        match connection {
+            Ok(mut stream) => serve(&mut stream, facts),
+            Err(_) => return,
+        }
+    }
+}

@@ -275,7 +275,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   the Phase 16 layer; the baseline's virt handler first (the only handler FND-05 exercises),
   the linux and wasm handlers ported or their deferral recorded and removed from the build
   by name in 17-06
-- [ ] 17-04: The hypervisor seam: the Rust hypervisor crate behind the plan's §4 socket protocol
+- [x] 17-04: The hypervisor seam: the Rust hypervisor crate behind the plan's §4 socket protocol
   as a helper process (or the absorbed-calls record if 17-01 moves the seam), structurally
   tested; Phase 19's substitution point
 - [ ] 17-05: Structural end-to-end: the Rattle shim and runtime registered in a throwaway
