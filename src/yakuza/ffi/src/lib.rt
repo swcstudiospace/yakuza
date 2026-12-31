@@ -371,9 +371,9 @@ fn confinement_and_spawn_forms_are_checked() {
 
 #[test]
 fn errno_table_is_complete_and_lossless() {
-    // Every named case of the §2.2 table, by its raw value (16-03:
-    // each named case the layer can produce is decoded by name,
-    // including raw 0/`Success`).
+    // Every named `Errno` case, by its raw value: each named case
+    // the layer can produce is decoded by name, including raw
+    // 0/`Success`.
     assert!(matches!(decode_errno(0), Errno::Success));
     assert!(matches!(decode_errno(2), Errno::NoEntry));
     assert!(matches!(decode_errno(3), Errno::NoProcess));
@@ -393,7 +393,7 @@ fn errno_table_is_complete_and_lossless() {
     assert!(matches!(decode_errno(34), Errno::Range));
     assert!(matches!(decode_errno(38), Errno::NoSys));
     assert!(matches!(decode_errno(95), Errno::NotSupported));
-    // Unnamed values are carried, never collapsed (§2.2): the number
+    // Unnamed values are carried, never collapsed: the number
     // itself survives the round trip, at the edges of the range too.
     match decode_errno(1) {
         Errno::Unknown(raw) => assert!(raw == 1),
@@ -422,10 +422,9 @@ fn exit_and_kvm_structures_decode_sampled_shapes() {
     // malformed shapes (kind 0/3, a nonzero trailing byte, short
     // and long KVM structures) decode to their named cases. This
     // does not sweep every malformed shape or prove totality.
-    // (The first version chained matches over field-extracting
-    // patterns and large arithmetic; the checker could not discharge
-    // those goals — CI run 52894378189 — so it keeps to the forms
-    // the crate's other tests use.)
+    // Keep to the simple `matches!` forms the crate's other tests
+    // use: the checker cannot discharge goals over chained matches
+    // on field-extracting patterns and large arithmetic.
     assert!(matches!(parse_exit(&[0, 0, 0, 0, 0, 0, 0, 0]), ExitState::ExitInvalid));
     assert!(matches!(parse_exit(&[3, 0, 0, 7, 0, 0, 0, 0]), ExitState::ExitInvalid));
     assert!(matches!(parse_exit(&[1, 0, 0, 1, 0, 0, 1, 0]), ExitState::ExitInvalid));

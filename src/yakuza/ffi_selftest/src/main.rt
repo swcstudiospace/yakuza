@@ -10,10 +10,10 @@
 //! host; where it does not, the open's decoded error is the case, and
 //! the line says so. Confinement with real namespace flags is checked
 //! the same way: success means the confined program ran, and a decoded
-//! refusal (an unprivileged runner) is reported, not hidden. The
-//! exhaustive boundary tests are unit 16-03's; this is the
-//! scaffolding's end-to-end smoke (plan §2.4, obligation 3, in the
-//! shape 16-02 can honestly run before 16-03).
+//! refusal (an unprivileged runner) is reported, not hidden. This is
+//! an end-to-end smoke against the real foreign operations; the
+//! exhaustive boundary coverage (totality, lossless errors and
+//! ownership) lives in the unit tests, here and in the `ffi` crate.
 
 #![dialect(Rust)]
 
@@ -1975,8 +1975,8 @@ fn run() -> u32 {
         }
     }
 
-    // Boundary tests (16-03): ownership against the real foreign
-    // side — a handle closed twice, and uses after the close — plus
+    // Boundary cases: ownership against the real foreign side — a
+    // handle closed twice, and uses after the close — plus
     // the named-error case of the boundary functions the scaffolding
     // smoke did not already produce. The proved side's totality and
     // losslessness over marshalling inputs are the ffi crate's own
@@ -2214,8 +2214,8 @@ fn run() -> u32 {
             ),
         );
         // An unnamed errno survives by number: KVM_GET_API_VERSION on
-        // a plain file is ENOTTY (25), which the §2.2 table does not
-        // name, so it must arrive as Unknown(25) — lossless, not
+        // a plain file is ENOTTY (25), which has no named case in
+        // `decode_errno`, so it must arrive as Unknown(25) — lossless, not
         // collapsed to a generic failure. Shim contract (ffi_shim.c
         // `yakuza_ffi_kvm_api_version`): the fd is passed straight to
         // ioctl(KVM_GET_API_VERSION) with no shim-side validation, so
