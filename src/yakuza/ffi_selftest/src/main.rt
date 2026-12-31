@@ -536,53 +536,35 @@ fn run() -> u32 {
         let _ = fs::create_dir_all(&dir);
         let mut target = dir.as_os_str().as_encoded_bytes().to_vec();
         target.push(0);
-        // An empty fstype crosses as "" (never NULL): against this
-        // existing target a privileged mount passes target resolution
-        // and fails the kernel's filesystem-type lookup with ENODEV,
-        // where a NULL fstype is refused before that lookup and a
-        // missing target would be ENOENT — so ENODEV alone proves the
-        // "" crossed. Unprivileged, capable() refuses EPERM first;
-        // that skips only on a probe that proves CAP_SYS_ADMIN absent.
+        // An empty fstype on a fresh mount is refused EINVAL by the
+        // shim before any syscall; only MS_BIND/MS_REMOUNT/MS_MOVE
+        // (kernel-ignored fstype) may carry "". MS_BIND is 4096.
         let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 0, b"");
-        match ffi::decode_errno(raw) {
-            ffi::Errno::NoDevice => {
-                cases.check(
-                    "mount with an empty fstype reaches the kernel as an empty string, not a NULL fstype (ENODEV)",
-                    true,
-                );
-            }
-            ffi::Errno::Access | ffi::Errno::Unknown(1) => {
-                match cap_sys_admin_probe() {
-                    CapProbe::Present => {
-                        println!("# mount empty fstype returned raw errno {} despite CAP_SYS_ADMIN", raw);
-                        cases.check(
-                            "mount with an empty fstype reaches the kernel as an empty string, not a NULL fstype (ENODEV)",
-                            false,
-                        );
-                    }
-                    CapProbe::Absent => {
-                        cases.note(
-                            "mount with an empty fstype reaches the kernel as an empty string, not a NULL fstype (ENODEV)",
-                            "the CapEff probe proves no CAP_SYS_ADMIN, decoded losslessly",
-                        );
-                    }
-                    CapProbe::Unknown => {
-                        println!("# mount empty fstype returned raw errno {} and the CapEff probe is unknown", raw);
-                        cases.check(
-                            "mount with an empty fstype reaches the kernel as an empty string, not a NULL fstype (ENODEV)",
-                            false,
-                        );
-                    }
-                }
-            }
-            _other => {
-                println!("# mount with an empty fstype returned raw errno {}", raw);
-                cases.check(
-                    "mount with an empty fstype reaches the kernel as an empty string, not a NULL fstype (ENODEV)",
-                    false,
-                );
-            }
-        }
+        cases.check(
+            "mount with an empty fstype on a fresh mount is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 4096, b"");
+        cases.check(
+            "bind mount with an empty source is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"/yakuza-no-such-source\0", b"/yakuza-no-such-mount\0", b"", 4096, b"");
+        cases.check(
+            "bind mount with an empty fstype reaches the kernel rather than failing EINVAL in the shim",
+            matches!(
+                ffi::decode_errno(raw),
+                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
+            ),
+        );
+        cases.check(
+            "umount flags above INT_MAX are EINVAL rather than truncated negative",
+            matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0x8000_0000)), ffi::Errno::Invalid),
+        );
+        cases.check(
+            "setns nstype above INT_MAX is EINVAL rather than truncated negative",
+            matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_setns(-1, 0x8000_0000)), ffi::Errno::Invalid),
+        );
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", &target, b"tmpfs\0", 0, b"");
         match ffi::decode_errno(raw) {
             ffi::Errno::Success => {

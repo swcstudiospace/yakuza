@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/kvm.h>
 #include <sched.h>
 #include <signal.h>
@@ -477,6 +478,9 @@ static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
   if (wire_len(bytes, len, &n) != 0 || (n == 0 && empty_mode != 2)) {
     return as_errno(EINVAL);
   }
+  if (n == SIZE_MAX) {
+    return as_errno(ENOMEM);
+  }
   char *copy = malloc(n + 1);
   if (copy == NULL) {
     return as_errno(ENOMEM);
@@ -492,7 +496,10 @@ static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
 // MS_* flag word and the filesystem's own data bytes (an empty data
 // buffer is NULL; otherwise the data is the NUL-terminated string the
 // filesystem expects). An empty source or fstype crosses as "" —
-// never NULL, which the kernel rejects for a fresh mount.
+// never NULL, which the kernel rejects for a fresh mount — but an
+// empty fstype is refused (EINVAL) unless MS_BIND/MS_REMOUNT/MS_MOVE
+// makes the kernel ignore it, and an empty source is refused under
+// MS_BIND/MS_MOVE, where the source path is the operation.
 uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
                           const uint8_t *target, size_t target_len,
                           const uint8_t *fstype, size_t fstype_len,
@@ -524,6 +531,15 @@ uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
     free(fstype_buf);
     return err;
   }
+  if ((fstype_buf[0] == '\0' &&
+       (flags & (MS_BIND | MS_REMOUNT | MS_MOVE)) == 0) ||
+      (source_buf[0] == '\0' && (flags & (MS_BIND | MS_MOVE)) != 0)) {
+    free(source_buf);
+    free(target_buf);
+    free(fstype_buf);
+    free(data_buf);
+    return as_errno(EINVAL);
+  }
   uint32_t result = 0;
   if (mount(source_buf, target_buf, fstype_buf, (unsigned long)flags,
             data_buf) != 0) {
@@ -541,6 +557,9 @@ uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
 // states them).
 uint32_t yakuza_ffi_umount(const uint8_t *target, size_t target_len,
                            uint32_t flags) {
+  if (flags > (uint32_t)INT_MAX) {
+    return as_errno(EINVAL);
+  }
   char *target_buf = NULL;
   uint32_t err = wire_dup(target, target_len, 0, &target_buf);
   if (err != 0) {
@@ -560,6 +579,9 @@ uint32_t yakuza_ffi_umount(const uint8_t *target, size_t target_len,
 // entering is a one-way act on the caller's own process, which is
 // why it is a named operation and never folded into a spawn.
 uint32_t yakuza_ffi_setns(int32_t fd, uint32_t nstype) {
+  if (nstype > (uint32_t)INT_MAX) {
+    return as_errno(EINVAL);
+  }
   if (syscall(SYS_setns, fd, (int)nstype) != 0) {
     return current_errno();
   }

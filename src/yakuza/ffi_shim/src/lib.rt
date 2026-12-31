@@ -79,7 +79,10 @@ unsafe extern "C" {
     /// as an allocated empty string — the dummy source a fresh
     /// mount accepts, since the kernel rejects NULL there — while
     /// an empty `data` crosses as NULL; `target` must name a path.
-    /// `flags` is the caller's MS_* word, passed through uninterpreted.
+    /// But an empty `fstype` is EINVAL unless `flags` has
+    /// MS_BIND/MS_REMOUNT/MS_MOVE (where the kernel ignores it),
+    /// and an empty `source` is EINVAL under MS_BIND/MS_MOVE.
+    /// `flags` is otherwise the caller's MS_* word, uninterpreted.
     /// Strings are heap-copied at their exact wire length with no
     /// fixed cap, so an overlong path reaches the kernel and returns
     /// its raw errno (e.g. ENAMETOOLONG) rather than a shim EINVAL;
@@ -89,13 +92,15 @@ unsafe extern "C" {
         ensures { result < 4096 };
 
     /// Detaches the mount at `target` (16-07); `flags` is the
-    /// caller's umount2 flag word.
+    /// caller's umount2 flag word, EINVAL if it exceeds `INT_MAX`
+    /// (rather than truncated through `int`).
     #[total]
     pub safe fn yakuza_ffi_umount(target: &[u8], flags: u32) -> u32
         ensures { result < 4096 };
 
     /// Enters the namespace the descriptor names, in the calling
-    /// process (16-07). `nstype` 0 lets the descriptor's type decide.
+    /// process (16-07). `nstype` 0 lets the descriptor's type decide;
+    /// a value exceeding `INT_MAX` is EINVAL, not truncated.
     #[total]
     pub safe fn yakuza_ffi_setns(fd: i32, nstype: u32) -> u32
         ensures { result < 4096 };
