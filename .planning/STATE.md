@@ -401,3 +401,27 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
 - Next units: 16-01, 16-08, 16-07, 16-03, then 17-04 and 17-05. 16-05 and 17-06
   stay gated on D-C.
 
+## W5 build: unit 17-04 landed - the hypervisor seam (2026-12-31)
+
+- PR #52: the proved //seam core (the full Hypervisor trait method
+  set numbered, a total frame codec, the one lifecycle table both
+  sides decide by, the named errors with their status table,
+  fail-closed failure modes), the //seamd stand-in helper shell and
+  the //seamcheck structural client, plus the CI "Hypervisor seam
+  fixtures" leg (toolchain/test-seam.sh) wired into the gate.
+- CI on the landing head: all green - "Rattle build and proofs",
+  "Shim protocol fixtures", "Hypervisor seam fixtures" and the
+  "Yakuza CI" gate job all pass (CI run 52899207526). Review
+  recorded as achieved: reviewer 3/5, driver 0/5 (rounds 1-2;
+  findings dispositioned on the PR - the majors fixed in
+  2865e73eb, F-1 stale at head, the stand-in limitations and the
+  fork-shape note recorded). Merge by the recorded-basis admin
+  path, as branch protection hard-requires the review check.
+- The seam's failure modes are named errors that fail closed:
+  HelperAbsent (nothing sent), HelperDied (lifecycle Failed),
+  Malformed (likewise Failed); Cleanup/Disconnect are idempotent
+  in every state so a respawned helper converges with the client.
+- Next unit: 17-05 (structural end-to-end), then 17-07 (evidence
+  write-back and the downstream freeze). 17-06 stays gated on
+  Gate A (FND-05's baseline record) and Gate B (16-06's boundary
+  freeze).
