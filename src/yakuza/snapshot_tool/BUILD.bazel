@@ -11,6 +11,10 @@ rattle_binary(
     ],
 )
 
+# F-147: `proved` is a `rattle_test` attribute here (the established
+# pattern, e.g. `ledger_verify`'s `proved = False`): it proves the
+# crate under test (`crate = ":snapshot_tool"`), i.e. the shipped
+# binary's crate. It is not an attribute of `rattle_binary`.
 rattle_test(
     name = "snapshot_tool_test",
     crate = ":snapshot_tool",

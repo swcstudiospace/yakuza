@@ -43,7 +43,9 @@ phase adds exactly three artefacts, in the established proved-core shape
 2. **`//snapshot_tool`** — a Rattle binary in the Rust dialect: the file
    system around the core (walk a tree, mirror it in a store, write files back,
    append the rollback record to a ledger segment). Proved for memory
-   safety (`proved = True` in its `BUILD.bazel`); its tests pin behaviour,
+   safety (`proved = True` on its `rattle_test` in its `BUILD.bazel`,
+   whose crate under test is the binary — the established pattern,
+   cf. `ledger_verify`'s `proved = False`, F-147); its tests pin behaviour,
    as with `ledger_verify`.
 3. **A CI leg** — `toolchain/test-snapshot.sh` replaying capture,
    mutation, rollback and the refusal corpus against the built tool, in

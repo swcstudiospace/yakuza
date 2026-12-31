@@ -4,7 +4,8 @@
 //!
 //! The file system around the proved `snapshot` core, in the established shape of
 //! `ledger_verify`: this file is in the Rust dialect, proved for memory safety
-//! (`proved = True` in `BUILD.bazel`), so a memory-safety regression fails the
+//! (`proved = True` on its `rattle_test`, whose crate under test is this
+//! binary, in `BUILD.bazel` — F-147), so a memory-safety regression fails the
 //! proving pass; its tests pin behaviour. Every decision that matters — whether a
 //! manifest holds against a ledger checkpoint, and what a rollback must do with each
 //! file — comes from the core.
@@ -312,21 +313,21 @@ fn resolved_path(path: &Path) -> Run<PathBuf> {
                         }
                         match fs::canonicalize(&current) {
                             Ok(canonical) => current = canonical,
-                            Err(_) => {
+                            // F-144: a dangling link (NotFound) is a refusal,
+                            // but any other canonicalize error (EACCES, ...)
+                            // is could-not-check (exit 2), as in the
+                            // `ParentDir` branch above (F-48).
+                            Err(error) if error.kind() == ErrorKind::NotFound => {
                                 return refused(format!(
                                     "{} contains a component that exists but cannot be canonicalized; cannot resolve it safely",
                                     path.display()
                                 ));
                             }
+                            Err(error) => return Err(io_fail(error)),
                         }
                     }
                     Err(error) if error.kind() == ErrorKind::NotFound => {}
-                    Err(_) => {
-                        return refused(format!(
-                            "{} contains a component that cannot be resolved safely",
-                            path.display()
-                        ));
-                    }
+                    Err(error) => return Err(io_fail(error)),
                 }
             }
             _ => {}
@@ -675,7 +676,27 @@ fn prune_created_dirs(
                                         any = true;
                                         match entry.file_type() {
                                             Ok(ft) if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) => bad_entry = true,
-                                            Ok(_) => {}
+                                            Ok(_) => {
+                                                // F-145: a regular-file/subdir entry is
+                                                // an expected remainder only when it is
+                                                // (or an ancestor of) a restored file;
+                                                // a planted file after creation is a
+                                                // failure, not a silent success.
+                                                let name = entry.file_name();
+                                                let candidates =
+                                                    [resolved_dir.join(&name), dir.join(&name)];
+                                                let expected = candidates.iter().any(|cand| {
+                                                    normalized_restored.contains(cand)
+                                                        || restored_files.contains(cand)
+                                                        || normalized_restored
+                                                            .iter()
+                                                            .chain(restored_files.iter())
+                                                            .any(|r| r.starts_with(cand))
+                                                });
+                                                if !expected {
+                                                    bad_entry = true;
+                                                }
+                                            }
                                             Err(_) => bad_entry = true,
                                         }
                                     }
@@ -684,7 +705,7 @@ fn prune_created_dirs(
                             }
                             if bad_entry {
                                 failures.push(format!(
-                                    "created directory {} holds a symlink or non-regular entry; was not removed",
+                                    "created directory {} holds an entry that is not a restored file; was not removed",
                                     dir.display()
                                 ));
                             } else if !any {
@@ -789,15 +810,11 @@ fn pinned_parent(tree: &Path, rel: &str) -> Result<(fs::File, String), String> {
 /// `append_segment_record` syncs the segment, so on power loss a
 /// synced record must never outlive the tree change it describes,
 /// especially when tree and segment are on different filesystems.
-/// `EINVAL` (22) on a read-only directory fd means this filesystem
-/// does not sync directories opened that way, which `write_new_pinned`
-/// already tolerates rather than failing the operation after the fact.
+/// F-146: no `EINVAL`-as-success here or anywhere below: treating a
+/// failed directory sync as durable could let a synced ledger record
+/// or manifest outlive the creation it describes on power loss.
 fn sync_pinned_dir(parent: &fs::File) -> Result<(), String> {
-    match parent.sync_all() {
-        Ok(()) => Ok(()),
-        Err(error) if error.raw_os_error() == Some(22) => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
+    parent.sync_all().map_err(|error| error.to_string())
 }
 
 /// Prefix of an error returned after the tree mutation already
@@ -1560,38 +1577,10 @@ fn write_new_pinned(base: &Path, rel: &str, bytes: &[u8]) -> Run<()> {
     write_new(&proc_fd_path(&parent).join(base_name), bytes)?;
     // Sync the pinned parent (every files/ subdirectory included), not
     // only the store root, so mirror creations are durable (F-69).
-    // The pinned fd is read-only (a directory cannot be opened for
-    // writing) and `fsync` on such an fd fails EINVAL on some
-    // filesystems: fall back to syncing the parent by its real path,
-    // and treat EINVAL there too as "this filesystem does not sync
-    // directories through a read-only fd" (the file's own bytes were
-    // already synced by `write_new`) rather than failing the capture
-    // after writing the file (F-20).
-    match parent.sync_all() {
-        Ok(()) => Ok(()),
-        Err(error) if error.raw_os_error() == Some(22) => {
-            // F-46: retry through a fresh handle on the pinned parent
-            // inode (via its proc fd path), never by the base/rel path
-            // name a swapped symlink could redirect. EINVAL (22) is
-            // classified by errno, never by message text: this
-            // filesystem does not sync directories, and the file's own
-            // bytes were already synced by `write_new`.
-            match fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(O_NOFOLLOW | O_DIRECTORY)
-                .open(proc_fd_path(&parent))
-            {
-                Ok(dir) => match dir.sync_all() {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.raw_os_error() == Some(22) => Ok(()),
-                    Err(error) => Err(io_fail(error)),
-                },
-                Err(error) if error.raw_os_error() == Some(22) => Ok(()),
-                Err(error) => Err(io_fail(error)),
-            }
-        }
-        Err(error) => Err(io_fail(error)),
-    }
+    // F-146: a failed sync (including EINVAL) is an error, never
+    // success: the manifest is written last and relies on this parent
+    // sync so it cannot outlive the mirror creations it binds.
+    parent.sync_all().map_err(io_fail)
 }
 
 /// Syncs a directory so a creation directly under it is durable.
@@ -1601,15 +1590,8 @@ fn sync_dir(path: &Path) -> Run<()> {
         .custom_flags(O_NOFOLLOW)
         .open(path)
         .map_err(io_fail)?;
-    // F-58: EINVAL on a read-only directory fd means this filesystem
-    // does not sync directories opened read-only (as
-    // `write_new_pinned` already tolerates); the synced file bytes
-    // are durable, so do not fail the capture over the directory sync.
-    match dir.sync_all() {
-        Ok(()) => Ok(()),
-        Err(error) if error.raw_os_error() == Some(22) => Ok(()),
-        Err(error) => Err(io_fail(error)),
-    }
+    // F-146: any sync failure (including EINVAL) is an error.
+    dir.sync_all().map_err(io_fail)
 }
 
 /// Refuses when any existing ancestor of `path` (its parent included) is a
@@ -2227,9 +2209,12 @@ fn acquire_existing_segment_lock(segment: &Path) -> Run<Option<SegmentLock>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io_fail(error)),
     }
+    // F-148: read-only open only (an exclusive `flock` works on an
+    // `O_RDONLY` fd): requiring write access would fail EACCES/EROFS
+    // on a mode-0400 lock file or read-only filesystem, defeating
+    // F-141's read-only verify when the lock file already exists.
     let file = match fs::OpenOptions::new()
         .read(true)
-        .write(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&path)
     {
@@ -2734,7 +2719,9 @@ fn undo_applied(
         // F-77: do not leave the directory tree undo itself created
         // behind a failed undo; `remove_dir` keeps any that now hold
         // restored files.
-        failures.extend(prune_created_dirs(tree, &undo_created, &HashSet::new()));
+        // F-145: `undo_created` may legitimately hold restored files;
+        // pass them so only non-restored remainders are failures.
+        failures.extend(prune_created_dirs(tree, &undo_created, &restored_files));
         Err(failures.join("; "))
     }
 }
@@ -3219,6 +3206,10 @@ fn verify_holds(store: &Path, segment: &Path, at: &ledger::Checkpoint) -> Run<St
     if !checkpoint_on_segment(&bytes, at) {
         return refused("the supplied checkpoint is not on the segment");
     }
+    // F-149: the segment was read once through this handle, so `bytes`
+    // is one snapshot; a concurrent append after that read cannot
+    // invalidate a prefix checkpoint, and `load` checks only the
+    // checkpoint, not the segment again. No re-read is needed.
     let loaded = load(store, at)?;
     Ok(format!(
         "holds: {} files bound to checkpoint {} {}",
