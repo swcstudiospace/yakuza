@@ -128,6 +128,19 @@ fn signal_by_pidfd(cases: &mut Cases) {
     let _ = ffi_shim::yakuza_ffi_close(pidfd);
 }
 
+fn spawn_true_pidfd() -> i32 {
+    let mut pidfd: i32 = -1;
+    if is_success(ffi_shim::yakuza_ffi_spawn(b"/bin/true\0", b"", &mut pidfd)) {
+        pidfd
+    } else {
+        -1
+    }
+}
+
+/// Signalling through the handle: the live process is found, a bad
+/// signal and a bad descriptor are named errors, SIGKILL ends it, and
+/// the reaped process is gone.
+
 fn run() -> u32 {
     let mut cases = Cases { n: 0, failures: 0 };
 
