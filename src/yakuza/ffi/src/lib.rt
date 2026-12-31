@@ -471,8 +471,9 @@ fn exit_and_kvm_structures_refuse_every_malformed_shape() {
     // Every KVM reason byte: named, or carried as Unknown(reason).
     for reason in 0..256u32 {
         let named = reason == 2 || reason == 3 || reason == 5 || reason == 6 || reason == 8 || reason == 9 || reason == 10;
-        assert!(matches!(parse_kvm_exit(&[reason as u8, 0, 0, 0]), KvmExit::KvmInvalid) == false);
-        match parse_kvm_exit(&[reason as u8, 0, 0, 0]) {
+        let parsed = parse_kvm_exit(&[reason as u8, 0, 0, 0]);
+        assert!(!matches!(parsed, KvmExit::KvmInvalid));
+        match parsed {
             KvmExit::KvmUnknown(raw) => assert!(!named && raw == reason),
             _ => assert!(named),
         }
