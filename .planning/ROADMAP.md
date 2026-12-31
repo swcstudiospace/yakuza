@@ -179,7 +179,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Requirements**: [W3-05]
 **Success Criteria** (what must be TRUE):
   1. Rollback restores files to the checkpoint and the ledger records the rollback
-**Plans**: TBD
+**Plans**: 12-01 (phase plan, .planning/phase-12-plan.md), 12-02 (proved snapshot core), 12-03 (snapshot tool), 12-04 (CI evidence leg + write-back)
 
 ### 📋 v4.0 Trusted execution (deferred, decision D2)
 
