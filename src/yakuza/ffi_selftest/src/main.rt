@@ -127,27 +127,43 @@ fn kernel_has_sched_core() -> Option<bool> {
     // never interpolated into the shell command: it travels as a
     // separate argv element that the (fixed) script expands as the
     // quoted "$1", so a TMPDIR holding quotes or shell metacharacters
-    // cannot break out of the redirection. The file is created with
-    // create_new (O_EXCL), never following a pre-planted symlink at
-    // the predictable pid-based name; on a collision the next
-    // numbered name is tried.
-    let mut created: Option<std::path::PathBuf> = None;
+    // cannot break out of the redirection. The file lives in a
+    // fresh owner-only (0700) directory created for this attempt and
+    // is created with create_new (O_EXCL, mode 0600): the shell's
+    // later redirection reopens it by name, so O_EXCL alone at a
+    // predictable path in a shared TMPDIR would not stop another
+    // user replacing the file between creation and spawn, but no
+    // other user can traverse or replace entries in the private
+    // directory. On a collision the next numbered name is tried.
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let mut created: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
     for attempt in 0..100u32 {
-        let candidate = std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().join(format!(
             "yakuza-sched-core-config-{}-{}",
             process::id(),
             attempt
         ));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        if fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
+            continue;
+        }
+        let candidate = dir.join("config");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
             Ok(_) => {
-                created = Some(candidate);
+                created = Some((dir, candidate));
                 break;
             }
-            Err(_) => {}
+            Err(_) => {
+                let _ = fs::remove_dir(&dir);
+            }
         }
     }
-    let tmp = match created {
-        Some(path) => path,
+    let (tmp_dir, tmp) = match created {
+        Some(pair) => pair,
         None => return None,
     };
     let mut args: Vec<u8> = b"-c\0".to_vec();
@@ -165,6 +181,7 @@ fn kernel_has_sched_core() -> Option<bool> {
         }
     }
     let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_dir(&tmp_dir);
     found
 }
 
@@ -559,15 +576,17 @@ fn run() -> u32 {
             ),
         );
         // Spawn and park the witness thread *before* creating the
-        // cookie: a thread cloned after create(1) would inherit the
-        // creator's core_cookie at clone time, so even a create/get
-        // that used PIDTYPE_PID (or ignored the scope) would read
-        // back the same cookie in both threads. A thread cloned
-        // before creation holds no inherited cookie, so its
-        // post-creation get(1) reads the cookie only if it is on
-        // the calling thread group (TGID), not on the main thread
-        // alone. The parked thread waits on one byte of a socket
-        // pair released after create returns.
+        // cookie. This proves only that the cookie is on the
+        // caller's thread group (not pid 1), not TGID-vs-PID scope
+        // handling: a core cookie is stored on the thread-group
+        // leader and shared by the whole group, and
+        // sched_core_create(PIDTYPE_PID, any tid in the group)
+        // sets it via sched_core_get_group on that leader. Main is
+        // the leader, so even if create/get ignored scope and used
+        // PIDTYPE_PID(main tid), the parked sibling's get(1) would
+        // read the identical cookie. Do not rely on this witness to
+        // validate scope dispatch. The parked thread waits on one
+        // byte of a socket pair released after create returns.
         let (mut release, parked_rx) = UnixStream::pair().expect("a socket pair to park the witness thread");
         let parked = std::thread::spawn(move || {
             let mut parked_rx = parked_rx;
@@ -597,9 +616,10 @@ fn run() -> u32 {
                 let mut cookie: Vec<u8> = vec![0; 16];
                 let raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut cookie);
                 // The created cookie must be on the calling thread
-                // group, not on pid 1: the thread parked before
-                // creation (a different tid in the same group)
-                // reads the same cookie at scope 1 after creation.
+                // group, not on pid 1: the parked-before-creation
+                // sibling reads the same cookie at scope 1. As noted
+                // above this does not distinguish TGID from PID scope
+                // handling, since the cookie lives on the group leader.
                 // Only the wire contract is asserted: the cookie
                 // reads back non-zero in its first 8 bytes (the
                 // kernel's current single-u64 cookie). Bytes 8..16
@@ -631,9 +651,16 @@ fn run() -> u32 {
                         && (0..16).all(|i| wide[i] == cookie[i])
                         && (16..32).all(|i| wide[i] == 0xA5),
                 );
+                // SHARE_FROM only succeeds when the caller has no
+                // cookie yet; this group already created one above,
+                // so sched_core_set_own_cookie returns EBUSY even
+                // when the source is this same group.
                 cases.check(
-                    "share_from the caller's own process succeeds",
-                    is_success(ffi_shim::yakuza_ffi_sched_core_share_from(process::id(), 1)),
+                    "share_from the caller's own process with an active cookie is EBUSY",
+                    matches!(
+                        ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(process::id(), 1)),
+                        ffi::Errno::Busy
+                    ),
                 );
             }
             // ENOSYS/EOPNOTSUPP mean "no core scheduling here". EINVAL
