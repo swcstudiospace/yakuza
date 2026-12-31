@@ -552,19 +552,19 @@ uint32_t yakuza_ffi_netns_persist(const uint8_t *source, size_t source_len,
 // (thread group), 2 PIDTYPE_PGID (process group), 3 PIDTYPE_SID
 // (session); 4 is the PIDTYPE_MAX end sentinel, not a usable scope.
 // Scopes 0..3 are admitted, any word >= 4 is refused by the shim
-// before the syscall. CREATE takes the scope as the pid_type
-// argument immediately after PR_SCHED_CORE_CREATE
-// (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, scope, 0, 0)), ahead
-// of the unused pid slot; GET and SHARE_FROM below use the
-// (command, pid, type, ...) layout of their own commands.
+// before the syscall. All three commands use the kernel's
+// (command, pid, type, ...) prctl layout
+// (prctl(PR_SCHED_CORE, cmd, pid, type, addr)): CREATE passes
+// pid 0 (the calling process itself) and the scope as the
+// pid_type (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0, scope, 0)).
 #define SCHED_CORE_SCOPE_LIMIT 4u
 
 uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
   }
-  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, (unsigned long)scope,
-            0, 0) != 0) {
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0,
+            (unsigned long)scope, 0) != 0) {
     return current_errno();
   }
   return 0;
@@ -591,12 +591,10 @@ uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
 // Reads the caller's cookie for `scope` into the first 16 bytes of
 // `out_cookie` (a buffer holding more than 16 bytes is accepted and
 // its bytes past 16 are left untouched; fewer than 16 is EINVAL).
-// The proved side treats those 16 bytes as opaque (two u64 halves).
-// Each kernel
-// unsigned long is widened into its own u64 slot (zero-extended), so
-// the layout is the same on 32-bit (4-byte long, high half zero) and
-// 64-bit (8-byte long) platforms. A zero cookie means no cookie
-// exists for that scope.
+// The kernel writes a single u64 cookie to the address buffer, so
+// the first 8 bytes are that cookie and the following 8 bytes are
+// always zero (unused; retained for the 16-byte wire layout).
+// A zero cookie means no cookie exists for that scope.
 uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
                                    size_t out_len) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
@@ -605,15 +603,12 @@ uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
   if (out_len < 16 || out_cookie == NULL) {
     return as_errno(EINVAL);
   }
-  unsigned long cookie[2] = {0, 0};
+  uint64_t cookie = 0;
   if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, 0, (unsigned long)scope,
-            (unsigned long)cookie) != 0) {
+            (unsigned long)&cookie) != 0) {
     return current_errno();
   }
-  // Widen each kernel unsigned long into a u64 slot instead of
-  // copying by its own size (which would leave the second half of
-  // each 8-byte slot at the wrong offset on a 4-byte-long platform).
-  uint64_t cookie64[2] = {(uint64_t)cookie[0], (uint64_t)cookie[1]};
+  uint64_t cookie64[2] = {cookie, 0};
   memcpy(out_cookie, cookie64, sizeof(cookie64));
   return 0;
 }

@@ -459,9 +459,28 @@ fn run() -> u32 {
             ffi::Errno::Success => {
                 let mut cookie: Vec<u8> = vec![0; 16];
                 let raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut cookie);
+                // The created cookie must be on the calling thread
+                // group, not on pid 1: a fresh thread in the same
+                // group (a different tid) reads the same cookie
+                // at scope 1. The kernel cookie is a single u64:
+                // bytes 0..8 non-zero, bytes 8..16 always zero.
+                let expected = cookie.clone();
+                let on_caller = match std::thread::spawn(move || {
+                    let mut thread_cookie: Vec<u8> = vec![0; 16];
+                    let thread_raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut thread_cookie);
+                    (thread_raw, thread_cookie)
+                }).join() {
+                    Ok((thread_raw, thread_cookie)) => {
+                        is_success(thread_raw) && thread_cookie == expected
+                    }
+                    Err(_) => false,
+                };
                 cases.check(
                     "a created cookie reads back non-zero",
-                    is_success(raw) && cookie.iter().any(|b| *b != 0),
+                    is_success(raw)
+                        && (0..8).any(|i| cookie[i] != 0)
+                        && (8..16).all(|i| cookie[i] == 0)
+                        && on_caller,
                 );
                 let mut wide: Vec<u8> = vec![0; 32];
                 let raw_wide = ffi_shim::yakuza_ffi_sched_core_get(1, &mut wide);
