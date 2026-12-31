@@ -416,6 +416,12 @@ fn run() -> u32 {
     // as a skip (an Unknown probe fails too), and it must still
     // decode to a named error.
     {
+        // EPERM (Unknown(1)) is the kernel's unprivileged pre-check in
+        // mount/umount before path handling, so it is accepted only
+        // where the probe proves CAP_SYS_ADMIN Absent; on a privileged
+        // (or unprobeable) runner EPERM for these cases is a shim
+        // error and must fail, as in the positive cases below.
+        let cap_absent = matches!(cap_sys_admin_probe(), CapProbe::Absent);
         let raw = ffi_shim::yakuza_ffi_mount(b"", b"no-nul-here", b"", 0, b"");
         cases.check(
             "mount with an unterminated target is EINVAL before any syscall",
@@ -435,32 +441,26 @@ fn run() -> u32 {
         // allocated "" the kernel accepts for a fresh mount, never
         // as NULL (which copy_mount_string rejects EINVAL): with a
         // nonexistent target the kernel's own refusal is ENOENT (or
-        // EPERM unprivileged), not EINVAL.
+        // EPERM, accepted only where the probe proves Absent), not EINVAL.
         let raw = ffi_shim::yakuza_ffi_mount(b"", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
         cases.check(
             "mount with an empty source reaches the kernel rather than failing EINVAL on a NULL source",
-            matches!(
-                ffi::decode_errno(raw),
-                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
-            ),
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"\0", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
         cases.check(
             "mount with a lone-NUL source reaches the kernel as an empty string",
-            matches!(
-                ffi::decode_errno(raw),
-                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
-            ),
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
         // A lone-NUL data buffer is the wire form of the empty data
         // string and must reach the kernel as "", not shim EINVAL.
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"\0");
         cases.check(
             "mount with a lone-NUL data reaches the kernel as an empty string",
-            matches!(
-                ffi::decode_errno(raw),
-                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
-            ),
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0garbage", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
         cases.check(
@@ -469,19 +469,23 @@ fn run() -> u32 {
         );
         // Overlong paths are not malformed: the heap copy passes them
         // to the kernel, whose ENAMETOOLONG (36, Unknown) must surface
-        // instead of the former fixed-buffer EINVAL.
+        // instead of the former fixed-buffer EINVAL. Unprivileged, the
+        // kernel's CAP_SYS_ADMIN check precedes path handling and
+        // refuses EPERM (1) instead, accepted only where Absent.
         let mut long_target = vec![b'/'];
         long_target.extend(vec![b'a'; 5000]);
         long_target.push(0);
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", &long_target, b"tmpfs\0", 0, b"");
         cases.check(
             "mount with a target longer than PATH_MAX is ENAMETOOLONG from the kernel, not EINVAL",
-            matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(36)),
+            matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(36))
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
         let raw = ffi_shim::yakuza_ffi_umount(&long_target, 0);
         cases.check(
             "umount with a target longer than PATH_MAX is ENAMETOOLONG from the kernel, not EINVAL",
-            matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(36) | ffi::Errno::Unknown(1)),
+            matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(36))
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
         let raw = ffi_shim::yakuza_ffi_umount(b"\0", 0);
         cases.check(
@@ -494,14 +498,12 @@ fn run() -> u32 {
             matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
         );
         // Unprivileged, umount2 refuses EPERM (1, Unknown) before the
-        // path lookup, so that too is the kernel's refusal here.
+        // path lookup, accepted only where the probe proves Absent.
         let raw = ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0);
         cases.check(
             "umount of a path that is not a mount point is a named error",
-            matches!(
-                ffi::decode_errno(raw),
-                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Unknown(1)
-            ),
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid | ffi::Errno::NoEntry)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
         cases.check(
             "setns on a descriptor that is not open is EBADF",
@@ -511,15 +513,14 @@ fn run() -> u32 {
             ),
         );
         // Unprivileged, the bind mount refuses EPERM (1, Unknown)
-        // before any source path lookup, as the mount cases above.
+        // before any source path lookup, accepted only where Absent.
         let raw = ffi_shim::yakuza_ffi_netns_persist(b"/yakuza-no-such-ns\0", b"/yakuza-no-such-target\0");
         cases.check(
             "netns persist from a missing namespace file is a named error",
             matches!(
                 ffi::decode_errno(raw),
-                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::NotDir | ffi::Errno::Unknown(1)
-            ),
-        );
+                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::NotDir
+            ) || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         // The positive case: bind-mount this process's own namespace
         // file onto an existing temporary file, verify the mount
         // landed on the target (swapping the shim's source and
@@ -590,32 +591,28 @@ fn run() -> u32 {
             "mount with an empty fstype on a fresh mount reaches the kernel, which refuses it",
             matches!(
                 ffi::decode_errno(raw),
-                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
-            ),
+                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access
+            ) || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 4096, b"");
         cases.check(
             "bind mount with an empty source reaches the kernel rather than failing EINVAL in the shim",
-            matches!(
-                ffi::decode_errno(raw),
-                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
-            ),
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 4096 | 32, b"");
         cases.check(
             "combined MS_REMOUNT|MS_BIND with empty source/fstype reaches the kernel remount path",
             matches!(
                 ffi::decode_errno(raw),
-                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
-            ),
+                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access
+            ) || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"/yakuza-no-such-source\0", b"/yakuza-no-such-mount\0", b"", 4096, b"");
         cases.check(
             "bind mount with an empty fstype reaches the kernel rather than failing EINVAL in the shim",
-            matches!(
-                ffi::decode_errno(raw),
-                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
-            ),
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
+                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
         cases.check(
             "umount flags above INT_MAX are EINVAL rather than truncated negative",
