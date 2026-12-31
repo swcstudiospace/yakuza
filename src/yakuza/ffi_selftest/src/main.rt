@@ -1861,10 +1861,13 @@ fn run() -> u32 {
             // ambiguous: a genuine bug (e.g. transposed prctl
             // arguments) on a kernel built with it also answers EINVAL.
             // Distinguish with independent evidence, not EINVAL
-            // probes alone: only kernel_has_sched_core (/proc/config,
-            // /boot/config-<release>) stating
-            // CONFIG_SCHED_CORE is unset (Some(false)) SKIPs an
-            // EINVAL create. With no such evidence EINVAL FAILs
+            // probes alone: core_scheduling_not_applied() SKIPs an
+            // EINVAL create — corroborated kernel config stating
+            // CONFIG_SCHED_CORE is unset (Some(false)), or, where
+            // no readable config states otherwise (None), SMT
+            // absence corroborated across two distinct sysfs
+            // files. A config stating =y/=m (Some(true)) vetoes
+            // the SMT path. With no such evidence EINVAL FAILs
             // regardless of get-probe results, so a create-only bug
             // returning EINVAL while get returns ENOSYS/EOPNOTSUPP/
             // ENODEV cannot be masked as SKIP.
@@ -1910,17 +1913,22 @@ fn run() -> u32 {
                 // EINVAL is deliberately not an "unavailable" answer
                 // here: a shim create/get argument bug returns it, so
                 // treating it as unavailable would mask the bug as a
-                // SKIP. Only authoritative kernel-config evidence
-                // (Some(false): a source states CONFIG_SCHED_CORE is
-                // unset) SKIPs; Some(true) and None both FAIL. None
-                // must not fall back to the all-EINVAL pattern
-                // (create(1)/get(1)/get(0) all EINVAL): all three
+                // SKIP. Only core_scheduling_not_applied() SKIPs:
+                // corroborated kernel config stating
+                // CONFIG_SCHED_CORE is unset (Some(false)), or,
+                // where no readable config states otherwise
+                // (None), SMT absence corroborated across two
+                // distinct sysfs files. Some(true) vetoes the SMT
+                // path, and None without that corroboration FAILs.
+                // The all-EINVAL pattern (create(1)/get(1)/get(0)
+                // all EINVAL) never SKIPs on its own: all three
                 // share the same PR_SCHED_CORE call shape in
                 // ffi_shim.c, so a shared shim prctl-argument bug
-                // produces exactly that pattern, and with no
-                // independent config evidence it cannot be told
-                // from the no-CONFIG_SCHED_CORE stub. The probes
-                // above are diagnostic only (printed on failure).
+                // produces exactly that pattern, and without
+                // independent not-applied evidence it cannot be
+                // told from the no-CONFIG_SCHED_CORE stub. The
+                // probes above are diagnostic only (printed on
+                // failure).
                 let kernel_without = core_scheduling_not_applied();
                 if !creator_panicked && kernel_without {
                     cases.note(
