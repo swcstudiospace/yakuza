@@ -22,7 +22,7 @@
 #![dialect(Rust)]
 
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,6 +56,17 @@ const FILE_BOUND: u64 = 1 << 31;
 /// aggregate: per-file bounds alone still let many large files OOM the tool.
 /// In tests the bound drops so the refusal can be exercised with small files.
 const TOTAL_BOUND: u64 = if cfg!(test) { 1024 } else { 1 << 28 };
+
+/// No walk may record more entries (files and directories alike) than a
+/// manifest of that many entries would fit under `TOTAL_BOUND`: entry
+/// count drives memory even for zero-byte files, and a captured manifest
+/// (`48 + n * ENTRY` bytes) must stay within the bound `load` applies
+/// when reading one back.
+const MAX_ENTRIES: u64 = (TOTAL_BOUND - snapshot::HEADER as u64) / snapshot::ENTRY as u64;
+
+/// No walk may descend below this depth, bounding recursion and path
+/// memory independently of the byte and entry bounds.
+const MAX_DEPTH: usize = 64;
 
 /// How a run can fail before or at a decision.
 #[derive(Debug)]
@@ -230,6 +241,18 @@ fn resolved_path(path: &Path) -> Run<PathBuf> {
             }
             Component::Normal(name) => {
                 current.push(name);
+                // A dangling symlink lstats fine but cannot canonicalize;
+                // keeping its lexical name would collapse a following
+                // `..` or child off the link instead of its target's
+                // parent as the kernel will once the target exists (F-84).
+                if let Ok(metadata) = fs::symlink_metadata(&current) {
+                    if metadata.file_type().is_symlink() && fs::canonicalize(&current).is_err() {
+                        return refused(format!(
+                            "{} contains a dangling symlink component; cannot resolve it safely",
+                            path.display()
+                        ));
+                    }
+                }
                 if let Ok(canonical) = fs::canonicalize(&current) {
                     current = canonical;
                 }
@@ -823,6 +846,24 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
     Err(format!("staging beside {}: no free staging directory", tree.display()))
 }
 
+/// Applies an existing regular target's permission bits to the staged
+/// file about to be renamed over it, so a restore does not silently
+/// downgrade the target to the staged file's `0600` (losing the
+/// executable bit or group read). A missing target has no mode to copy —
+/// snapshot items store none — and keeps `0600`.
+fn apply_existing_mode(staged: &Path, target: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            let mode = metadata.permissions().mode() & 0o7777;
+            fs::set_permissions(staged, fs::Permissions::from_mode(mode))
+                .map_err(|error| format!("restoring {}: {error}", target.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Writes `bytes` to `tree/rel` whole, via a staged file (outside the
 /// tree, see `StagingArea`) renamed over the target after re-validation.
 /// Used to undo partially applied rollbacks; the target's directory
@@ -839,6 +880,7 @@ fn restore_bytes_to(tree: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> 
     if let Err(fail) = revalidate_target(tree, &target, true) {
         return Err(fail_text(fail));
     }
+    apply_existing_mode(&staged, &target)?;
     rename_pinned(&staged, tree, rel)
 }
 
@@ -940,13 +982,17 @@ fn name_ok(name: &str) -> bool {
 /// Collects the regular files under `dir` into `out`, with paths relative to the walk's
 /// root. A symlink or a non-regular, non-directory entry anywhere in the tree is a
 /// refusal, never followed and never skipped.
-fn walk(dir: &fs::File, real: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>, total: &mut u64) -> Run<()> {
+fn walk(dir: &fs::File, real: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>, total: &mut u64, count: &mut u64, depth: usize) -> Run<()> {
     // Pinned walk: entries are read from the directory fd and every
     // recursion/read opens its child beneath that fd, so a dir swapped
     // for a symlink in the path namespace is never followed.
     let entries = fs::read_dir(proc_fd_path(dir)).map_err(io_fail)?;
     for entry in entries {
         let entry = entry.map_err(io_fail)?;
+        *count += 1;
+        if *count > MAX_ENTRIES {
+            return refused("the tree exceeds the entry-count bound".into());
+        }
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             return refused(format!("a name under {} is not UTF-8", real.display()));
@@ -972,7 +1018,10 @@ fn walk(dir: &fs::File, real: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8
                 }
                 Err(error) => return Err(io_fail(error)),
             };
-            walk(&child, &real.join(name), &rel, out, total)?;
+            if depth + 1 > MAX_DEPTH {
+                return refused(format!("{rel} exceeds the depth bound"));
+            }
+            walk(&child, &real.join(name), &rel, out, total, count, depth + 1)?;
         } else if kind.is_file() {
             if metadata.len() > FILE_BOUND {
                 return refused(format!("{rel} exceeds the recorded-file size bound"));
@@ -980,7 +1029,8 @@ fn walk(dir: &fs::File, real: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8
             if metadata.len() > TOTAL_BOUND.saturating_sub(*total) {
                 return refused("the tree exceeds the aggregate size bound".into());
             }
-            let bytes = read_pinned_file(dir, &entry.file_name(), FILE_BOUND)?;
+            let remaining = TOTAL_BOUND.saturating_sub(*total).min(FILE_BOUND);
+            let bytes = read_pinned_file(dir, &entry.file_name(), remaining)?;
             *total = total.saturating_add(bytes.len() as u64);
             if *total > TOTAL_BOUND {
                 return refused("the tree exceeds the aggregate size bound".into());
@@ -1006,7 +1056,7 @@ fn tree_files(root: &Path) -> Run<Vec<(String, Vec<u8>)>> {
         .open(root)
         .map_err(io_fail)?;
     let mut files = Vec::new();
-    walk(&root_file, root, "", &mut files, &mut 0)?;
+    walk(&root_file, root, "", &mut files, &mut 0, &mut 0, 0)?;
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     Ok(files)
 }
@@ -1390,7 +1440,18 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
     // writing: if the segment changed (or was created) in the window
     // since, appending the stale-chained record would corrupt it, so
     // write nothing and report the change instead.
-    let current_len = file.metadata().map_err(|error| error.to_string())?.len();
+    let pinned = file.metadata().map_err(|error| error.to_string())?;
+    let named = fs::symlink_metadata(segment).map_err(|_| {
+        "the segment changed since it was preflighted; the record was not appended".to_string()
+    })?;
+    if named.file_type().is_symlink()
+        || !named.is_file()
+        || named.dev() != pinned.dev()
+        || named.ino() != pinned.ino()
+    {
+        return Err("the segment changed since it was preflighted; the record was not appended".into());
+    }
+    let current_len = pinned.len();
     if current_len != sapp.end_len {
         return Err("the segment changed since it was preflighted; the record was not appended".into());
     }
@@ -1456,16 +1517,6 @@ fn undo_applied(
     created_dirs: &[PathBuf],
 ) -> Result<(), String> {
     let mut failures: Vec<String> = Vec::new();
-    // Recreate directories removed to empty a restore target first
-    // (deepest-first removal order reversed = shallowest first), even
-    // when no file under them ends up restored: undo must leave the
-    // directory tree as it was, not merely the files.
-    let mut undo_created: Vec<PathBuf> = Vec::new();
-    for dir in removed_dirs.iter().rev() {
-        if let Err(fail) = ensure_dir_chain_tracked(tree, dir, &mut undo_created) {
-            failures.push(fail_text(fail));
-        }
-    }
     for (rel, prior) in applied.iter().rev() {
         match prior {
             Some(bytes) => {
@@ -1496,6 +1547,17 @@ fn undo_applied(
     // at that file's path, and restoring the file would refuse it as not
     // a regular file. `remove_dir` leaves any non-empty directory.
     prune_created_dirs(created_dirs);
+    // Recreate directories removed to empty a restore target only now,
+    // after the applied undo/prune: an applied file still standing where
+    // a removed directory belonged would fail the recreation (ENOTDIR).
+    // Shallowest first (the removal order reversed), even when no file
+    // under them ends up restored, so empty subdirectories return too.
+    let mut undo_created: Vec<PathBuf> = Vec::new();
+    for dir in removed_dirs.iter().rev() {
+        if let Err(fail) = ensure_dir_chain_tracked(tree, dir, &mut undo_created) {
+            failures.push(fail_text(fail));
+        }
+    }
     for (rel, bytes) in removed.iter().rev() {
         // A blocking remove already captured in `applied` with the same
         // prior bytes was restored above; restoring again is redundant.
@@ -1595,7 +1657,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         let on_disk = match pinned_parent(store, &format!("files/{}", record.rel))
             .map_err(Fail::Refused)
             .and_then(|(parent, name)| {
-                read_pinned_file(&parent, std::ffi::OsStr::new(&name), FILE_BOUND)
+                read_pinned_file(&parent, std::ffi::OsStr::new(&name), record.bytes.len() as u64)
             }) {
             Ok(bytes) => bytes,
             Err(fail) => return outcome_of(fail),
@@ -1713,9 +1775,8 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         let staged = staged_paths[slot].clone();
         let failure = revalidate_target(tree, &target, true)
             .map_err(fail_text)
-            .and_then(|()| {
-                rename_pinned(&staged, tree, &record.rel)
-            });
+            .and_then(|()| apply_existing_mode(&staged, &target))
+            .and_then(|()| rename_pinned(&staged, tree, &record.rel));
         if let Err(message) = failure {
             let _ = fs::remove_file(&staged);
             for path in &staged_paths {
@@ -2350,9 +2411,80 @@ mod tests {
     fn a_fifo_segment_is_refused_promptly() {
         let area = Scratch::new("fifo-segment");
         let fifo = area.0.join("segment");
-        if process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false) {
-            assert!(matches!(preflight_segment(&fifo), Err(Fail::Refused(_))));
+        let status = process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo must be available to exercise the FIFO preflight path");
+        assert!(status.success(), "mkfifo failed to create the test FIFO");
+        assert!(matches!(preflight_segment(&fifo), Err(Fail::Refused(_))));
+    }
+
+    #[test]
+    fn undo_recreates_removed_dirs_after_removing_an_applied_file() {
+        let area = Scratch::new("undo-after-applied");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        area.write("tree/a", b"file\n");
+        let removed_dirs = vec![tree.join("a/sub"), tree.join("a")];
+        undo_applied(
+            &tree,
+            &[("a".to_string(), None)],
+            &[("a/inside".to_string(), b"in\n".to_vec())],
+            &removed_dirs,
+            &[],
+        )
+        .unwrap();
+        assert!(tree.join("a/sub").is_dir());
+        assert_eq!(area.read("tree/a/inside"), b"in\n");
+    }
+
+    #[test]
+    fn a_segment_replaced_after_preflight_is_not_appended_to() {
+        let area = Scratch::new("segment-replaced");
+        let segment_path = area.write("segment", &segment().0);
+        let mut sapp = preflight_segment(&segment_path).unwrap();
+        fs::rename(&segment_path, area.0.join("old-segment")).unwrap();
+        area.write("segment", &segment().0);
+        assert!(append_segment_record(&segment_path, &mut sapp).is_err());
+        assert_eq!(fs::read(&segment_path).unwrap(), segment().0);
+        assert_eq!(fs::read(area.0.join("old-segment")).unwrap(), segment().0);
+    }
+
+    #[test]
+    fn a_dangling_symlink_component_is_refused_in_resolved_path() {
+        let area = Scratch::new("dangling-link");
+        symlink("missing-target", area.0.join("link")).unwrap();
+        assert!(matches!(
+            resolved_path(&area.0.join("link").join("child")),
+            Err(Fail::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn capture_refuses_too_many_zero_byte_entries() {
+        let area = Scratch::new("entry-bound");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        for index in 0..16 {
+            area.write(&format!("tree/f{index}"), b"");
         }
+        let (_, at) = segment();
+        assert!(matches!(
+            capture(&tree, &area.0.join("store"), &at),
+            Err(Fail::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_restored_file_keeps_an_existing_targets_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (area, tree, store, at) = captured("mode-preserved");
+        let target = tree.join("top.txt");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        area.write("tree/top.txt", b"changed\n");
+        let segment_path = area.write("segment", &segment().0);
+        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(2)));
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
     }
 
     #[test]
