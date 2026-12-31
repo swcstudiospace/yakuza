@@ -224,13 +224,21 @@ struct Huffman {
     symbols: Vec<u16>,
 }
 
-fn huffman_build(lengths: &[u8]) -> Option<Huffman> {
+fn huffman_build(lengths: &[u8], allow_single: bool, allow_empty: bool) -> Option<Huffman> {
     let mut counts: [u16; 16] = [0; 16];
+    let mut max_len: usize = 0;
+    let mut total_codes: u32 = 0;
     for i in 0..lengths.len() {
         if lengths[i] > 15 {
             return None;
         }
         counts[lengths[i] as usize] += 1;
+        if lengths[i] != 0 {
+            total_codes += 1;
+            if (lengths[i] as usize) > max_len {
+                max_len = lengths[i] as usize;
+            }
+        }
     }
     counts[0] = 0;
     let mut left: i32 = 1;
@@ -240,6 +248,16 @@ fn huffman_build(lengths: &[u8]) -> Option<Huffman> {
         if left < 0 {
             return None;
         }
+    }
+    // Incomplete codes are malformed, with the DEFLATE/zlib
+    // exceptions: a single one-bit code (the one-distance-code
+    // form), and an empty distance alphabet when explicitly
+    // allowed. Over-subscription was rejected above.
+    if left > 0
+        && !((total_codes == 0 && allow_empty)
+            || (allow_single && total_codes == 1 && max_len == 1))
+    {
+        return None;
     }
     let mut offs: [u16; 16] = [0; 16];
     let mut next: u16 = 0;
@@ -350,10 +368,18 @@ fn inflate_from(data: Vec<u8>, start: usize) -> Option<(Vec<u8>, usize)> {
                 lit_lengths.push(if sym < 144 { 8 } else if sym < 256 { 9 } else if sym < 280 { 7 } else { 8 });
             }
             let mut dist_lengths: Vec<u8> = Vec::new();
-            for _ in 0..30 {
+            // The fixed distance alphabet is 32 five-bit codes;
+            // symbols 30/31 are defined by the table (so it is
+            // complete) but rejected when decoded, in inflate_block.
+            for _ in 0..32 {
                 dist_lengths.push(5);
             }
-            inflate_block(&mut br, &mut out, &huffman_build(&lit_lengths)?, &huffman_build(&dist_lengths)?)?;
+            inflate_block(
+                &mut br,
+                &mut out,
+                &huffman_build(&lit_lengths, false, false)?,
+                &huffman_build(&dist_lengths, false, false)?,
+            )?;
         } else if btype == 2 {
             let hlit = (br.read_bits(5)? as usize) + 257;
             let hdist = (br.read_bits(5)? as usize) + 1;
@@ -363,7 +389,7 @@ fn inflate_from(data: Vec<u8>, start: usize) -> Option<(Vec<u8>, usize)> {
             for i in 0..hclen {
                 clen_lengths[order[i]] = br.read_bits(3)? as u8;
             }
-            let clen_h = huffman_build(&clen_lengths)?;
+            let clen_h = huffman_build(&clen_lengths, false, false)?;
             let total = hlit + hdist;
             let mut lengths: Vec<u8> = Vec::new();
             while lengths.len() < total {
@@ -402,8 +428,13 @@ fn inflate_from(data: Vec<u8>, start: usize) -> Option<(Vec<u8>, usize)> {
                     return None;
                 }
             }
-            let lit = huffman_build(&lengths[0..hlit].to_vec())?;
-            let dist_h = huffman_build(&lengths[hlit..total].to_vec())?;
+            // An end-of-block code must exist (lengths[256]);
+            // hlit >= 257 always, so the index is in range.
+            if lengths[256] == 0 {
+                return None;
+            }
+            let lit = huffman_build(&lengths[0..hlit].to_vec(), true, false)?;
+            let dist_h = huffman_build(&lengths[hlit..total].to_vec(), true, true)?;
             inflate_block(&mut br, &mut out, &lit, &dist_h)?;
         } else {
             return None;
@@ -423,50 +454,77 @@ fn le_u32(data: &[u8], pos: usize) -> Option<u32> {
     Some((data[pos] as u32) | ((data[pos + 1] as u32) << 8) | ((data[pos + 2] as u32) << 16) | ((data[pos + 3] as u32) << 24))
 }
 
-/// Decodes one gzip member (header flags, CRC-32 and ISIZE verified,
-/// output bounded) to text; None on any malformation.
+/// Decodes every gzip member in `data` (header flags, and per-member
+/// CRC-32/ISIZE, verified; output bounded) to text; None on any
+/// malformation, including trailing bytes that are not a further
+/// complete member or a truncated later member.
 fn gzip_decode(data: &[u8]) -> Option<String> {
-    if data.len() < 18 || data[0] != 31 || data[1] != 139 || data[2] != 8 {
+    if data.is_empty() {
         return None;
     }
-    let flags = data[3];
-    if flags & 224 != 0 {
-        return None;
-    }
-    let mut pos: usize = 10;
-    if flags & 4 != 0 {
-        if pos + 2 > data.len() {
+    let mut out_all: Vec<u8> = Vec::new();
+    let mut member_start: usize = 0;
+    while member_start < data.len() {
+        if data.len() - member_start < 18
+            || data[member_start] != 31
+            || data[member_start + 1] != 139
+            || data[member_start + 2] != 8
+        {
             return None;
         }
-        let xlen = (data[pos] as usize) | ((data[pos + 1] as usize) << 8);
-        pos += 2 + xlen;
-    }
-    if flags & 16 != 0 {
-        while pos < data.len() && data[pos] != 0 {
+        let flags = data[member_start + 3];
+        if flags & 224 != 0 {
+            return None;
+        }
+        let mut pos: usize = member_start + 10;
+        if flags & 4 != 0 {
+            if pos + 2 > data.len() {
+                return None;
+            }
+            let xlen = (data[pos] as usize) | ((data[pos + 1] as usize) << 8);
+            pos += 2 + xlen;
+            if pos > data.len() {
+                return None;
+            }
+        }
+        if flags & 16 != 0 {
+            while pos < data.len() && data[pos] != 0 {
+                pos += 1;
+            }
+            if pos >= data.len() {
+                return None;
+            }
             pos += 1;
         }
-        pos += 1;
-    }
-    if flags & 8 != 0 {
-        while pos < data.len() && data[pos] != 0 {
+        if flags & 8 != 0 {
+            while pos < data.len() && data[pos] != 0 {
+                pos += 1;
+            }
+            if pos >= data.len() {
+                return None;
+            }
             pos += 1;
         }
-        pos += 1;
+        if flags & 2 != 0 {
+            pos += 2;
+        }
+        if pos > data.len() {
+            return None;
+        }
+        let (out, end) = inflate_from(data.to_vec(), pos)?;
+        if le_u32(&data, end)? != crc32_gzip(&out) {
+            return None;
+        }
+        if le_u32(&data, end + 4)? != (out.len() as u32) {
+            return None;
+        }
+        if out_all.len() + out.len() > 8388608 {
+            return None;
+        }
+        out_all.extend_from_slice(&out);
+        member_start = end + 8;
     }
-    if flags & 2 != 0 {
-        pos += 2;
-    }
-    if pos > data.len() {
-        return None;
-    }
-    let (out, end) = inflate_from(data.to_vec(), pos)?;
-    if le_u32(&data, end)? != crc32_gzip(&out) {
-        return None;
-    }
-    if le_u32(&data, end + 4)? != (out.len() as u32) {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    Some(String::from_utf8_lossy(&out_all).into_owned())
 }
 
 /// Whether the running kernel was built with core scheduling:
@@ -526,45 +584,21 @@ fn kernel_has_sched_core() -> Option<bool> {
         }
     }
     // /proc/config.gz: decoded by the bounded in-file inflater
-    // (gzip_decode above; CRC-32/ISIZE verified). On kernels where
-    // it is the only config source a sole gzipped "is not set" is
-    // trusted as Some(false): /proc/config.gz is generated by the
-    // running kernel from its embedded IKCONFIG, so unlike a plain
-    // on-disk file it cannot be stale against the running kernel,
-    // and the CRC/ISIZE checks bind it to one intact member. Any
-    // source stating =y/=m still wins via corroborated_config.
-    let mut gz_false = false;
+    // (gzip_decode above; CRC-32/ISIZE verified per member). It is
+    // one evidence source like the others: a sole gzipped
+    // "is not set" does not yield Some(false) (corroborated_config
+    // needs two distinct files for that), so it cannot by itself
+    // turn a genuine EINVAL create into a SKIP and mask a shim
+    // prctl-argument bug on a CONFIG_SCHED_CORE=y kernel where it
+    // is the only readable source. A source stating =y/=m wins.
     if let Some((bytes, dev, ino)) = read_regular_bytes(std::path::Path::new("/proc/config.gz")) {
         if let Some(text) = gzip_decode(&bytes) {
             if let Some(found) = sched_core_config(&text) {
-                if !found {
-                    gz_false = true;
-                }
                 evidence.push((found, (dev, ino)));
             }
         }
     }
-    match corroborated_config(&evidence) {
-        Some(found) => Some(found),
-        None if gz_false => Some(false),
-        None => None,
-    }
-}
-
-/// Whether SMT topology is present, from sysfs
-/// (`/sys/devices/system/cpu/smt/active`: "1" present, "0" absent),
-/// independent of any PR_SCHED_CORE answer: the kernel enables core
-/// scheduling only when it is built in and SMT is present, so this
-/// plus `kernel_has_sched_core` is independent applied/not-applied
-/// evidence. `None` when sysfs states nothing usable.
-fn smt_active() -> Option<bool> {
-    let (text, _, _) =
-        read_regular_text(std::path::Path::new("/sys/devices/system/cpu/smt/active"))?;
-    match text.trim() {
-        "1" => Some(true),
-        "0" => Some(false),
-        _ => None,
-    }
+    corroborated_config(&evidence)
 }
 
 /// SMT-absent evidence corroborated by two distinct sysfs files:
@@ -1579,6 +1613,39 @@ fn run() -> u32 {
                 "a gzip config member stating sched_core unset decodes, corrupt CRC rejected",
                 matches!(gzip_decode(&member), Some(ref text) if matches!(sched_core_config(text), Some(false)))
                     && gzip_decode(&corrupted).is_none(),
+            );
+            // Multi-member gzip concatenates; trailing garbage and a
+            // truncated second member are rejected, never ignored.
+            let mut doubled = member.clone();
+            doubled.extend_from_slice(&member);
+            let mut trailing = member.clone();
+            trailing.push(0);
+            let mut truncated = member.clone();
+            truncated.extend_from_slice(&member[..member.len() - 1]);
+            cases.check(
+                "gzip multi-member decodes concatenated, trailing/truncated rejected",
+                matches!(gzip_decode(&doubled), Some(ref text) if text.len() == 62)
+                    && gzip_decode(&trailing).is_none()
+                    && gzip_decode(&truncated).is_none(),
+            );
+            // Incomplete/over-subscribed Huffman tables are rejected;
+            // the single one-bit code and the complete 32x5 fixed
+            // distance table are the allowed exceptions.
+            cases.check(
+                "huffman builder rejects incomplete and over-subscribed tables",
+                huffman_build(&[2, 2], true, false).is_none()
+                    && huffman_build(&[1, 1, 1], true, false).is_none()
+                    && huffman_build(&[1], false, false).is_none()
+                    && huffman_build(&[1], true, false).is_some()
+                    && huffman_build(&[0, 0], true, false).is_none()
+                    && huffman_build(&[5; 32], false, false).is_some(),
+            );
+            cases.check(
+                "config corroboration needs two distinct files for unset",
+                corroborated_config(&[(false, (1, 1))]).is_none()
+                    && corroborated_config(&[(false, (1, 1)), (false, (1, 1))]).is_none()
+                    && corroborated_config(&[(false, (1, 1)), (false, (2, 2))]) == Some(false)
+                    && corroborated_config(&[(false, (1, 1)), (true, (2, 2))]) == Some(true),
             );
         }
         cases.check(
