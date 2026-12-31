@@ -1048,6 +1048,30 @@ fn proc_fd_path(file: &fs::File) -> PathBuf {
 /// (`open_dir_pinned_absolute`), so the pinned inode is exactly the
 /// directory disjointness was checked against, and an ancestor
 /// symlink swapped in afterwards is refused rather than followed.
+/// F-129/F-131/F-135: the handle just opened must name the same
+/// `(dev, ino)` that `resolved_path` canonicalized for `display`
+/// before the open, so disjointness (checked on the resolved path)
+/// and every later pinned walk/rename agree about which directory
+/// was opened even if a component was swapped in between.
+fn check_opened_matches_resolved(
+    file: &fs::File,
+    want_dev: u64,
+    want_ino: u64,
+    display: &Path,
+) -> Run<()> {
+    let got = file.metadata().map_err(io_fail)?;
+    if got.dev() != want_dev || got.ino() != want_ino {
+        return refused(format!("{} is not a real directory", display.display()));
+    }
+    Ok(())
+}
+
+fn resolved_dev_ino(path: &Path) -> Run<(u64, u64)> {
+    let resolved = resolved_path(path)?;
+    let metadata = fs::symlink_metadata(&resolved).map_err(io_fail)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 fn open_root_dir(path: &Path) -> Run<fs::File> {
     if path == Path::new("/") {
         return match fs::OpenOptions::new()
@@ -1104,11 +1128,27 @@ fn open_root_dir(path: &Path) -> Run<fs::File> {
                         // through. Fail closed on a missing/non-dir
                         // popped component too (as `resolved_path` does
                         // for `..` after a nonexistent component).
-                        if let Some(_) = effective.last() {
-                            let mut popped_path = PathBuf::from("/");
-                            for name in &effective {
-                                popped_path.push(name);
+                        if let Some(popped_name) = effective.last() {
+                            // F-131: check the popped component under
+                            // its pinned, resolved parent fd (verified
+                            // by dev/ino), never by the lexical
+                            // `popped_path` from `/`, so the check and
+                            // the later open name the same inodes.
+                            let mut popped_parent = PathBuf::from("/");
+                            for name in &effective[..effective.len() - 1] {
+                                popped_parent.push(name);
                             }
+                            let (want_dev, want_ino) = resolved_dev_ino(&popped_parent)?;
+                            let popped_parent_fd =
+                                open_dir_pinned_absolute(&resolved_path(&popped_parent)?)?;
+                            check_opened_matches_resolved(
+                                &popped_parent_fd,
+                                want_dev,
+                                want_ino,
+                                path,
+                            )?;
+                            let popped_path =
+                                proc_fd_path(&popped_parent_fd).join(popped_name);
                             match fs::symlink_metadata(&popped_path) {
                                 Ok(metadata)
                                     if metadata.file_type().is_symlink()
@@ -1142,14 +1182,19 @@ fn open_root_dir(path: &Path) -> Run<fs::File> {
                 parent_path.push(name);
             }
             let resolved_parent = resolved_path(&parent_path)?;
+            let (parent_dev, parent_ino) = resolved_dev_ino(&parent_path)?;
             let parent = open_dir_pinned_absolute(&resolved_parent)?;
-            return open_child(&parent, final_name).map_err(|error| {
+            check_opened_matches_resolved(&parent, parent_dev, parent_ino, path)?;
+            let (want_dev, want_ino) = resolved_dev_ino(&absolute)?;
+            let opened = open_child(&parent, final_name).map_err(|error| {
                 if matches!(error.raw_os_error(), Some(20) | Some(40)) {
                     Fail::Refused(format!("{} is not a real directory", path.display()))
                 } else {
                     io_fail(error)
                 }
-            });
+            })?;
+            check_opened_matches_resolved(&opened, want_dev, want_ino, path)?;
+            return Ok(opened);
         }
         {
             let final_name = components[index].as_os_str();
@@ -1158,14 +1203,19 @@ fn open_root_dir(path: &Path) -> Run<fs::File> {
                 parent_path.push(component.as_os_str());
             }
             let resolved_parent = resolved_path(&parent_path)?;
+            let (parent_dev, parent_ino) = resolved_dev_ino(&parent_path)?;
             let parent = open_dir_pinned_absolute(&resolved_parent)?;
-            return open_child(&parent, final_name).map_err(|error| {
+            check_opened_matches_resolved(&parent, parent_dev, parent_ino, path)?;
+            let (want_dev, want_ino) = resolved_dev_ino(&absolute)?;
+            let opened = open_child(&parent, final_name).map_err(|error| {
                 if matches!(error.raw_os_error(), Some(20) | Some(40)) {
                     Fail::Refused(format!("{} is not a real directory", path.display()))
                 } else {
                     io_fail(error)
                 }
-            });
+            })?;
+            check_opened_matches_resolved(&opened, want_dev, want_ino, path)?;
+            return Ok(opened);
         }
     }
     let resolved = resolved_path(path)?;
@@ -1777,6 +1827,22 @@ fn remove_contents_pinned(dir: &fs::File) {
             }
         }
     }
+    // F-133: second prune pass. Subdirectories `capture` created via
+    // `ensure_dir_chain` and left empty when a later `write_new_pinned`
+    // failed must not remain: a retry's emptiness probe sees any
+    // remaining subdirectory and refuses forever. Remove every now
+    // -empty subdir bottom-up through its pinned child fd.
+    if let Ok(entries) = fs::read_dir(proc_fd_path(dir)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if matches!(entry.file_type(), Ok(ft) if ft.is_dir() && !ft.is_symlink()) {
+                if let Ok(child) = open_child(dir, &name) {
+                    remove_contents_pinned(&child);
+                    let _ = fs::remove_dir(proc_fd_path(&child));
+                }
+            }
+        }
+    }
 }
 
 impl Drop for StagingArea {
@@ -1959,7 +2025,10 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
                 // lazy undo staging alike) — not only on rollback's
                 // main path after creation. On overlap the just-created
                 // directory is removed and staging refused.
-                if let Err(fail) = check_disjoint(tree, "tree", &pinned_dir, "staging area") {
+                // F-129: check disjointness against the resolved tree
+                // staging was actually placed beside, not the lexical
+                // (possibly trailing-slash/symlink-spelled) spelling.
+                if let Err(fail) = check_disjoint(&resolved_tree, "tree", &pinned_dir, "staging area") {
                     let _ = fs::remove_dir(&pinned_dir);
                     return Err(format!("staging beside {}: {}", tree.display(), fail_text(fail)));
                 }
@@ -2417,13 +2486,14 @@ fn walk(
 /// Walks a tree that must be a real directory (not a link) and returns its files sorted
 /// byte-wise by relative path.
 fn tree_files(root: &Path) -> Run<Vec<(String, Vec<u8>)>> {
-    let kind = fs::symlink_metadata(root).map_err(io_fail)?.file_type();
-    if kind.is_symlink() || !kind.is_dir() {
-        return refused(format!("{} is not a directory", root.display()));
-    }
-    // Via `open_root_dir` (F-106): a root swapped for a symlink (or a
-    // non-directory) between the check above and this open is the same
-    // refusal `open_root_dir` reports, not a could-not-check I/O error.
+    // F-135: no lexical `symlink_metadata(root)` pre-check: the walk
+    // root is solely the fd `open_root_dir` pins (final component
+    // `O_NOFOLLOW` under its resolved parent, ancestors resolved the
+    // same way disjointness resolves them, opened inode verified
+    // against `resolved_path(root)`), so the directory walked is
+    // exactly the directory disjointness was checked against even
+    // when `root` is reached through a symlinked ancestor. A final
+    // symlink/non-directory is that same refusal, not exit 2.
     let root_file = open_root_dir(root)?;
     let mut files = Vec::new();
     let mut dir_count = 0u64;
@@ -3565,6 +3635,8 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 .unwrap_or(Path::new("."));
             let parent_fd = open_root_dir(parent_path)?;
             let mut probe_checked = false;
+            // F-134: the created file is retained as the reservation.
+            let mut reserved: Option<fs::File> = None;
             for _ in 0..64 {
                 let _attempt = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
                 // F-114: probe under the segment's exact final name,
@@ -3578,7 +3650,9 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 let probe_name = segment_name.to_os_string();
                 let probe_path = proc_fd_path(&parent_fd).join(&probe_name);
                 match fs::OpenOptions::new()
+                    .read(true)
                     .write(true)
+                    .append(true)
                     .create_new(true)
                     .mode(0o600)
                     .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -3592,8 +3666,11 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                         // append is proved now, and the create/unlink
                         // pair is durable in that order (a crash cannot
                         // resurrect the probe at the segment name).
+                        tighten_created_file_mode(&probe, segment)?;
                         let probe_result = probe
                             .write_all(&[0u8; ledger::RECORD])
+                            .and_then(|_| probe.sync_all())
+                            .and_then(|_| probe.set_len(0))
                             .and_then(|_| probe.sync_all());
                         drop(probe);
                         if let Err(probe_error) = probe_result {
@@ -3621,23 +3698,17 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                             };
                         }
                         sync_pinned_dir(&parent_fd).map_err(Fail::Error)?;
-                        // Unlink only the inode just created, via the pinned parent.
-                        if fs::symlink_metadata(&probe_path)
-                            .map(|m| {
-                                !m.file_type().is_symlink()
-                                    && m.is_file()
-                                    && m.dev() == created.dev()
-                                    && m.ino() == created.ino()
-                            })
-                            .unwrap_or(false)
-                        {
-                            let _ = fs::remove_file(&probe_path);
-                        }
-                        // F-120: sync the pinned parent after the probe
-                        // unlink, so the probe's create/unlink pair is
-                        // durable and a successful probe is fully synced
-                        // before the tree is touched.
+                        // F-134: retain the truncated probe file as the
+                        // reserved segment instead of unlinking it, so
+                        // the name stays ours from preflight through
+                        // append: a concurrent creator gets
+                        // `AlreadyExists` at its own create, never a
+                        // window after tree restore. `probe_path` is
+                        // now unused on this path.
+                        let _ = &probe_path;
+                        let _ = created;
                         sync_pinned_dir(&parent_fd).map_err(Fail::Error)?;
+                        reserved = Some(probe);
                         probe_checked = true;
                         break;
                     }
@@ -3671,7 +3742,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 );
             };
             Ok(SegmentAppend {
-                file: None,
+                file: reserved,
                 parent: Some(parent_fd),
                 bytes: Vec::new(),
                 end,
@@ -3757,8 +3828,13 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
         // held, never by reopening it by path, so a parent swapped
         // between preflight and append cannot redirect or fail the
         // creation after the tree has been restored.
-        let parent_fd = match sapp.parent.take() {
-            Some(parent_fd) => parent_fd,
+        // F-136: clone the preflight-pinned parent instead of
+        // `take()`-ing it, so an early `?` return (create_new,
+        // metadata, tighten) leaves `sapp.parent` held for a retry
+        // rather than dropping the pinned-parent guarantee. The
+        // clone is the handle used through creation and cleanup.
+        let parent_fd = match &sapp.parent {
+            Some(parent_fd) => parent_fd.try_clone().map_err(|error| error.to_string())?,
             None => walk_dir_chain_pinned(parent_path, false).map_err(fail_text)?,
         };
         let Some(segment_name) = segment.file_name() else {
@@ -3824,6 +3900,13 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
         }
         owned = Some(file);
         owned_parent = Some(parent_fd);
+    }
+    // F-134: a segment reserved at preflight (`file` held, parent
+    // pinned) resolves its name through that pinned parent below.
+    if sapp.file.is_some() && owned_parent.is_none() {
+        if let Some(parent_fd) = &sapp.parent {
+            owned_parent = parent_fd.try_clone().ok();
+        }
     }
     let file = match sapp.file.as_mut() {
         Some(file) => file,
@@ -4452,6 +4535,24 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     {
         return Outcome::Refused("the core refused an item list".to_string());
     }
+    // F-132: `sorted_unique` on item bytes does not refuse two
+    // distinct rel paths (one per list) colliding on the path digest
+    // alone; the merge would treat them as one slot. Refuse a
+    // cross-list digest collision with differing rel paths here.
+    let current_by_digest: HashMap<[u8; 32], &str> = current
+        .iter()
+        .map(|record| (record.path_digest(), record.rel.as_str()))
+        .collect();
+    for record in &loaded.records {
+        if let Some(current_rel) = current_by_digest.get(&record.path_digest()) {
+            if *current_rel != record.rel {
+                return Outcome::Refused(format!(
+                    "the store and the tree have different paths with the same digest ({}); nothing was restored",
+                    record.rel
+                ));
+            }
+        }
+    }
     let (restores, removes) = decide_merge(&loaded.records, &current);
     // Segment preflight + F-73 checkpoint check already done before
     // load (F-135); sapp.bytes was dropped there.
@@ -5023,11 +5124,18 @@ fn verify_holds(store: &Path, segment: &Path, at: &ledger::Checkpoint) -> Run<St
     // verify never reads unlocked in the window before a rollback
     // creates the lock file. A pre-existing lock opens read-only,
     // so a read-only segment directory still verifies then.
-    let _held = acquire_blocking_segment_lock(segment)?;
-    // F-118: also hold the existing capture lock across both reads
-    // below (segment bytes and `load`'s manifest/mirror), so a
-    // concurrent capture cannot swap the mirror mid-load.
+    // F-130: capture lock first, then segment lock. Capture holds
+    // only the capture lock and rollback only the segment lock, so
+    // taking capture first means verify never holds the segment lock
+    // while blocked waiting for a capture (blocking rollbacks that
+    // `try_lock` the segment), and a timeout on the second lock
+    // releases the first with no read yet performed — a refusal, not
+    // a torn read. Both locks are held across both reads below.
     let _held_capture = acquire_blocking_capture_lock(store)?;
+    // F-118: the capture lock above is held across both reads below
+    // (segment bytes and `load`'s manifest/mirror), so a concurrent
+    // capture cannot swap the mirror mid-load.
+    let _held = acquire_blocking_segment_lock(segment)?;
     // F-130/F-141: a missing segment in verify is could-not-check
     // (exit 2), classified at this single open, not by a second stat
     // after `read_regular` already classified it (which a swap between
@@ -6663,7 +6771,10 @@ mod tests {
         name_bytes.extend([0xff, 0xfe]);
         let segment_path = sub.join(std::ffi::OsString::from_vec(name_bytes));
         assert!(preflight_segment(&segment_path).is_ok());
-        assert_eq!(fs::read_dir(&sub).unwrap().count(), 0);
+        // F-134: the exact-name probe file is retained as the reserved
+        // (empty) segment rather than unlinked.
+        assert_eq!(fs::read_dir(&sub).unwrap().count(), 1);
+        assert_eq!(fs::metadata(&segment_path).unwrap().len(), 0);
     }
 
     #[test]
