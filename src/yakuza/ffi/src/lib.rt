@@ -459,12 +459,14 @@ fn exit_and_kvm_structures_refuse_every_malformed_shape() {
                 Some(&(_, _, want, dumped)) => {
                     assert!(exit_core_dumped(&bytes) == dumped);
                     match want {
-                        ExitState::Exited(code) => {
-                            assert!(matches!(parse_exit(&bytes), ExitState::Exited(code)))
-                        }
-                        ExitState::Signalled(code) => {
-                            assert!(matches!(parse_exit(&bytes), ExitState::Signalled(code)))
-                        }
+                        ExitState::Exited(code) => match parse_exit(&bytes) {
+                            ExitState::Exited(actual) => assert!(actual == code),
+                            _ => assert!(false),
+                        },
+                        ExitState::Signalled(code) => match parse_exit(&bytes) {
+                            ExitState::Signalled(actual) => assert!(actual == code),
+                            _ => assert!(false),
+                        },
                         ExitState::ExitInvalid => {
                             assert!(matches!(parse_exit(&bytes), ExitState::ExitInvalid))
                         }
