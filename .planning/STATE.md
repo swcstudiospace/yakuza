@@ -477,3 +477,68 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
 - Next unit: 17-07 (evidence write-back and the downstream
   freeze). 17-06 stays gated on Gate A (FND-05) and Gate B
   (16-06).
+
+## W5 remainder: the 17-02/17-03 debt discharged (verified 2026-12-31)
+
+The 28 //shim:shim.tests theorem obligations carried as debt past
+PR #41's waiver merge, and the //runtime proof leg owed past
+PR #42's, were discharged by PR #43 (merged 2f4569a3b) and verified
+again by this seat on current main: CI runs 52833033217 (post-#45)
+and 52837571675 (post-#44) both completed success with "Rattle
+build and proofs", "Shim protocol fixtures" and the "Yakuza CI"
+gate green. Per-obligation dispositions (PR #43 commits d4e363e24,
+fa513b5af, 2afdbdc3b; no proof was weakened to pass):
+
+- varint_step - CORRECTED IN CODE: accumulation by + and * could
+  overflow (the counterexample stood: value=2^63, byte=1, count=9);
+  it now accumulates with | and <<, which cannot overflow. The goal
+  was genuinely false as stated; the contract is unchanged.
+- parser_feed - CORRECTED IN CODE: the tag-to-field-number cast is
+  guarded (numbers above 2^29-1 stand for 0 and refuse) and the
+  byte count saturates.
+- put_varint, bytes_eq - DISCHARGED by restructure: put_varint now
+  mirrors the counted recursion of its spec, and bytes_eq walks
+  both strings in the shape of its specification, with the loop
+  invariant recorded in shim/proofs/Invariants.antt.
+- task_start, task_delete, task_state, task_pids, task_pause_resume,
+  task_kill, task_exec, task_exists, task_wait, task_connect,
+  report_exit - DISCHARGED by contract: the three finders now
+  promise an index inside the list they searched (ensures), which
+  is what every caller's indexing already assumed.
+- parse_http_head, json_hex4, json_string, json_u64 - DISCHARGED:
+  the readers state the bounds their scans guarantee.
+- headers_round_trip_and_refuse, wire_round_trip,
+  request_envelope_round_trip, lifecycle_and_the_named_refusals,
+  unserved_methods_and_services_refuse_unimplemented,
+  management_routes_are_the_inventory_table,
+  delete_plans_from_the_kept_format,
+  create_decodes_flat_request_and_exec_refuses_empty_id,
+  round_two_findings - DISCHARGED: the test theorems are marked
+  panics_only_if, the honest statement for test code (an assert may
+  fail); the tests still run and fail the test leg when one does.
+- //runtime - DISCHARGED by PR #43 commit f4d603448 (bounded
+  readers, fuel-carrying recursion, finder contracts); its Rattle
+  build+proofs leg runs inside the same green job on main.
+
+## W5 build: unit 17-07 landed - evidence write-back and the downstream freeze (2026-12-31)
+
+- This PR: .planning/phase-17-freeze.md freezes, each at v1, the
+  agent-protocol subset (inventory section 12: 37 Agent + 2 Health
+  methods, the 5 unimplemented named), the hypervisor seam
+  protocol (unit 17-04: method table, frame format, lifecycle,
+  status table, fail-closed failure modes) and the persisted state
+  format (kept format, no version field), under the plan section 7
+  re-open rule.
+- Unit 17-06 starting state, exact: NOT STARTED, gated twice.
+  Gate A (a real baseline exists): D-C was executed 2026-12-31
+  (W3-EXEC-RECORD in the programme folder); FND-05 - the baseline
+  suite's three consecutive passes - is still outstanding, blocked
+  on Texas host load (the guest's boot-to-agent time races the
+  suite's frozen 120s step timeout under load; the suite is not to
+  be modified). Gate B (boundary v1 frozen): unit 16-06, owned by
+  the Phase 16 lane, still open (16-07 landed as PR #49 during
+  this wave; 16-06 has not). 17-06 starts when both gates open,
+  and its criterion is claimed only against the v1 boundary and
+  the FND-05 record.
+- With 17-07, every ungated Phase 17 unit is landed: 17-01 to
+  17-05 and 17-07. Phase 17's criterion itself waits on 17-06.
