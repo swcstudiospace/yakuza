@@ -34,23 +34,33 @@ fn error_name(error: seam::Error) -> &'static str {
     }
 }
 
+/// Why reading one frame failed: the transport is gone, or the
+/// bytes were not the protocol's shape. The core names them
+/// differently (HelperDied vs Malformed), so the shell must too.
+enum ReadFail {
+    /// The connection closed or broke.
+    Closed,
+    /// A length claim beyond the frame cap.
+    Oversize,
+}
+
 /// Reads one frame's wire bytes from the connection.
-fn read_wire(stream: &mut UnixStream) -> Option<Vec<u8>> {
+fn read_wire(stream: &mut UnixStream) -> Result<Vec<u8>, ReadFail> {
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).ok()?;
+    stream.read_exact(&mut len_buf).map_err(|_| ReadFail::Closed)?;
     let len = ((len_buf[0] as usize) * 16777216)
         + ((len_buf[1] as usize) * 65536)
         + ((len_buf[2] as usize) * 256)
         + (len_buf[3] as usize);
     if len > seam::MAX_FRAME as usize {
-        return None;
+        return Err(ReadFail::Oversize);
     }
     let mut wire = Vec::new();
     wire.extend_from_slice(&len_buf);
     let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).ok()?;
+    stream.read_exact(&mut payload).map_err(|_| ReadFail::Closed)?;
     wire.extend_from_slice(&payload);
-    Some(wire)
+    Ok(wire)
 }
 
 /// One call through the core's decisions. Ok carries the response
@@ -76,21 +86,34 @@ fn call(
         return Err(error);
     }
     let response = match read_wire(stream) {
-        Some(response) => response,
-        None => {
+        Ok(response) => response,
+        Err(ReadFail::Closed) => {
             let (next, error) = seam::client_helper_died(*client);
             *client = next;
             return Err(error);
         }
+        Err(ReadFail::Oversize) => {
+            let (next, error) = seam::client_frame_malformed(*client);
+            *client = next;
+            return Err(error);
+        }
     };
+    // The frame must be a response, and must name the call in
+    // flight: anything else is Malformed through the core, never
+    // accepted as this call's answer and never misread as a death.
     let frame = match seam::parse_frame(&response) {
         Some(frame) => frame,
         None => {
-            let (next, error) = seam::client_helper_died(*client);
+            let (next, error) = seam::client_frame_malformed(*client);
             *client = next;
             return Err(error);
         }
     };
+    if frame.kind != seam::KIND_RESPONSE || frame.method != seam::method_id(sent) {
+        let (next, error) = seam::client_frame_malformed(*client);
+        *client = next;
+        return Err(error);
+    }
     let (next, error) = seam::client_respond(*client, sent, frame.status as u32, &frame.body);
     *client = next;
     match error {
@@ -234,6 +257,11 @@ fn main() {
             std::process::exit(1);
         }
         if run(&mut client, &mut stream, seam::Method::PrepareVm, &[]).is_none() {
+            std::process::exit(1);
+        }
+        // Tell the script the lifecycle is genuinely mid-flight, so
+        // its kill cannot land before the connect or inside a call.
+        if std::fs::write(format!("{}.ready", socket), b"ready").is_err() {
             std::process::exit(1);
         }
         // Wait for the script to kill the helper and say so.

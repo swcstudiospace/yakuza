@@ -467,8 +467,12 @@ pub fn admits(state: VmState, method: Method) -> bool {
             VmState::Paused => true,
             _ => false,
         },
-        Method::Disconnect => state != VmState::Absent,
-        Method::Cleanup => state != VmState::Absent,
+        // Closing calls are idempotent: a respawned helper stands
+        // at Absent while the client still stands at Failed, and
+        // the two must converge - Cleanup of nothing is nothing,
+        // done, on both sides of the socket.
+        Method::Disconnect => true,
+        Method::Cleanup => true,
         Method::Check => state != VmState::Absent,
         Method::SaveState => match state {
             VmState::Prepared => true,
@@ -654,6 +658,22 @@ pub fn client_helper_died(client: Client) -> (Client, Error) {
     )
 }
 
+/// Records that the helper answered with a frame that is not the
+/// protocol's shape - unparseable, the wrong kind, or naming another
+/// method than the call in flight. The error is `Malformed` (the
+/// helper is there; what it said was not the protocol) and the
+/// lifecycle fails closed exactly as for a death.
+pub fn client_frame_malformed(client: Client) -> (Client, Error) {
+    (
+        Client {
+            vm: VmState::Failed,
+            helper_alive: client.helper_alive,
+            pending: None,
+        },
+        Error::Malformed,
+    )
+}
+
 /// Records the VMM-exited event: a running or paused VM stands
 /// `Stopped`; the exit is the shell's to publish through the runtime
 /// core's `report_exit` path, as the shim's stand-in already does.
@@ -723,6 +743,11 @@ pub fn helper_serve(
 ) -> (Helper, u32, Vec<u8>) {
     if !admits(helper.vm, method) {
         return (helper, status_code(Error::WrongState), Vec::new());
+    }
+    if method == Method::StartVm && body_u64(body).is_none() {
+        // The timeout rides as one eight-byte number; anything else
+        // is not a StartVm the protocol names.
+        return (helper, status_code(Error::Malformed), Vec::new());
     }
     match method {
         Method::SetGuestMemoryBlockSize => match body_u64(body) {
@@ -1020,6 +1045,18 @@ fn helper_serves_the_lifecycle()
     assert!(status == 0 && helper.vm == VmState::Stopped);
     let (helper, status, _body) = helper_serve(helper, Method::Cleanup, &[], facts);
     assert!(status == 0 && helper.vm == VmState::Absent);
+    // Cleanup of nothing is nothing, done: a respawned helper at
+    // Absent converges with a client still standing at Failed.
+    let (helper, status, _body) = helper_serve(helper, Method::Cleanup, &[], facts);
+    assert!(status == 0 && helper.vm == VmState::Absent);
+    // A StartVm whose timeout body is not eight bytes refuses
+    // Malformed and moves nothing.
+    let (helper, status, _body) = helper_serve(helper, Method::Create, b"config-span", facts);
+    assert!(status == 0);
+    let (helper, status, _body) = helper_serve(helper, Method::PrepareVm, &[], facts);
+    assert!(status == 0);
+    let (helper, status, _body) = helper_serve(helper, Method::StartVm, &[1, 2], facts);
+    assert!(status == status_code(Error::Malformed) && helper.vm == VmState::Prepared);
 }
 
 #[test]
@@ -1037,4 +1074,11 @@ fn mismatched_response_is_malformed_and_fails_closed()
     assert!(decision == Decision::Send(Method::Create));
     let (client, error) = client_respond(client, Method::Create, status_code(Error::VmmFailure), &[]);
     assert!(error == Some(Error::VmmFailure) && client.vm == VmState::Absent);
+    // A frame that is not the protocol's shape is Malformed, not a
+    // death, and fails the lifecycle closed the same way.
+    let client = client_connected(client_new());
+    let (client, decision) = client_send(client, Method::Create);
+    assert!(decision == Decision::Send(Method::Create));
+    let (client, error) = client_frame_malformed(client);
+    assert!(error == Error::Malformed && client.vm == VmState::Failed && client.helper_alive);
 }

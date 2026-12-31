@@ -12,7 +12,8 @@ seamcheck="$(realpath -- "${2:?usage: toolchain/test-seam.sh /path/to/seamd /pat
 [[ -x "${seamd}" ]] || { echo "${seamd} is not an executable" >&2; exit 1; }
 [[ -x "${seamcheck}" ]] || { echo "${seamcheck} is not an executable" >&2; exit 1; }
 work="$(mktemp -d)"
-trap 'rm -rf "${work}"' EXIT
+helper_pid=""
+trap 'kill "${helper_pid}" 2>/dev/null || true; rm -rf "${work}"' EXIT
 sock="${work}/seam.sock"
 
 echo "== absent helper: HelperAbsent"
@@ -30,7 +31,8 @@ for _ in $(seq 1 50); do [[ -S "${sock}" ]] && break; sleep 0.1; done
 echo "== helper dies mid-lifecycle: HelperDied, failed closed"
 "${seamcheck}" midlife "${sock}" &
 check_pid=$!
-sleep 1
+for _ in $(seq 1 300); do [[ -e "${sock}.ready" ]] && break; sleep 0.1; done
+[[ -e "${sock}.ready" ]] || { echo "midlife client never stood the lifecycle up" >&2; exit 1; }
 kill "${helper_pid}"
 touch "${sock}.kill"
 wait "${check_pid}"
@@ -41,6 +43,7 @@ echo "${out}"
 [[ "${out}" == *"HelperAbsent"* ]] || { echo "post-death: expected HelperAbsent" >&2; exit 1; }
 
 echo "== a respawned helper serves a fresh lifecycle"
+rm -f "${sock}"
 "${seamd}" --socket "${sock}" &
 helper_pid=$!
 for _ in $(seq 1 50); do [[ -S "${sock}" ]] && break; sleep 0.1; done
