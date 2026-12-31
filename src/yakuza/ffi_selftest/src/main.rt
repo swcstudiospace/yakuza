@@ -454,22 +454,39 @@ fn run() -> u32 {
                 ffi::Errno::Invalid
             ),
         );
+        // Spawn and park the witness thread *before* creating the
+        // cookie: a thread cloned after create(1) would inherit the
+        // creator's core_cookie at clone time, so even a create/get
+        // that used PIDTYPE_PID (or ignored the scope) would read
+        // back the same cookie in both threads. A thread cloned
+        // before creation holds no inherited cookie, so its
+        // post-creation get(1) reads the cookie only if it is on
+        // the calling thread group (TGID), not on the main thread
+        // alone. The parked thread waits on one byte of a socket
+        // pair released after create returns.
+        let (mut release, parked_rx) = UnixStream::pair().expect("a socket pair to park the witness thread");
+        let parked = std::thread::spawn(move || {
+            let mut parked_rx = parked_rx;
+            let mut byte: Vec<u8> = vec![0; 1];
+            let _ = parked_rx.read(&mut byte);
+            let mut thread_cookie: Vec<u8> = vec![0; 16];
+            let thread_raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut thread_cookie);
+            (thread_raw, thread_cookie)
+        });
         let raw = ffi_shim::yakuza_ffi_sched_core_create(1);
+        let _ = release.write_all(&[1u8]);
         match ffi::decode_errno(raw) {
             ffi::Errno::Success => {
                 let mut cookie: Vec<u8> = vec![0; 16];
                 let raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut cookie);
                 // The created cookie must be on the calling thread
-                // group, not on pid 1: a fresh thread in the same
-                // group (a different tid) reads the same cookie
-                // at scope 1. The kernel cookie is a single u64:
-                // bytes 0..8 non-zero, bytes 8..16 always zero.
+                // group, not on pid 1: the thread parked before
+                // creation (a different tid in the same group)
+                // reads the same cookie at scope 1 after creation.
+                // The kernel cookie is a single u64: bytes 0..8
+                // non-zero, bytes 8..16 always zero.
                 let expected = cookie.clone();
-                let on_caller = match std::thread::spawn(move || {
-                    let mut thread_cookie: Vec<u8> = vec![0; 16];
-                    let thread_raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut thread_cookie);
-                    (thread_raw, thread_cookie)
-                }).join() {
+                let on_caller = match parked.join() {
                     Ok((thread_raw, thread_cookie)) => {
                         is_success(thread_raw) && thread_cookie == expected
                     }
@@ -482,11 +499,13 @@ fn run() -> u32 {
                         && (8..16).all(|i| cookie[i] == 0)
                         && on_caller,
                 );
-                let mut wide: Vec<u8> = vec![0; 32];
+                let mut wide: Vec<u8> = vec![0xA5; 32];
                 let raw_wide = ffi_shim::yakuza_ffi_sched_core_get(1, &mut wide);
                 cases.check(
                     "sched_core get into a wider-than-16 buffer succeeds",
-                    is_success(raw_wide) && (0..16).all(|i| wide[i] == cookie[i]),
+                    is_success(raw_wide)
+                        && (0..16).all(|i| wide[i] == cookie[i])
+                        && (16..32).all(|i| wide[i] == 0xA5),
                 );
                 cases.check(
                     "share_from the caller's own process succeeds",
@@ -512,6 +531,7 @@ fn run() -> u32 {
             // are registered as SKIP so the case count matches the
             // Success arm.
             ffi::Errno::NoSys | ffi::Errno::NotSupported => {
+                let _ = parked.join();
                 cases.note(
                     "a created cookie reads back non-zero",
                     "the runner's kernel refuses core scheduling, decoded losslessly",
@@ -526,6 +546,7 @@ fn run() -> u32 {
                 );
             }
             ffi::Errno::Invalid => {
+                let _ = parked.join();
                 let mut probe: Vec<u8> = vec![0; 16];
                 let probe_raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut probe);
                 let mut probe0: Vec<u8> = vec![0; 16];
@@ -563,6 +584,7 @@ fn run() -> u32 {
                 }
             }
             _other => {
+                let _ = parked.join();
                 println!("# sched_core create returned raw errno {}", raw);
                 cases.check("a created cookie reads back non-zero", false);
                 cases.check("sched_core get into a wider-than-16 buffer succeeds", false);

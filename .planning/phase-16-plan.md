@@ -333,9 +333,10 @@ baseline in the environment of §3.2.
 - **16-09 Core-scheduling prctl** (filed by 17-01, inventory §14 D3).
   `yakuza_ffi_sched_core_create` / `yakuza_ffi_sched_core_share_from` /
   `yakuza_ffi_sched_core_get`: PR_SCHED_CORE as three named operations,
-  scope words admitted by the shim. Not yet landed: the create call's
-  target and the single-u64 cookie layout are to be corrected and
-  verified in `ffi_selftest` before this unit is recorded complete.
+  scope words admitted by the shim. Landed with its real-call cases
+  in `ffi_selftest`: the create call's target (pid 0, the calling
+  process) and the single-u64 cookie layout are as landed in
+  `ffi_shim.c` / `lib.rt`.
 - **16-06 Evidence write-back and downstream freeze.** STATE.md and this
   plan updated with what the evidence shows; the boundary version (§6)
   frozen as v1 with its FFI-LIST hash; the ROADMAP Phase 16 criterion
