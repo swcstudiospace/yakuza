@@ -24,10 +24,15 @@
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs, process};
 
 /// Linux `O_NOFOLLOW`: a symlink at the path is an error, never followed.
 const O_NOFOLLOW: i32 = 0o400000;
+
+/// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer unless this is set, so a
+/// planted FIFO at an untrusted path must be opened with it and then refused by `fstat`.
+const O_NONBLOCK: i32 = 0o4000;
 
 /// The ledger method code of a rollback record (plan §3.3). The verdict method space is
 /// the agent protocol's method positions (see `toolchain/check-methods.sh`), which are
@@ -109,10 +114,21 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Opens a path without following a link at it and refuses anything but a regular file.
+/// The path is type-checked first and opened `O_NONBLOCK` (then `fstat`-checked), so a
+/// FIFO planted at an untrusted path is refused promptly instead of blocking the open
+/// forever, and a directory or other non-regular file is an `InvalidData` refusal.
 fn open_regular(path: &Path) -> io::Result<fs::File> {
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+    }
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -126,7 +142,16 @@ fn open_regular(path: &Path) -> io::Result<fs::File> {
 /// Reads a whole regular file up to `max` bytes, refusing a link at its
 /// path and refusing (before allocating past the bound) a larger file.
 fn read_regular_bounded(path: &Path, max: u64) -> Run<Vec<u8>> {
-    let file = open_regular(path).map_err(io_fail)?;
+    // A non-regular file at the path (a directory manifest, a FIFO, ...) is a
+    // refusal of the untrusted store, not an I/O error: it could not be checked
+    // because it is not one this tool may read at all.
+    let file = open_regular(path).map_err(|error| {
+        if error.kind() == ErrorKind::InvalidData {
+            Fail::Refused(error.to_string())
+        } else {
+            io_fail(error)
+        }
+    })?;
     if file.metadata().map_err(io_fail)?.len() > max {
         return refused(format!(
             "{} exceeds the {}-byte size bound",
@@ -151,6 +176,67 @@ fn read_regular_bounded(path: &Path, max: u64) -> Run<Vec<u8>> {
 /// Reads a whole regular file, refusing a link at its path.
 fn read_regular(path: &Path) -> Run<Vec<u8>> {
     read_regular_bounded(path, TOTAL_BOUND)
+}
+
+/// The absolute, `..`-collapsed form of `path` with its longest existing
+/// prefix canonicalized (resolving symlinks in ancestors that exist), so
+/// overlap checks see through a symlinked ancestor as well as `..`.
+fn resolved_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => normalized.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(name) => normalized.push(name),
+            _ => {}
+        }
+    }
+    let mut probe = normalized.clone();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(&probe) {
+            Ok(canonical) => {
+                let mut out = canonical;
+                for name in suffix.iter().rev() {
+                    out.push(name);
+                }
+                return out;
+            }
+            Err(_) => match probe.file_name() {
+                Some(name) => {
+                    suffix.push(name.to_os_string());
+                    probe.pop();
+                }
+                None => return normalized,
+            },
+        }
+    }
+}
+
+/// Refuses when two of the run's paths overlap (equal, or one inside the
+/// other): the tree walk would otherwise treat a store or segment inside
+/// the tree as recorded files to remove, or a tree inside the store
+/// would be captured into itself.
+fn check_disjoint(first: &Path, first_name: &str, second: &Path, second_name: &str) -> Run<()> {
+    let first = resolved_path(first);
+    let second = resolved_path(second);
+    if first == second || first.starts_with(&second) || second.starts_with(&first) {
+        return refused(format!(
+            "the {first_name} and the {second_name} overlap ({} and {}); they must be disjoint",
+            first.display(),
+            second.display()
+        ));
+    }
+    Ok(())
 }
 
 fn fail_text(fail: Fail) -> String {
@@ -307,31 +393,65 @@ fn revalidate_target(tree: &Path, target: &Path, allow_missing: bool) -> Run<()>
     check_target(target, allow_missing)
 }
 
-/// Writes `bytes` to `tree/rel` whole, via a staged file renamed over the
-/// target after re-validation. Used to undo partially applied rollbacks;
-/// the target's directory chain is (re)created below `tree` only.
+/// A staging directory beside (never inside) the tree it serves, removed
+/// on drop. Staging inside the tree under a target-derived name such as
+/// `<target>.snapshot-staged` collides with a legitimate recorded file of
+/// that name — applying it could rename over another restore's staged
+/// file — so staged bytes live outside the recorded namespace entirely.
+struct StagingArea {
+    dir: PathBuf,
+}
+
+impl Drop for StagingArea {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Creates a fresh staging directory beside `tree` (same filesystem, so a
+/// staged file renames onto its target), unique per process and attempt.
+fn staging_area(tree: &Path) -> Result<StagingArea, String> {
+    for _ in 0..64 {
+        let attempt = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = match (tree.parent(), tree.file_name()) {
+            (Some(parent), Some(name)) => parent.join(format!(
+                ".{}.snapshot-staging-{}-{attempt}",
+                name.to_string_lossy(),
+                process::id()
+            )),
+            _ => env::temp_dir().join(format!(
+                "snapshot-staging-{}-{attempt}",
+                process::id()
+            )),
+        };
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(StagingArea { dir }),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("staging beside {}: {error}", tree.display())),
+        }
+    }
+    Err(format!("staging beside {}: no free staging directory", tree.display()))
+}
+
+/// Writes `bytes` to `tree/rel` whole, via a staged file (outside the
+/// tree, see `StagingArea`) renamed over the target after re-validation.
+/// Used to undo partially applied rollbacks; the target's directory
+/// chain is (re)created below `tree` only.
 fn restore_bytes_to(tree: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let target = tree.join(rel);
     if let Some(parent) = target.parent() {
         ensure_dir_chain(tree, parent).map_err(fail_text)?;
     }
     revalidate_target(tree, &target, true).map_err(fail_text)?;
-    let staged = PathBuf::from(format!("{}.snapshot-staged", target.display()));
-    if fs::symlink_metadata(&staged).is_ok() {
-        return Err(format!("{} is in the way of a restore", staged.display()));
-    }
+    let area = staging_area(tree)?;
+    let staged = area.dir.join("staged");
     write_new(&staged, bytes).map_err(fail_text)?;
     if let Err(fail) = revalidate_target(tree, &target, true) {
-        let _ = fs::remove_file(&staged);
         return Err(fail_text(fail));
     }
-    match fs::rename(&staged, &target) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = fs::remove_file(&staged);
-            Err(format!("restoring {rel}: {error}"))
-        }
-    }
+    fs::rename(&staged, &target).map_err(|error| format!("restoring {rel}: {error}"))
 }
 
 /// Writes bytes to a new file, refusing to replace anything or follow a link.
@@ -514,6 +634,7 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
 /// `capture`: walk the tree, mirror it into the store, and write the manifest last, so
 /// a store without a manifest is never mistaken for a snapshot.
 fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
+    check_disjoint(tree, "tree", store, "store")?;
     if fs::symlink_metadata(store.join("manifest")).is_ok() {
         return refused("the store already holds a snapshot");
     }
@@ -526,6 +647,15 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     ensure_dir_path(store)?;
     let mirror = store.join("files");
     ensure_dir_chain(store, &mirror)?;
+    // Refuse a non-empty mirror (leftovers of a previous partial capture):
+    // mirroring over it would keep the stale files, and the resulting
+    // store would never load (mirror/manifest mismatch).
+    if fs::read_dir(&mirror).map_err(io_fail)?.next().is_some() {
+        return refused(format!(
+            "{} is not empty; refusing to capture into a non-empty mirror",
+            mirror.display()
+        ));
+    }
     for record in &records {
         let path = mirror.join(&record.rel);
         if let Some(parent) = path.parent() {
@@ -558,32 +688,38 @@ enum Outcome {
     Error(String),
 }
 
-/// An exclusive lock file beside the segment: held for the whole rollback
-/// so two of this tool cannot both replay the same end checkpoint and chain
-/// records to the same predecessor. Removed on drop, including early returns.
+/// An exclusive `flock` on a lock file beside the segment, held for the
+/// whole rollback so two of this tool cannot both replay the same end
+/// checkpoint and chain records to the same predecessor. The lock is the
+/// open file description's, released by the kernel on close or process
+/// death (including `kill -9`), so a stale lock file left by a crash is
+/// harmless: the next rollback reopens it and locks it again. The file
+/// itself is never unlinked, so two processes can never lock two
+/// different inodes at the same path.
 struct SegmentLock {
-    path: PathBuf,
+    file: fs::File,
 }
 
 impl Drop for SegmentLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
 }
 
 fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
     let path = PathBuf::from(format!("{}.snapshot-lock", segment.display()));
-    match fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .write(true)
-        .create_new(true)
+        .create(true)
         .custom_flags(O_NOFOLLOW)
         .open(&path)
-    {
-        Ok(_) => Ok(SegmentLock { path }),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+        .map_err(io_fail)?;
+    match file.try_lock() {
+        Ok(()) => Ok(SegmentLock { file }),
+        Err(fs::TryLockError::WouldBlock) => {
             refused("another rollback holds the segment lock".into())
         }
-        Err(error) => Err(io_fail(error)),
+        Err(fs::TryLockError::Other(error)) => Err(io_fail(error)),
     }
 }
 
@@ -594,6 +730,9 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
 struct SegmentAppend {
     file: Option<fs::File>,
     end: ledger::Checkpoint,
+    /// The segment length the record was chained to; an append that does
+    /// not verify (or writes partially) is truncated back to this length.
+    end_len: u64,
     record: [u8; ledger::RECORD],
 }
 
@@ -627,14 +766,14 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             let Some(record) = ledger::write(&end, ROLLBACK_METHOD, ROLLBACK_VERDICT) else {
                 return refused("the segment has no room for another record; nothing was restored".into());
             };
-            Ok(SegmentAppend { file: Some(file), end, record })
+            Ok(SegmentAppend { file: Some(file), end, end_len: bytes.len() as u64, record })
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let end = ledger::start();
             let Some(record) = ledger::write(&end, ROLLBACK_METHOD, ROLLBACK_VERDICT) else {
                 return refused("the segment has no room for another record; nothing was restored".into());
             };
-            Ok(SegmentAppend { file: None, end, record })
+            Ok(SegmentAppend { file: None, end, end_len: 0, record })
         }
         Err(error) => Err(io_fail(error)),
     }
@@ -650,7 +789,7 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         let file = fs::OpenOptions::new()
             .append(true)
             .create(true)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
             .open(segment)
             .map_err(|error| format!("appending the rollback record: {error}"))?;
         if !file.metadata().map_err(|error| error.to_string())?.is_file() {
@@ -662,22 +801,46 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         Some(file) => file,
         None => owned.as_mut().unwrap(),
     };
-    file.write_all(&sapp.record)
-        .map_err(|error| format!("appending the rollback record: {error}"))?;
-    file.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
-    let mut bytes = Vec::new();
-    (&*file)
-        .take(TOTAL_BOUND.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    let Some(end) = ledger::replay(ledger::start(), &bytes) else {
-        return Err("the appended record does not verify; the segment changed concurrently".into());
-    };
-    if end.count != sapp.end.count.saturating_add(1)
-        || bytes.len() < ledger::RECORD
-        || &bytes[bytes.len() - ledger::RECORD..] != sapp.record[..]
-    {
-        return Err("the appended record does not verify; the segment changed concurrently".into());
+    // Re-check the length chained to at preflight immediately before
+    // writing: if the segment changed (or was created) in the window
+    // since, appending the stale-chained record would corrupt it, so
+    // write nothing and report the change instead.
+    let current_len = file.metadata().map_err(|error| error.to_string())?.len();
+    if current_len != sapp.end_len {
+        return Err("the segment changed since it was preflighted; the record was not appended".into());
+    }
+    if let Err(error) = file.write_all(&sapp.record) {
+        // `write_all` may have written partially before failing; put the
+        // segment back to the preflighted length so it still replays.
+        let _ = file.set_len(sapp.end_len);
+        return Err(format!("appending the rollback record: {error}"));
+    }
+    let verified = (|| -> Result<(), String> {
+        file.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        (&*file)
+            .take(TOTAL_BOUND.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        let Some(end) = ledger::replay(ledger::start(), &bytes) else {
+            return Err("the appended record does not verify; the segment changed concurrently".into());
+        };
+        if end.count != sapp.end.count.saturating_add(1)
+            || bytes.len() < ledger::RECORD
+            || &bytes[bytes.len() - ledger::RECORD..] != sapp.record[..]
+        {
+            return Err("the appended record does not verify; the segment changed concurrently".into());
+        }
+        Ok(())
+    })();
+    if let Err(message) = verified {
+        // Never leave a stale-chained or partial record in place: truncate
+        // back to exactly the preflighted length so the segment replays
+        // as it did before the attempt.
+        return Err(match file.set_len(sapp.end_len) {
+            Ok(()) => format!("{message}; the segment was truncated back to its preflighted length"),
+            Err(error) => format!("{message}; truncating the segment back failed: {error}"),
+        });
     }
     Ok(())
 }
@@ -740,6 +903,17 @@ fn outcome_of(fail: Fail) -> Outcome {
 /// a failure after preflight (I/O, a concurrently changed segment) is
 /// reported on stdout as restored-but-not-recorded, never hidden.
 fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) -> Outcome {
+    // Disjointness first: a store or segment under the tree would be
+    // walked as recorded files and removed by the rollback itself.
+    for (first, first_name, second, second_name) in [
+        (tree, "tree", store, "store"),
+        (tree, "tree", segment, "segment"),
+        (store, "store", segment, "segment"),
+    ] {
+        if let Err(fail) = check_disjoint(first, first_name, second, second_name) {
+            return outcome_of(fail);
+        }
+    }
     let loaded = match load(store, at) {
         Ok(loaded) => loaded,
         Err(fail) => return outcome_of(fail),
@@ -781,18 +955,24 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     // Validate every target (parent chain and the path itself) before
     // staging: a symlink swapped in since the walk fails closed here,
     // with no target yet mutated.
-    let mut staged_paths: Vec<PathBuf> = Vec::new();
     for &index in &restores {
         let record = &loaded.records[index];
         let target = tree.join(&record.rel);
         if let Err(fail) = revalidate_target(tree, &target, true) {
             return outcome_of(fail);
         }
-        let staged = PathBuf::from(format!("{}.snapshot-staged", target.display()));
-        if fs::symlink_metadata(&staged).is_ok() {
-            return Outcome::Refused(format!("{} is in the way of a restore", staged.display()));
-        }
-        staged_paths.push(staged);
+    }
+    // Stage outside the tree (see `StagingArea`): a staged name derived
+    // from the target inside the tree could be a legitimate recorded
+    // file (`x` beside `x.snapshot-staged`), and applying one restore
+    // could then rename over another's staged bytes.
+    let staging = match staging_area(tree) {
+        Ok(area) => area,
+        Err(message) => return Outcome::Error(message),
+    };
+    let mut staged_paths: Vec<PathBuf> = Vec::new();
+    for slot in 0..restores.len() {
+        staged_paths.push(staging.dir.join(slot.to_string()));
     }
     for &index in &removes {
         let record = &current[index];
@@ -1248,6 +1428,97 @@ mod tests {
             Outcome::Recorded(2)
         ));
         assert!(tree_state(&tree).is_empty());
+    }
+
+    #[test]
+    fn a_recorded_snapshot_staged_name_does_not_collide_with_staging() {
+        let area = Scratch::new("staged-collision");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        area.write("tree/x", b"ex\n");
+        area.write("tree/x.snapshot-staged", b"staged\n");
+        let (_, at) = segment();
+        let store = area.0.join("store");
+        capture(&tree, &store, &at).unwrap();
+        area.write("tree/x", b"changed ex\n");
+        area.write("tree/x.snapshot-staged", b"changed staged\n");
+        let segment_path = area.write("segment", &segment().0);
+        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(2)));
+        assert_eq!(area.read("tree/x"), b"ex\n");
+        assert_eq!(area.read("tree/x.snapshot-staged"), b"staged\n");
+    }
+
+    #[test]
+    fn capture_refuses_a_nonempty_mirror() {
+        let area = Scratch::new("nonempty-mirror");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        area.write("tree/top.txt", b"top\n");
+        let store = area.0.join("store");
+        fs::create_dir_all(store.join("files")).unwrap();
+        area.write("store/files/leftover.txt", b"leftover\n");
+        let (_, at) = segment();
+        assert!(matches!(capture(&tree, &store, &at), Err(Fail::Refused(_))));
+        assert!(fs::symlink_metadata(store.join("manifest")).is_err());
+    }
+
+    #[test]
+    fn a_directory_manifest_is_refused_not_an_io_error() {
+        let area = Scratch::new("dir-manifest");
+        let store = area.0.join("store");
+        fs::create_dir_all(store.join("manifest")).unwrap();
+        let (_, at) = segment();
+        assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
+    }
+
+    #[test]
+    fn overlapping_tree_store_and_segment_are_refused() {
+        let (area, tree, store, at) = captured("overlap");
+        let before = tree_state(&tree);
+        let inside = tree.join("segment");
+        assert!(matches!(rollback(&tree, &store, &at, &inside), Outcome::Refused(_)));
+        assert!(!inside.exists());
+        assert_eq!(tree_state(&tree), before);
+        assert!(matches!(
+            capture(&tree, &tree.join("store"), &at),
+            Err(Fail::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_stale_lock_file_does_not_block_and_a_held_lock_refuses() {
+        let (area, tree, store, at) = captured("flock");
+        let segment_path = area.write("segment", &segment().0);
+        // A lock file left behind by a crashed rollback holds no lock.
+        let stale = PathBuf::from(format!("{}.snapshot-lock", segment_path.display()));
+        fs::write(&stale, b"stale\n").unwrap();
+        area.write("tree/top.txt", b"changed\n");
+        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(2)));
+        // While the lock is held, a second rollback is refused; after
+        // release (as on process death) it proceeds again.
+        let held = acquire_segment_lock(&segment_path).unwrap();
+        area.write("tree/top.txt", b"changed again\n");
+        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Refused(_)));
+        drop(held);
+        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(3)));
+    }
+
+    #[test]
+    fn a_segment_changed_after_preflight_is_not_appended_over() {
+        let area = Scratch::new("segment-changed");
+        let segment_path = area.write("segment", &segment().0);
+        let mut sapp = preflight_segment(&segment_path).unwrap();
+        // A concurrent writer appends a valid record after preflight.
+        let extra = ledger::write(&sapp.end, 3, 1).unwrap();
+        let mut changed = segment().0;
+        changed.extend_from_slice(&extra);
+        fs::write(&segment_path, &changed).unwrap();
+        let before = fs::read(&segment_path).unwrap();
+        assert!(append_segment_record(&segment_path, &mut sapp).is_err());
+        // Nothing of ours was appended over the concurrent record, and the
+        // segment still replays exactly as the concurrent writer left it.
+        assert_eq!(fs::read(&segment_path).unwrap(), before);
+        assert!(ledger::replay(ledger::start(), &before).is_some());
     }
 
     #[test]
