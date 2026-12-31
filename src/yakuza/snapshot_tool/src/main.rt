@@ -41,6 +41,10 @@ const O_NONBLOCK: i32 = 0o4000;
 /// Linux `O_DIRECTORY`: refuse a non-directory at a pinned component.
 const O_DIRECTORY: i32 = 0o200000;
 
+/// Linux `O_PATH`: pin an inode by fd without opening it for read/write,
+/// so a mode-`0000` directory can still be chmodded through its handle.
+const O_PATH: i32 = 0o10000000;
+
 /// The ledger method code of a rollback record (plan §3.3). The verdict method space is
 /// the agent protocol's method positions (see `toolchain/check-methods.sh`), which are
 /// small numbers; `0x1201` is in none of them, and a tree-wide grep for `0x1201` at unit
@@ -378,21 +382,48 @@ fn check_real_dir(path: &Path) -> Run<()> {
 /// builder mode a restrictive umask masked away (e.g. umask `0777`
 /// creates `0o000`, and the next open would fail `EACCES`), as
 /// `staging_area()` and `write_new()` already do for theirs (F-64).
-/// The path is verified a real directory before any chmod, so a
-/// symlink swapped in after creation is refused, never chmodded
-/// through.
+/// F-155: the chmod goes through an `O_NOFOLLOW` handle (as
+/// `write_new` does), never by path, so a symlink swapped in after
+/// creation is refused by the open and its target is never chmodded
+/// through. A mode-`0000` directory cannot be opened read-only, so
+/// that case falls back to an `O_PATH|O_NOFOLLOW` handle pinning the
+/// same inode and chmods through it (or its `/proc/self/fd` link,
+/// which names the pinned inode, not the path's final component).
 fn repair_created_dir_mode(path: &Path) -> Run<()> {
-    let stat = fs::symlink_metadata(path).map_err(io_fail)?;
-    if stat.file_type().is_symlink() || !stat.is_dir() {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if matches!(error.raw_os_error(), Some(20) | Some(40)) => {
+            return refused(format!("{} is not a real directory", path.display()));
+        }
+        Err(error) if error.raw_os_error() == Some(13) => {
+            match fs::OpenOptions::new()
+                .custom_flags(O_PATH | O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(error) if matches!(error.raw_os_error(), Some(20) | Some(40)) => {
+                    return refused(format!("{} is not a real directory", path.display()));
+                }
+                Err(error) => return Err(io_fail(error)),
+            }
+        }
+        Err(error) => return Err(io_fail(error)),
+    };
+    let stat = file.metadata().map_err(io_fail)?;
+    if !stat.is_dir() {
         return refused(format!("{} is not a real directory", path.display()));
     }
     if stat.permissions().mode() & 0o700 != 0o700 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(io_fail)?;
-        let stat = fs::symlink_metadata(path).map_err(io_fail)?;
-        if stat.file_type().is_symlink()
-            || !stat.is_dir()
-            || stat.permissions().mode() & 0o700 != 0o700
-        {
+        if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o700)) {
+            fs::set_permissions(proc_fd_path(&file), fs::Permissions::from_mode(0o700))
+                .map_err(|_| io_fail(error))?;
+        }
+        let stat = file.metadata().map_err(io_fail)?;
+        if !stat.is_dir() || stat.permissions().mode() & 0o700 != 0o700 {
             return error(format!(
                 "{}: cannot restore owner permissions to 0700",
                 path.display()
@@ -1360,8 +1391,10 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
                     ));
                 }
                 if created_stat.permissions().mode() & 0o700 != 0o700 {
-                    fs::set_permissions(&created_path, fs::Permissions::from_mode(0o700))
-                        .map_err(|error| format!("staging beside {}: {error}", tree.display()))?;
+                    // F-155: handle-based repair, never chmod by path.
+                    repair_created_dir_mode(&created_path).map_err(|fail| {
+                        format!("staging beside {}: {}", tree.display(), fail_text(fail))
+                    })?;
                 }
                 // Open the just-created directory without following a
                 // link at its path and tighten it through the handle
@@ -1480,6 +1513,48 @@ fn apply_existing_mode(staged: &Path, tree: &Path, rel: &str) -> Result<(), Stri
     }
 }
 
+/// F-152: refuses when `rel`'s target parent is on a different
+/// filesystem than the staging area beside the tree root (the tree
+/// root itself a mount point, or a mounted subdirectory under it):
+/// the staged rename would fail `EXDEV` mid-apply, and undo staging
+/// the same way would fail identically, leaving a partial restore.
+/// The target device is that of the nearest existing ancestor
+/// directory of the target (missing or removed-below components will
+/// be created on that ancestor's filesystem). Callers run this
+/// before touching anything; `restore_bytes_with_area` re-checks per
+/// undo restore so undo never renames across devices either.
+fn staging_target_same_device(staging: &fs::File, tree: &Path, rel: &str) -> Result<(), String> {
+    let staging_dev = staging.metadata().map_err(|e| e.to_string())?.dev();
+    let mut current = open_root_dir(tree).map_err(fail_text)?;
+    let mut dev = current.metadata().map_err(|e| e.to_string())?.dev();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        match open_child(&current, std::ffi::OsStr::new(part)) {
+            Ok(next) => {
+                dev = next.metadata().map_err(|e| e.to_string())?.dev();
+                current = next;
+            }
+            // Missing (created later on this ancestor's filesystem),
+            // or a blocking regular file (ENOTDIR, removed and the
+            // chain recreated under this ancestor): either way the
+            // rename's destination filesystem is this ancestor's.
+            Err(error) if error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(20) => {
+                break;
+            }
+            Err(error) if error.raw_os_error() == Some(40) => {
+                return Err(format!("{rel}: {part} is a symlink; not a real directory"));
+            }
+            Err(error) => return Err(format!("{rel}: {error}")),
+        }
+    }
+    if dev != staging_dev {
+        return Err(format!(
+            "restoring {rel}: the target is on a different filesystem than the staging area beside the tree; refusing a cross-device rename (EXDEV)"
+        ));
+    }
+    Ok(())
+}
+
 /// Writes `bytes` to `tree/rel` whole, via a staged file (outside the
 /// tree, see `StagingArea`) renamed over the target after re-validation.
 /// Used to undo partially applied rollbacks; the target's directory
@@ -1501,6 +1576,8 @@ fn restore_bytes_with_area(
     area: &StagingArea,
 ) -> Result<(), String> {
     let target = tree.join(rel);
+    // F-152: refuse a cross-device rename before creating anything.
+    staging_target_same_device(&area.handle, tree, rel)?;
     if let Some(parent) = target.parent() {
         ensure_dir_chain(tree, parent).map_err(fail_text)?;
     }
@@ -2327,6 +2404,14 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 );
             };
             let end_len = bytes.len() as u64;
+            // F-154: reserve room for the record itself: a segment at
+            // or near TOTAL_BOUND must refuse here, not append past
+            // the bound into a record this tool then refuses to read.
+            if end_len.saturating_add(ledger::RECORD as u64) > TOTAL_BOUND {
+                return refused(
+                    "the segment has no room for another record; nothing was restored".to_string(),
+                );
+            }
             Ok(SegmentAppend {
                 file: Some(file),
                 bytes,
@@ -2531,7 +2616,32 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
                 }
             }
         }
-        return Err(format!("appending the rollback record: {error}"));
+        // F-153: `write_all` succeeded, so a full-length tail equal to
+        // our record is already in the segment and replays (in the
+        // single-writer case it is ours); `tail_is_record_prefix`
+        // rejects full tails, so this must not claim definitively
+        // not recorded. Report it may be present, left as found, as
+        // the verify-failure path below does.
+        let len_now = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let full_tail_is_ours = len_now
+            == sapp.end_len.saturating_add(sapp.record.len() as u64)
+            && file.seek(SeekFrom::Start(sapp.end_len)).is_ok()
+            && {
+                let mut tail = Vec::new();
+                (&*file)
+                    .take(sapp.record.len() as u64)
+                    .read_to_end(&mut tail)
+                    .is_ok()
+                    && tail.as_slice() == &sapp.record[..]
+            };
+        if full_tail_is_ours {
+            return Err(format!(
+                "appending the rollback record: {error}; the record may be present in the segment and was left as found ({len_now} bytes)"
+            ));
+        }
+        return Err(format!(
+            "appending the rollback record: {error}; the segment was left as found ({len_now} bytes)"
+        ));
     }
     let verified = (|| -> Result<(), String> {
         file.seek(SeekFrom::Start(0))
@@ -2916,6 +3026,19 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     }
     if let Err(fail) = check_disjoint(tree, "tree", &staging.dir, "staging area") {
         return outcome_of(fail);
+    }
+    // F-152: refuse cross-device targets (tree root or a subdirectory
+    // a mount point, staging beside the tree root on another
+    // filesystem) before touching anything, so a rename/undo can
+    // never fail EXDEV mid-apply and leave a partial restore.
+    for rel in restores
+        .iter()
+        .map(|&i| loaded.records[i].rel.as_str())
+        .chain(removes.iter().map(|&i| current[i].rel.as_str()))
+    {
+        if let Err(message) = staging_target_same_device(&staging.handle, tree, rel) {
+            return Outcome::Refused(format!("{message}; nothing was restored"));
+        }
     }
     let mut staged_paths: Vec<PathBuf> = Vec::new();
     for slot in 0..restores.len() {
@@ -4186,6 +4309,41 @@ mod tests {
                 .mode()
                 & 0o777,
             0o700
+        );
+    }
+
+    #[test]
+    fn a_segment_without_room_for_a_record_is_refused_and_a_symlink_is_never_chmodded() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // F-154: a segment filled to within one record of the bound
+        // refuses at preflight instead of appending past it.
+        let area = Scratch::new("segment-no-room");
+        let mut bytes = Vec::new();
+        let mut at = ledger::start();
+        while (bytes.len() as u64).saturating_add(ledger::RECORD as u64) <= TOTAL_BOUND {
+            let record = ledger::write(&at, 7, 1).unwrap();
+            bytes.extend_from_slice(&record);
+            at = ledger::advance(&at, &record).unwrap();
+        }
+        let segment_path = area.write("segment", &bytes);
+        assert!(matches!(
+            preflight_segment(&segment_path),
+            Err(Fail::Refused(_))
+        ));
+        // F-155: a symlink at the path is refused and its target's
+        // mode is untouched (never chmodded through).
+        let victim = area.0.join("victimdir");
+        fs::create_dir(&victim).unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = area.0.join("linkdir");
+        symlink(&victim, &link).unwrap();
+        assert!(matches!(
+            repair_created_dir_mode(&link),
+            Err(Fail::Refused(_))
+        ));
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o755
         );
     }
 
