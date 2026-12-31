@@ -404,7 +404,7 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
 
 ## W11 plan-first: Phase 12 phase plan (2026-12-31, Kata-in-Rattle continuation)
 
-- Phase 12's phase plan is authored at  and
+- Phase 12's phase plan is authored at `.planning/phase-12-plan.md` and
   the ROADMAP Phase 12 Plans line now names its four units (12-01 to
   12-04). This unit is plan authoring only: no snapshot or rollback code
   was written.
@@ -412,7 +412,7 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   W3-05 states it: a snapshot is a chained manifest of file entries
   (path digest, content digest, length) bound in its header to a ledger
   checkpoint supplied from outside the snapshot store, verified the way
-   verifies a segment; rollback is decided by the proved
+  `ledger_verify` verifies a segment; rollback is decided by the proved
   core, applied by the Rust-dialect tool only after the whole snapshot
   verifies, and recorded in the ledger segment itself as a record with
   method 0x1201. Design choices the record left open are taken and
