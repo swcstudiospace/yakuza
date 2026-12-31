@@ -473,6 +473,103 @@ fn run() -> u32 {
         }
     }
 
+    // Boundary tests (16-03): ownership against the real foreign
+    // side — a handle closed twice, and uses after the close — plus
+    // the named-error case of the boundary functions the scaffolding
+    // smoke did not already produce. The proved side's totality and
+    // losslessness over marshalling inputs are the ffi crate's own
+    // tests (errno_table_is_complete_and_lossless,
+    // exit_and_kvm_structures_refuse_every_malformed_shape).
+    {
+        let mut pidfd: i32 = -1;
+        let raw = ffi_shim::yakuza_ffi_spawn(b"/bin/true\0", b"", &mut pidfd);
+        cases.check("ownership: spawn for the close cases", is_success(raw) && pidfd >= 0);
+        if pidfd >= 0 {
+            let mut status: Vec<u8> = vec![0; 8];
+            let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+            cases.check("ownership: wait before close succeeds", is_success(raw));
+            cases.check(
+                "ownership: the first close closes",
+                is_success(ffi_shim::yakuza_ffi_close(pidfd)),
+            );
+            cases.check(
+                "ownership: a second close is EBADF, not a trap",
+                matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(pidfd)), ffi::Errno::BadFd),
+            );
+            let mut status: Vec<u8> = vec![0; 8];
+            cases.check(
+                "ownership: wait after close is EBADF",
+                matches!(
+                    ffi::decode_errno(ffi_shim::yakuza_ffi_wait(pidfd, &mut status)),
+                    ffi::Errno::BadFd
+                ),
+            );
+            cases.check(
+                "ownership: signal after close is EBADF",
+                matches!(
+                    ffi::decode_errno(ffi_shim::yakuza_ffi_pidfd_signal(pidfd, 0)),
+                    ffi::Errno::BadFd
+                ),
+            );
+        }
+        let mut addr: usize = 0;
+        cases.check(
+            "mmap of length zero is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_mmap_anon(0, 3, &mut addr)),
+                ffi::Errno::Invalid
+            ),
+        );
+        cases.check(
+            "mmap of a file through a descriptor that is not open is EBADF",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_mmap_file(-1, 0, 4096, 1, &mut addr)),
+                ffi::Errno::BadFd
+            ),
+        );
+        cases.check(
+            "mprotect of an unmapped range is ENOMEM by name",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_mprotect(4096, 4096, 1)),
+                ffi::Errno::NoMemory
+            ),
+        );
+        let mut count: u32 = 0;
+        cases.check(
+            "send_fds through a descriptor that is not a socket is a named error",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_send_fds(-1, &[0], &mut count)),
+                ffi::Errno::BadFd
+            ),
+        );
+        let mut none: Vec<i32> = vec![];
+        cases.check(
+            "recv_fds with room for no descriptors is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_recv_fds(-1, &mut none, &mut count)),
+                ffi::Errno::Invalid
+            ),
+        );
+        let mut pidfd: i32 = -1;
+        cases.check(
+            "spawn of a directory is EACCES by name",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_spawn(b"/tmp\0", b"", &mut pidfd)),
+                ffi::Errno::Access
+            ),
+        );
+        // An unnamed errno survives by number: KVM_GET_API_VERSION on
+        // a plain file is ENOTTY (25), which the §2.2 table does not
+        // name, so it must arrive as Unknown(25) — lossless, not
+        // collapsed to a generic failure.
+        let file = fs::File::open("/dev/null").expect("the null device opens");
+        let mut version: u32 = 0;
+        match ffi::decode_errno(ffi_shim::yakuza_ffi_kvm_api_version(file.as_raw_fd(), &mut version)) {
+            ffi::Errno::Unknown(raw) => cases.check("an unnamed errno crosses by number (ENOTTY=25)", raw == 25),
+            _other => cases.check("an unnamed errno crosses by number (ENOTTY=25)", false),
+        }
+    }
+
     println!("# ffi_selftest: {} case(s), {} failure(s)", cases.n, cases.failures);
     cases.failures
 }

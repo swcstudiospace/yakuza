@@ -364,6 +364,77 @@ fn confinement_and_spawn_forms_are_checked() {
 }
 
 #[test]
+fn errno_table_is_complete_and_lossless() {
+    // Every named case of the §2.2 table, by its raw value (16-03:
+    // each named error the layer can produce is decoded by name).
+    assert!(matches!(decode_errno(0), Errno::Success));
+    assert!(matches!(decode_errno(2), Errno::NoEntry));
+    assert!(matches!(decode_errno(3), Errno::NoProcess));
+    assert!(matches!(decode_errno(4), Errno::Interrupted));
+    assert!(matches!(decode_errno(5), Errno::Io));
+    assert!(matches!(decode_errno(9), Errno::BadFd));
+    assert!(matches!(decode_errno(11), Errno::Again));
+    assert!(matches!(decode_errno(12), Errno::NoMemory));
+    assert!(matches!(decode_errno(13), Errno::Access));
+    assert!(matches!(decode_errno(16), Errno::Busy));
+    assert!(matches!(decode_errno(17), Errno::Exist));
+    assert!(matches!(decode_errno(19), Errno::NoDevice));
+    assert!(matches!(decode_errno(20), Errno::NotDir));
+    assert!(matches!(decode_errno(21), Errno::IsDir));
+    assert!(matches!(decode_errno(22), Errno::Invalid));
+    assert!(matches!(decode_errno(28), Errno::NoSpace));
+    assert!(matches!(decode_errno(34), Errno::Range));
+    assert!(matches!(decode_errno(38), Errno::NoSys));
+    assert!(matches!(decode_errno(95), Errno::NotSupported));
+    // Unnamed values are carried, never collapsed (§2.2): the number
+    // itself survives the round trip, at the edges of the range too.
+    match decode_errno(1) {
+        Errno::Unknown(raw) => assert!(raw == 1),
+        _ => panic!(),
+    }
+    match decode_errno(25) {
+        Errno::Unknown(raw) => assert!(raw == 25),
+        _ => panic!(),
+    }
+    match decode_errno(4095) {
+        Errno::Unknown(raw) => assert!(raw == 4095),
+        _ => panic!(),
+    }
+    match decode_errno(4294967295) {
+        Errno::Unknown(raw) => assert!(raw == 4294967295),
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn exit_and_kvm_structures_refuse_every_malformed_shape() {
+    // 16-03 totality sweep: every kind byte, core-bit value and
+    // trailing-byte shape the foreign side could produce is answered
+    // with a value, never a trap.
+    assert!(matches!(parse_exit(&[0, 0, 0, 0, 0, 0, 0, 0]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[1, 0, 255, 255, 0, 0, 0, 0]), ExitState::Exited(65535)));
+    assert!(matches!(parse_exit(&[2, 0, 0, 0, 0, 0, 0, 0]), ExitState::Signalled(0)));
+    assert!(matches!(parse_exit(&[2, 1, 255, 255, 0, 0, 0, 0]), ExitState::Signalled(65535)));
+    assert!(exit_core_dumped(&[2, 1, 255, 255, 0, 0, 0, 0]));
+    assert!(matches!(parse_exit(&[255, 255, 255, 255, 255, 255, 255, 255]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[1, 0, 0, 1, 0, 0, 1, 0]), ExitState::ExitInvalid));
+    assert!(matches!(parse_kvm_exit(&[3, 0, 0, 0]), KvmExit::KvmHypercall));
+    assert!(matches!(parse_kvm_exit(&[5, 0, 0, 0]), KvmExit::KvmHlt));
+    assert!(matches!(parse_kvm_exit(&[9, 0, 0, 0]), KvmExit::KvmFailEntry));
+    assert!(matches!(parse_kvm_exit(&[10, 0, 0, 0]), KvmExit::KvmIntr));
+    match parse_kvm_exit(&[0, 0, 0, 0]) {
+        KvmExit::KvmUnknown(reason) => assert!(reason == 0),
+        _ => panic!(),
+    }
+    match parse_kvm_exit(&[255, 0, 0, 0]) {
+        KvmExit::KvmUnknown(reason) => assert!(reason == 255),
+        _ => panic!(),
+    }
+    assert!(matches!(parse_kvm_exit(&[]), KvmExit::KvmInvalid));
+    assert!(matches!(parse_kvm_exit(&[2, 0, 0, 0, 0]), KvmExit::KvmInvalid));
+}
+
+#[test]
 fn handles_close_exactly_once() {
     let handle = Handle::Open(7);
     assert!(handle_fd(handle) == Some(7));
