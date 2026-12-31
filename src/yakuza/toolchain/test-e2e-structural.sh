@@ -93,22 +93,6 @@ assert kata["options"]["ConfigPath"] == f"{tree}/etc/configuration-qemu.toml", k
 with open(f"{tree}/etc/configuration-qemu.toml", "rb") as f:
     tomllib.load(f)
 print("registration files parse; kata ->", kata["runtime_path"])
-PYEOF'
-import json, sys, tomllib
-work, tree = sys.argv[1], sys.argv[2]
-with open(f"{work}/etc/docker/daemon.json", "rb") as f:
-    daemon = json.load(f)
-assert daemon["runtimes"]["kata"]["path"] == f"{tree}/bin/containerd-shim-kata-v2", daemon
-with open(f"{work}/etc/containerd/config.toml", "rb") as f:
-    config = tomllib.load(f)
-kata = config["plugins"]["io.containerd.runtimes.v2"]["runtimes"]["kata"]
-assert kata["runtime_type"] == "io.containerd.kata.v2", kata
-assert kata["options"]["ConfigPath"] == f"{tree}/etc/configuration-qemu.toml", kata
-with open(f"{work}/etc/containerd/conf.d/kata.toml", "rb") as f:
-    tomllib.load(f)
-with open(f"{tree}/etc/configuration-qemu.toml", "rb") as f:
-    tomllib.load(f)
-print("registration files parse; kata ->", daemon["runtimes"]["kata"]["path"])
 PYEOF
 [[ -x "${tree}/bin/containerd-shim-kata-v2" ]] || { echo "the registered shim path is not the installed binary" >&2; exit 1; }
 
@@ -126,4 +110,4 @@ bash tests/parity/parity_harness.sh --structural \
   --fixture tests/parity/fixtures/fixture-pass.tap \
   --out "${work}/structural-record.md"
 grep -q "structural" "${work}/structural-record.md" || { echo "the structural record does not say structural" >&2; exit 1; }
-echo "e2e structural: PASS (structural evidence only — not parity)"
+echo "e2e structural: PASS (structural evidence only - not parity)"
