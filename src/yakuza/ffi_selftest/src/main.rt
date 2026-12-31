@@ -508,8 +508,11 @@ fn run() -> u32 {
                 // Probe immediately, before any cases.check: capture the
                 // second close's errno now so nothing can recycle the
                 // just-closed fd number in between.
-                let second_close_is_badfd =
-                    first_close_ok && matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(pidfd)), ffi::Errno::BadFd);
+                let second_close_is_badfd = if first_close_ok {
+                    matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(pidfd)), ffi::Errno::BadFd)
+                } else {
+                    false
+                };
                 cases.check("ownership: the first close closes", first_close_ok);
                 if first_close_ok {
                     cases.check("ownership: a second close is EBADF, not a trap", second_close_is_badfd);
@@ -527,8 +530,12 @@ fn run() -> u32 {
             let pidfd = spawn_true_pidfd();
             if pidfd >= 0 {
                 let mut status: Vec<u8> = vec![0; 8];
-                let _ = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
-                if is_success(ffi_shim::yakuza_ffi_close(pidfd)) {
+                let wait_ok = is_success(ffi_shim::yakuza_ffi_wait(pidfd, &mut status));
+                cases.check("ownership: wait before close succeeds (wait-after-close setup)", wait_ok);
+                // Gate the close on the checked wait: only a reaped
+                // pidfd proves wait-on-closed semantics below.
+                let setup_closed = wait_ok && is_success(ffi_shim::yakuza_ffi_close(pidfd));
+                if setup_closed {
                     // Probe immediately (reusing the pre-close `status`
                     // buffer): capture the errno before any allocation
                     // or cases.check can recycle the fd number.
@@ -538,10 +545,10 @@ fn run() -> u32 {
                     );
                     cases.check("ownership: wait after close is EBADF", wait_is_badfd);
                 } else {
-                    // The setup close failed, so the pidfd is still
-                    // open: this cleanup path makes its one successful
-                    // close instead of probing a still-open descriptor
-                    // as closed, or leaking it for the process lifetime.
+                    // A setup step failed, so the pidfd is still open:
+                    // this cleanup path makes its one close instead of
+                    // probing a still-open descriptor as closed, or
+                    // leaking it for the process lifetime.
                     let _ = ffi_shim::yakuza_ffi_close(pidfd);
                     cases.check("ownership: wait after close is EBADF", false);
                 }
@@ -553,8 +560,12 @@ fn run() -> u32 {
             let pidfd = spawn_true_pidfd();
             if pidfd >= 0 {
                 let mut status: Vec<u8> = vec![0; 8];
-                let _ = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
-                if is_success(ffi_shim::yakuza_ffi_close(pidfd)) {
+                let wait_ok = is_success(ffi_shim::yakuza_ffi_wait(pidfd, &mut status));
+                cases.check("ownership: wait before close succeeds (signal-after-close setup)", wait_ok);
+                // Gate the close on the checked wait: only a reaped
+                // pidfd proves signal-on-closed semantics below.
+                let setup_closed = wait_ok && is_success(ffi_shim::yakuza_ffi_close(pidfd));
+                if setup_closed {
                     // Probe immediately: capture the errno before any
                     // cases.check can recycle the just-closed fd number.
                     let signal_is_badfd = matches!(
@@ -563,10 +574,10 @@ fn run() -> u32 {
                     );
                     cases.check("ownership: signal after close is EBADF", signal_is_badfd);
                 } else {
-                    // The setup close failed, so the pidfd is still
-                    // open: this cleanup path makes its one successful
-                    // close instead of probing a still-open descriptor
-                    // as closed, or leaking it for the process lifetime.
+                    // A setup step failed, so the pidfd is still open:
+                    // this cleanup path makes its one close instead of
+                    // probing a still-open descriptor as closed, or
+                    // leaking it for the process lifetime.
                     let _ = ffi_shim::yakuza_ffi_close(pidfd);
                     cases.check("ownership: signal after close is EBADF", false);
                 }
@@ -595,13 +606,18 @@ fn run() -> u32 {
             // such as 4096 may be mapped in some loader layouts.
             let mut probe_addr: usize = 0;
             let mapped = is_success(ffi_shim::yakuza_ffi_mmap_anon(4096, 3, &mut probe_addr)) && probe_addr != 0;
+            let saved_addr = probe_addr;
             let unmapped = mapped && is_success(ffi_shim::yakuza_ffi_munmap(probe_addr, 4096));
-            let mprotect_is_nomem =
-                unmapped && matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_mprotect(probe_addr, 4096, 1)), ffi::Errno::NoMemory);
-            cases.check("mprotect of a just-unmapped range is ENOMEM by name", mprotect_is_nomem);
-            if mapped && !unmapped {
-                let _ = ffi_shim::yakuza_ffi_munmap(probe_addr, 4096);
+            if unmapped {
+                // Single unmap only: clear the handle so no retry can
+                // double-unmap a range recycled in the meantime. If
+                // the one munmap failed, the mapping is left for
+                // process exit rather than risking a second munmap.
+                probe_addr = 0;
             }
+            let mprotect_is_nomem =
+                unmapped && matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_mprotect(saved_addr, 4096, 1)), ffi::Errno::NoMemory);
+            cases.check("mprotect of a just-unmapped range is ENOMEM by name", mprotect_is_nomem);
         }
         let mut count: u32 = 0;
         cases.check(

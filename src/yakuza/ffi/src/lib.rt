@@ -415,10 +415,10 @@ fn exit_and_kvm_structures_refuse_every_malformed_shape() {
     // position, and every KVM reason byte is answered with a value,
     // never a trap (enumerated below).
     assert!(matches!(parse_exit(&[0, 0, 0, 0, 0, 0, 0, 0]), ExitState::ExitInvalid));
-    assert!(matches!(parse_exit(&[1, 0, 255, 255, 0, 0, 0, 0]), ExitState::Exited(65535)));
+    assert!(matches!(parse_exit(&[1, 0, 0x12, 0x34, 0, 0, 0, 0]), ExitState::Exited(4660)));
     assert!(matches!(parse_exit(&[2, 0, 0, 0, 0, 0, 0, 0]), ExitState::Signalled(0)));
-    assert!(matches!(parse_exit(&[2, 1, 255, 255, 0, 0, 0, 0]), ExitState::Signalled(65535)));
-    assert!(exit_core_dumped(&[2, 1, 255, 255, 0, 0, 0, 0]));
+    assert!(matches!(parse_exit(&[2, 1, 0x12, 0x34, 0, 0, 0, 0]), ExitState::Signalled(4660)));
+    assert!(exit_core_dumped(&[2, 1, 0x12, 0x34, 0, 0, 0, 0]));
     assert!(matches!(parse_exit(&[255, 255, 255, 255, 255, 255, 255, 255]), ExitState::ExitInvalid));
     assert!(matches!(parse_exit(&[1, 0, 0, 1, 0, 0, 1, 0]), ExitState::ExitInvalid));
     assert!(matches!(parse_kvm_exit(&[2, 0, 0, 0]), KvmExit::KvmIo));
@@ -441,12 +441,12 @@ fn exit_and_kvm_structures_refuse_every_malformed_shape() {
     // Enumerated sweep: every kind byte x every core-bit value.
     for kind in 0..256u32 {
         for core in 0..256u32 {
-            // Bytes 2-3 are high,low per specs.exit; 65535 (255,255) is
-            // endian-symmetric, so this sweep cannot misencode the value.
-            let bytes = [kind as u8, core as u8, 255, 255, 0, 0, 0, 0];
+            // Bytes 2-3 are high,low per specs.exit; 0x1234 is not
+            // endian-symmetric, so this sweep pins the byte order.
+            let bytes = [kind as u8, core as u8, 0x12, 0x34, 0, 0, 0, 0];
             let valid = (kind == 1 && core == 0) || (kind == 2 && core <= 1);
-            assert!(matches!(parse_exit(&bytes), ExitState::Exited(65535)) == (kind == 1 && core == 0));
-            assert!(matches!(parse_exit(&bytes), ExitState::Signalled(65535)) == (kind == 2 && core <= 1));
+            assert!(matches!(parse_exit(&bytes), ExitState::Exited(4660)) == (kind == 1 && core == 0));
+            assert!(matches!(parse_exit(&bytes), ExitState::Signalled(4660)) == (kind == 2 && core <= 1));
             assert!(matches!(parse_exit(&bytes), ExitState::ExitInvalid) == !valid);
             assert!(exit_core_dumped(&bytes) == (kind == 2 && core == 1));
         }
@@ -457,8 +457,14 @@ fn exit_and_kvm_structures_refuse_every_malformed_shape() {
             let mut bytes = [1u8, 0, 0, 7, 0, 0, 0, 0];
             bytes[4 + pos as usize] = val as u8;
             assert!(matches!(parse_exit(&bytes), ExitState::ExitInvalid));
+        }
+    }
+    // KVM trailing bytes are positions 1..3 only; the reason byte at
+    // index 0 stays the valid named reason 2 in every case.
+    for pos in 0..3u32 {
+        for val in 1..256u32 {
             let mut kbytes = [2u8, 0, 0, 0];
-            kbytes[1 + pos as usize % 3] = val as u8;
+            kbytes[1 + pos as usize] = val as u8;
             assert!(matches!(parse_kvm_exit(&kbytes), KvmExit::KvmInvalid));
         }
     }
