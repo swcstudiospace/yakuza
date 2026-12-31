@@ -1324,6 +1324,13 @@ fn acquire_capture_lock(store: &Path) -> Run<SegmentLock> {
 fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     check_disjoint(tree, "tree", store, "store")?;
     let _held = acquire_capture_lock(store)?;
+    // Ensure (creating if missing) and verify the store itself as a real
+    // directory before probing store/manifest through it (F-135):
+    // probing first would resolve the manifest path through a symlinked
+    // store instead of refusing the store outright. The flock above
+    // serializes captures, so this check still sees any manifest a
+    // concurrent winner wrote while this run waited.
+    ensure_dir_path(store)?;
     if fs::symlink_metadata(store.join("manifest")).is_ok() {
         return refused("the store already holds a snapshot");
     }
@@ -1333,7 +1340,6 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     // stepwise and re-checked as a real directory: a pre-planted symlink
     // at store, store/files, or an intermediate parent is a refusal,
     // never followed outside the store.
-    ensure_dir_path(store)?;
     let mirror = store.join("files");
     ensure_dir_chain(store, &mirror)?;
     // Refuse a non-empty mirror (leftovers of a previous partial capture):
@@ -2332,6 +2338,24 @@ mod tests {
         let outside = area.0.join("outside");
         fs::create_dir(&outside).unwrap();
         symlink(&outside, store.join("files")).unwrap();
+        let (_, at) = segment();
+        assert!(matches!(
+            capture(&tree, &store, &at),
+            Err(Fail::Refused(_))
+        ));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn capture_refuses_a_symlinked_store_and_writes_nothing_through_it() {
+        let area = Scratch::new("capture-symlink-store");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        area.write("tree/top.txt", b"top\n");
+        let outside = area.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let store = area.0.join("store");
+        symlink(&outside, &store).unwrap();
         let (_, at) = segment();
         assert!(matches!(
             capture(&tree, &store, &at),
