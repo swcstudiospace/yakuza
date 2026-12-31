@@ -1520,56 +1520,34 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
     ))
 }
 
-/// Applies an existing regular target's owner permission bits to the
-/// staged file about to be renamed over it, so a restore does not
-/// silently downgrade the target to the staged file's `0600` (losing
-/// the owner's executable bit). Only owner bits are copied (F-169):
-/// group/world bits of a possibly attacker-planted pre-existing target
-/// must never widen access to the verified recorded bytes beyond the
-/// owner, since snapshot items store no mode to copy them from. A
-/// missing target has no mode to copy and keeps `0600`.
+/// Restricts the staged file about to be renamed over its target to
+/// `0600`, through a pinned handle. The snapshot core stores no mode,
+/// so no mode is copied from the (possibly attacker-planted)
+/// pre-existing target (F-120, narrowing F-169): recorded bytes are
+/// always restored owner-only, never widened to e.g. `0700` by an
+/// untrusted current-tree file.
 fn apply_existing_mode(staged: &Path, tree: &Path, rel: &str) -> Result<(), String> {
-    // F-114: read the mode through the pinned parent chain, never by
-    // the target path (whose parent components a swap could redirect
-    // outside the tree between revalidation and this read).
     let target = tree.join(rel);
-    let (parent, base_name) = pinned_parent(tree, rel)?;
-    let pinned = proc_fd_path(&parent).join(&base_name);
-    match fs::symlink_metadata(&pinned) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            // Keep owner bits only (F-169, extending F-75/F-118):
-            // drop setuid/setgid/sticky, group/world-writable and also
-            // group/world read/execute, so restoring onto an
-            // attacker-planted target (e.g. 0o777 or 0o666) never makes
-            // the restored recorded bytes accessible beyond the owner,
-            // weakening the 0o600 staging guarantee. The owner's
-            // executable bit survives: 0o666 -> 0o600, 0o777 -> 0o700.
-            let mode = metadata.permissions().mode() & 0o700;
-            // chmod through a pinned handle, never by the staged path
-            // (F-92): `O_NOFOLLOW` refuses a symlink swapped in at the
-            // staged name, and `set_permissions` on the handle cannot
-            // follow it outside the staging directory.
-            let staged_file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-                .open(staged)
-                .map_err(|error| format!("restoring {}: {error}", target.display()))?;
-            if !staged_file
-                .metadata()
-                .map_err(|error| format!("restoring {}: {error}", target.display()))?
-                .is_file()
-            {
-                return Err(format!("{} is not a regular file", staged.display()));
-            }
-            staged_file
-                .set_permissions(fs::Permissions::from_mode(mode))
-                .map_err(|error| format!("restoring {}: {error}", target.display()))
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
+    // chmod through a pinned handle, never by the staged path
+    // (F-92): `O_NOFOLLOW` refuses a symlink swapped in at the
+    // staged name, and `set_permissions` on the handle cannot
+    // follow it outside the staging directory.
+    let staged_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(staged)
+        .map_err(|error| format!("restoring {}: {error}", target.display()))?;
+    if !staged_file
+        .metadata()
+        .map_err(|error| format!("restoring {}: {error}", target.display()))?
+        .is_file()
+    {
+        return Err(format!("{} is not a regular file", staged.display()));
     }
+    staged_file
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|error| format!("restoring {}: {error}", target.display()))
 }
 
 /// F-152: refuses when `rel`'s target parent is on a different
@@ -2121,7 +2099,15 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
             .custom_flags(O_NOFOLLOW | O_NONBLOCK)
             .open(path)
         {
-            Ok(file) => return Ok(file),
+            Ok(file) => {
+                // F-119: an existing lock file may have been planted
+                // permissively (e.g. mode `0666` by another user);
+                // tighten it to owner-only through this handle, or
+                // fail closed, rather than locking a world-accessible
+                // file any user could flock/DoS.
+                tighten_created_file_mode(&file, path)?;
+                return Ok(file);
+            }
             // ENXIO: a FIFO swapped in at the lock path.
             Err(error) if error.raw_os_error() == Some(6) => {
                 return refused(format!("{} is not a regular file", path.display()));
@@ -2316,8 +2302,11 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
         // mid-write leaves a truncated manifest, which `load` refuses.
         check_real_dir(store)?;
         manifest_attempted = true;
+        // F-121: `write_new_pinned` already synced the pinned store
+        // parent; a lexical `sync_dir(store)` here is redundant and
+        // could spuriously fail (or follow a swapped store) after
+        // the manifest already landed.
         write_new_pinned(store, "manifest", &manifest)?;
-        sync_dir(store)?;
         Ok(())
     })();
     if let Err(fail) = attempt {
@@ -2418,6 +2407,43 @@ fn acquire_existing_segment_lock(segment: &Path) -> Run<Option<SegmentLock>> {
     // `O_RDONLY` fd): requiring write access would fail EACCES/EROFS
     // on a mode-0400 lock file or read-only filesystem, defeating
     // F-141's read-only verify when the lock file already exists.
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(6) => {
+            return refused(format!("{} is not a regular file", path.display()));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_fail(error)),
+    };
+    if !file.metadata().map_err(io_fail)?.is_file() {
+        return refused(format!("{} is not a regular file", path.display()));
+    }
+    file.lock().map_err(io_fail)?;
+    Ok(Some(SegmentLock { file }))
+}
+
+/// `verify`'s existing-only capture lock (F-118): like
+/// `acquire_existing_segment_lock`, but for the beside-store lock a
+/// `capture` holds while writing the mirror and manifest. Blocking
+/// on it (when the lock file already exists) serializes verify's
+/// manifest/mirror reads against a concurrent capture or its
+/// failure cleanup swapping mirror contents; never creates the lock
+/// file, so read-only verify still proceeds when there is none.
+fn acquire_existing_capture_lock(store: &Path) -> Run<Option<SegmentLock>> {
+    let path = beside_lock_path(store)?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return refused(format!("{} is not a regular file", path.display()));
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_fail(error)),
+    }
     let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -3455,7 +3481,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     }
     // Record last, through the preflighted handle, and verify it landed.
     match append_segment_record(segment, &mut sapp) {
-        Ok(()) => Outcome::Recorded(sapp.end.count),
+        Ok(()) => Outcome::Recorded(sapp.end.count.saturating_add(1)),
         Err(message) => Outcome::NotRecorded(format!(
             "{message}; the tree was restored but the rollback was not recorded"
         )),
@@ -3515,6 +3541,10 @@ fn verify_holds(store: &Path, segment: &Path, at: &ledger::Checkpoint) -> Run<St
     // requires), and proceed unlocked when there is none, so a
     // read-only segment directory still verifies instead of exiting 2.
     let _held = acquire_existing_segment_lock(segment)?;
+    // F-118: also hold the existing capture lock across both reads
+    // below (segment bytes and `load`'s manifest/mirror), so a
+    // concurrent capture cannot swap the mirror mid-load.
+    let _held_capture = acquire_existing_capture_lock(store)?;
     // F-130/F-141: a missing segment in verify is could-not-check
     // (exit 2), classified at this single open, not by a second stat
     // after `read_regular` already classified it (which a swap between
@@ -3789,7 +3819,7 @@ mod tests {
         area.write("tree/added.txt", b"new\n");
         let segment_path = area.write("segment", &segment().0);
         match rollback(&tree, &store, &at, &segment_path) {
-            Outcome::Recorded(number) => assert_eq!(number, 2),
+            Outcome::Recorded(number) => assert_eq!(number, 3),
             other => panic!("rollback did not record: {other:?}"),
         }
         assert_eq!(tree_state(&tree), before);
@@ -3803,7 +3833,7 @@ mod tests {
         assert!(ledger::holds(ledger::start(), &bytes, &end));
         // Re-running restores nothing and records again.
         match rollback(&tree, &store, &at, &segment_path) {
-            Outcome::Recorded(number) => assert_eq!(number, 3),
+            Outcome::Recorded(number) => assert_eq!(number, 4),
             other => panic!("second rollback did not record: {other:?}"),
         }
         assert_eq!(tree_state(&tree), before);
@@ -3968,7 +3998,7 @@ mod tests {
         let segment_path = area.write("segment", &segment().0);
         assert!(matches!(
             rollback(&tree, &store, &at, &segment_path),
-            Outcome::Recorded(2)
+            Outcome::Recorded(3)
         ));
         assert_eq!(tree_state(&tree), before);
         assert_eq!(area.read("tree/nested/deep.txt"), b"deep\n");
@@ -4036,7 +4066,7 @@ mod tests {
         let segment_path = area.write("segment", &segment().0);
         assert!(matches!(
             rollback(&tree, &store, &at, &segment_path),
-            Outcome::Recorded(2)
+            Outcome::Recorded(3)
         ));
         assert_eq!(area.read("tree/x"), b"ex\n");
         assert_eq!(area.read("tree/x.snapshot-staged"), b"staged\n");
@@ -4109,7 +4139,7 @@ mod tests {
         area.write("tree/top.txt", b"changed\n");
         assert!(matches!(
             rollback(&tree, &store, &at, &segment_path),
-            Outcome::Recorded(2)
+            Outcome::Recorded(3)
         ));
         // While the lock is held, a second rollback is refused; after
         // release (as on process death) it proceeds again.
@@ -4122,7 +4152,7 @@ mod tests {
         drop(held);
         assert!(matches!(
             rollback(&tree, &store, &at, &segment_path),
-            Outcome::Recorded(3)
+            Outcome::Recorded(4)
         ));
     }
 
@@ -4149,7 +4179,7 @@ mod tests {
         area.write("tree/top.txt", b"changed\n");
         assert!(matches!(
             rollback(&tree, &store_at_start, &ledger::start(), &segment_path),
-            Outcome::Recorded(0)
+            Outcome::Recorded(1)
         ));
         assert_eq!(tree_state(&tree), before);
         let bytes = fs::read(&segment_path).unwrap();
@@ -4158,6 +4188,39 @@ mod tests {
         let last = &bytes[bytes.len() - ledger::RECORD..];
         assert_eq!(&last[40..42], &ROLLBACK_METHOD.to_be_bytes());
         assert_eq!(last[42], ROLLBACK_VERDICT);
+    }
+
+    #[test]
+    fn a_preplanted_loose_lock_file_is_tightened_to_owner_only() {
+        // F-119: an existing lock file planted permissively is
+        // tightened to `0600` when opened for locking (both locks).
+        use std::os::unix::fs::PermissionsExt as _;
+        let area = Scratch::new("loose-lock");
+        let segment_path = area.write("segment", &segment().0);
+        for target in [segment_path.clone(), area.0.join("store")] {
+            let lock_path = beside_lock_path(&target).unwrap();
+            fs::write(&lock_path, b"stale\n").unwrap();
+            fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _held_segment = acquire_segment_lock(&segment_path).unwrap();
+        assert_eq!(
+            fs::metadata(beside_lock_path(&segment_path).unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        drop(_held_segment);
+        let _held_capture = acquire_capture_lock(&area.0.join("store")).unwrap();
+        assert_eq!(
+            fs::metadata(beside_lock_path(&area.0.join("store")).unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -4508,7 +4571,7 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_file_keeps_an_existing_targets_mode() {
+    fn a_restored_file_is_owner_only_regardless_of_existing_target_mode() {
         use std::os::unix::fs::PermissionsExt as _;
         let (area, tree, store, at) = captured("mode-preserved");
         let target = tree.join("top.txt");
@@ -4517,12 +4580,13 @@ mod tests {
         let segment_path = area.write("segment", &segment().0);
         assert!(matches!(
             rollback(&tree, &store, &at, &segment_path),
-            Outcome::Recorded(2)
+            Outcome::Recorded(3)
         ));
-        // F-169: only owner bits are copied; group/world read is not.
+        // F-120: the core stores no mode, so recorded bytes are
+        // always restored `0600`; no bit is copied from the target.
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o700
+            0o600
         );
     }
 
@@ -4536,11 +4600,11 @@ mod tests {
         let segment_path = area.write("segment", &segment().0);
         assert!(matches!(
             rollback(&tree, &store, &at, &segment_path),
-            Outcome::Recorded(2)
+            Outcome::Recorded(3)
         ));
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
-            0o700
+            0o600
         );
     }
 
@@ -4745,9 +4809,8 @@ mod tests {
 
     #[test]
     fn existing_mode_strips_group_and_world_writable() {
-        // F-75/F-169: a planted 0o666/0o777 target must not make the
-        // restored recorded bytes accessible beyond the owner; only
-        // the owner's executable bit survives.
+        // F-75/F-120: a planted 0o666/0o777 target must not widen
+        // the restored recorded bytes at all; always `0600`.
         use std::os::unix::fs::PermissionsExt as _;
         let area = Scratch::new("mode-strip");
         let target = area.write("target", b"x");
@@ -4762,7 +4825,7 @@ mod tests {
         apply_existing_mode(&staged, &area.0, "target").unwrap();
         assert_eq!(
             fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
-            0o700
+            0o600
         );
     }
 
