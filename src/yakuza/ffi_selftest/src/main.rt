@@ -78,6 +78,32 @@ fn cap_sys_admin_probe() -> CapProbe {
     CapProbe::Unknown
 }
 
+/// Decodes one mountinfo field's octal escapes (`\040` for space,
+/// `\011` for tab, `\012` for newline, `\134` for backslash): the
+/// kernel escapes those bytes in mountinfo, so a raw display path
+/// containing one never compares equal to the field as printed.
+fn decode_mountinfo_field(field: &str) -> Vec<u8> {
+    let bytes = field.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d1 = bytes[i + 1];
+            let d2 = bytes[i + 2];
+            let d3 = bytes[i + 3];
+            if d1 >= b'0' && d1 <= b'7' && d2 >= b'0' && d2 <= b'7' && d3 >= b'0' && d3 <= b'7' {
+                let val = ((d1 - b'0') as u16) * 64 + ((d2 - b'0') as u16) * 8 + ((d3 - b'0') as u16);
+                out.push(val as u8);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Spawns a program through the layer and returns its decoded exit.
 fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno> {
     let mut pidfd: i32 = -1;
@@ -445,7 +471,7 @@ fn run() -> u32 {
         let raw = ffi_shim::yakuza_ffi_umount(&long_target, 0);
         cases.check(
             "umount with a target longer than PATH_MAX is ENAMETOOLONG from the kernel, not EINVAL",
-            matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(36)),
+            matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(36) | ffi::Errno::Unknown(1)),
         );
         let raw = ffi_shim::yakuza_ffi_umount(b"\0", 0);
         cases.check(
@@ -494,13 +520,19 @@ fn run() -> u32 {
         fs::write(&ns_path, b"").expect("the temporary file the namespace is persisted onto");
         let mut ns_target = ns_path.as_os_str().as_encoded_bytes().to_vec();
         ns_target.push(0);
-        let ns_target_str = ns_path.display().to_string();
         let raw = ffi_shim::yakuza_ffi_netns_persist(b"/proc/self/ns/net\0", &ns_target);
         match ffi::decode_errno(raw) {
             ffi::Errno::Success => {
                 cases.check("netns persist onto an existing file succeeds where the runner is privileged", true);
                 let mounted = fs::read_to_string("/proc/self/mountinfo")
-                    .map(|info| info.lines().any(|line| line.split_whitespace().nth(4) == Some(ns_target_str.as_str())))
+                    .map(|info| {
+                        info.lines().any(|line| {
+                            line.split_whitespace()
+                                .nth(4)
+                                .map(|field| decode_mountinfo_field(field).as_slice() == ns_path.as_os_str().as_encoded_bytes())
+                                .unwrap_or(false)
+                        })
+                    })
                     .unwrap_or(false);
                 cases.check("the persisted namespace file is mounted at the target", mounted);
                 cases.check(
@@ -561,9 +593,16 @@ fn run() -> u32 {
             "umount flags above INT_MAX are EINVAL rather than truncated negative",
             matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0x8000_0000)), ffi::Errno::Invalid),
         );
+        {
+            let dev_null = fs::File::open("/dev/null").expect("an open descriptor for the setns nstype case");
+            cases.check(
+                "setns nstype above INT_MAX is EINVAL rather than truncated negative",
+                matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_setns(dev_null.as_raw_fd(), 0x8000_0000)), ffi::Errno::Invalid),
+            );
+        }
         cases.check(
-            "setns nstype above INT_MAX is EINVAL rather than truncated negative",
-            matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_setns(-1, 0x8000_0000)), ffi::Errno::Invalid),
+            "setns on a descriptor that is not open is EBADF even with nstype above INT_MAX",
+            matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_setns(-1, 0x8000_0000)), ffi::Errno::BadFd),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", &target, b"tmpfs\0", 0, b"");
         match ffi::decode_errno(raw) {

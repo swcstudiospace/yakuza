@@ -478,7 +478,7 @@ static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
   if (wire_len(bytes, len, &n) != 0 || (n == 0 && empty_mode != 2)) {
     return as_errno(EINVAL);
   }
-  if (n == SIZE_MAX) {
+  if (n >= SIZE_MAX) {
     return as_errno(ENOMEM);
   }
   char *copy = malloc(n + 1);
@@ -579,6 +579,9 @@ uint32_t yakuza_ffi_umount(const uint8_t *target, size_t target_len,
 // entering is a one-way act on the caller's own process, which is
 // why it is a named operation and never folded into a spawn.
 uint32_t yakuza_ffi_setns(int32_t fd, uint32_t nstype) {
+  if (fcntl(fd, F_GETFD) < 0) {
+    return current_errno();
+  }
   if (nstype > (uint32_t)INT_MAX) {
     return as_errno(EINVAL);
   }
