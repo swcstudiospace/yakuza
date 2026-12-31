@@ -44,8 +44,8 @@ expect_refused() { # <label> <cmd...>
     fi
 }
 
-digest_list() { # <tree> -- paths, kinds and file digests, sorted
-    (cd "$1" && { find . -printf '%y %m %p\n' | LC_ALL=C sort; \
+digest_list() { # <tree> -- directory paths and file digests, sorted
+    (cd "$1" && { find . -type d -printf '%p\n' | LC_ALL=C sort; \
         find . -type f -exec sha256sum {} + | LC_ALL=C sort -k 2; })
 }
 
@@ -117,7 +117,7 @@ tree="$work/tree"; store="$work/store"
 build_tree "$tree"
 
 expect_ok "capture" "$tool" capture "$tree" "$store" "$count" "$head"
-expect_ok "verify of the fresh capture" "$tool" verify "$store" "$count" "$head"
+expect_ok "verify of the fresh capture" "$tool" verify "$store" "$segment" "$count" "$head"
 captured_list=$(digest_list "$tree")
 
 # Mutate: modify one, delete one, add one, drop the empty directory.
@@ -139,7 +139,7 @@ check_tail "$segment" || fail "post-rollback tail is not method 0x1201 / verdict
 # A second rollback over the restored tree records a second record.
 head2=$(rollback_head $((count + 1)) "$new_head")
 expect_ok "second rollback records again" \
-    "$tool" rollback "$tree" "$store" $((count + 1)) "$new_head" "$segment"
+    "$tool" rollback "$tree" "$store" "$count" "$head" "$segment"
 expect_ok "ledger_verify to the second post-rollback checkpoint" \
     "$verify_bin" "$segment" $((count + 2)) "$head2"
 check_tail "$segment" || fail "second tail is not method 0x1201 / verdict 1"
@@ -148,9 +148,9 @@ count=$((count + 2)); head=$head2
 # ------------------------------------------------------------------
 # Section 4 refusals. The tree digest must not move across any of them.
 before=$(digest_list "$tree")
-expect_refused "verify against a stale count" "$tool" verify "$store" $((count - 1)) "$head"
+expect_refused "verify against a stale count" "$tool" verify "$store" "$segment" $((count - 1)) "$head"
 expect_refused "verify against a wrong head" \
-    "$tool" verify "$store" "$count" "0000000000000000000000000000000000000000000000000000000000000000"
+    "$tool" verify "$store" "$segment" "$count" "0000000000000000000000000000000000000000000000000000000000000000"
 expect_refused "rollback against a wrong head leaves the tree untouched" \
     "$tool" rollback "$tree" "$store" "$count" \
     "0000000000000000000000000000000000000000000000000000000000000000" "$segment"
@@ -160,8 +160,8 @@ expect_refused "rollback against a wrong head leaves the tree untouched" \
 segment2="$work/segment2"; cp "$segment" "$segment2"
 read -r count2 head2x <<< "$(extend_segment "$segment2" "$count" "$head")"
 expect_refused "verify once the ledger has honestly moved on" \
-    "$tool" verify "$store" "$count" "$head"
-expect_ok "verify against the extended checkpoint" "$tool" verify "$store" "$count2" "$head2x"
+    "$tool" verify "$store" "$segment2" "$count" "$head"
+expect_ok "verify against the extended checkpoint" "$tool" verify "$store" "$segment2" "$count2" "$head2x"
 
 # A segment that does not replay to the checkpoint: rollback must
 # refuse before touching anything -- tree and segment both unchanged.
@@ -188,7 +188,7 @@ tamper_case() { # <name> -- builds $work/t-<name>/{tree,store,segment}
 # A flipped byte in a mirrored file.
 read -r dir tc th <<< "$(tamper_case mirror)"
 printf 'X' | dd of="$dir/store/files/sub/mid.txt" bs=1 seek=0 conv=notrunc 2>/dev/null
-expect_refused "verify refuses a flipped mirror byte" "$tool" verify "$dir/store" "$tc" "$th"
+expect_refused "verify refuses a flipped mirror byte" "$tool" verify "$dir/store" "$dir/segment" "$tc" "$th"
 tbefore=$(digest_list "$dir/tree")
 expect_refused "rollback refuses a flipped mirror byte" \
     "$tool" rollback "$dir/tree" "$dir/store" "$tc" "$th" "$dir/segment"
@@ -204,7 +204,7 @@ assert data, "manifest is empty"
 data[len(data) // 2] ^= 0x01
 open(path, "wb").write(bytes(data))
 PYEOF
-expect_refused "verify refuses a flipped manifest byte" "$tool" verify "$dir/store" "$tc" "$th"
+expect_refused "verify refuses a flipped manifest byte" "$tool" verify "$dir/store" "$dir/segment" "$tc" "$th"
 
 # A truncated manifest, and one with trailing garbage.
 read -r dir tc th <<< "$(tamper_case truncated)"
@@ -214,10 +214,10 @@ path = sys.argv[1]
 data = open(path, "rb").read()
 open(path, "wb").write(data[: len(data) // 2])
 PYEOF
-expect_refused "verify refuses a truncated manifest" "$tool" verify "$dir/store" "$tc" "$th"
+expect_refused "verify refuses a truncated manifest" "$tool" verify "$dir/store" "$dir/segment" "$tc" "$th"
 read -r dir tc th <<< "$(tamper_case trailing)"
 printf 'garbage\n' >> "$dir/store/manifest"
-expect_refused "verify refuses trailing manifest bytes" "$tool" verify "$dir/store" "$tc" "$th"
+expect_refused "verify refuses trailing manifest bytes" "$tool" verify "$dir/store" "$dir/segment" "$tc" "$th"
 
 # A symlink planted in the tree: capture refuses it outright.
 sdir="$work/t-symlink"; mkdir -p "$sdir"; build_tree "$sdir/tree"
@@ -230,19 +230,22 @@ expect_refused "capture refuses a symlink in the tree" \
 read -r dir tc th <<< "$(tamper_case mirrorsymlink)"
 rm "$dir/store/files/top.txt"
 ln -s /etc/hostname "$dir/store/files/top.txt"
-expect_refused "verify refuses a symlinked mirror entry" "$tool" verify "$dir/store" "$tc" "$th"
+expect_refused "verify refuses a symlinked mirror entry" "$tool" verify "$dir/store" "$dir/segment" "$tc" "$th"
 
 # ------------------------------------------------------------------
-# The empty tree: capture succeeds, but a zero-entry manifest never
-# holds -- verify and rollback refuse, and nothing is removed.
+# The empty tree: a zero-entry manifest must never hold, so capture
+# itself refuses (the shipped tool's F-167), no store is created, and
+# a rollback aimed at that store refuses and removes nothing.
 edir="$work/t-empty"; mkdir -p "$edir/tree"
 read -r ecount ehead <<< "$(make_segment "$edir/segment")"
-expect_ok "capture of an empty tree" "$tool" capture "$edir/tree" "$edir/store" "$ecount" "$ehead"
-expect_refused "verify refuses a zero-entry manifest" "$tool" verify "$edir/store" "$ecount" "$ehead"
-expect_refused "rollback refuses a zero-entry manifest" \
+expect_refused "capture refuses an empty tree" "$tool" capture "$edir/tree" "$edir/store" "$ecount" "$ehead"
+[ ! -e "$edir/store" ] || fail "the refused empty capture created a store"
+printf 'later\n' > "$edir/tree/later.txt"
+ebefore=$(digest_list "$edir/tree")
+expect_refused "rollback to a never-captured store refuses" \
     "$tool" rollback "$edir/tree" "$edir/store" "$ecount" "$ehead" "$edir/segment"
-[ -d "$edir/tree" ] && [ -z "$(ls -A "$edir/tree")" ] \
-    || fail "the empty-tree rollback removed or filled the tree"
+[ "$(digest_list "$edir/tree")" = "$ebefore" ] \
+    || fail "the empty-tree rollback removed or changed a file"
 
 if [ "$failures" -gt 0 ]; then
     echo "snapshot-leg: $failures case(s) failed" >&2

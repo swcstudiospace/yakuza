@@ -564,7 +564,9 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
   not reach the checkpoint (tree and segment both untouched), a
   flipped mirror byte, flipped / truncated / trailing-garbage
   manifest bytes, a symlink in the tree, a symlinked mirror entry,
-  and the zero-entry manifest that never holds. The core-level
+  and the empty tree (capture itself refuses — a zero-entry
+  manifest never holds — and a rollback aimed at the never-created
+  store removes nothing). The core-level
   refusal (duplicate or unsorted `decide` entries) is unit-tested
   in 12-02/12-03.
 - Known residue, recorded not hidden: review rounds pushed after
