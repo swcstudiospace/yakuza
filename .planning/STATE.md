@@ -569,3 +569,34 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
   with its reasoning on the record.
 - 12-02's proved //snapshot core is on main. Remaining in
   Phase 12: 12-04 (CI evidence leg + ROADMAP tick).
+
+## W4 build: unit 16-09 landed - core-scheduling prctl (2026-12-31)
+
+- The sched_core FFI surface: yakuza_ffi_sched_core_create,
+  yakuza_ffi_sched_core_get and yakuza_ffi_sched_core_share_from
+  (plus yakuza_ffi_setsid), their lib.rt declarations and
+  FFI-LIST entries, and the ffi_selftest sched_core section
+  (fresh-process scope probes, the corroborated EINVAL
+  classification, Cases::check_unless_skip).
+- Reviewed on PR #50 (reviewer 5/5, round 11; all 45 findings
+  dispositioned there, comment 8250878908 - the F-19 blocker
+  does not hold: the shim's prctl layout is the kernel layout,
+  pid in arg2 and pid_type in arg3). PR #50 itself could not be
+  merged: GitHub's mergeability state for it wedged at
+  CONFLICTING although the branch was strictly ahead of main
+  (compare API ahead 35 / behind 0; git merge-tree clean; REST
+  and GraphQL merges refused on the stale state). The content
+  landed byte-identically via PR #62 (merged c7153b184,
+  2026-12-31); PR #50 is closed as superseded.
+- PR #62's own review: reviewer 5/5, driver 2/5 as achieved;
+  its 5 findings dispositioned at comment 8252660137 (F-8 and
+  F-10 fixed at head). One CI runner failed all seven sched_core
+  cases with no skip; the not-applied classification gained the
+  runner-refused GET shape, since evidence-gated (F-8) so a
+  transposed GET cannot be masked by an LSM refusal.
+- Evidence on merged main: bazel build
+  //ffi_selftest:ffi_selftest.crate and //ffi:ffi_test green;
+  toolchain/test-under-qemu.sh ffi ffi_test - 6 passed,
+  0 failed.
+- Remaining in Phase 16: 16-03 (boundary tests, PR #51 in
+  continuation) and 16-06 (open; it is also Gate B for 17-06).
