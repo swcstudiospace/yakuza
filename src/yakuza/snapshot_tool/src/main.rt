@@ -2063,7 +2063,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             };
             let Some(record) = ledger::write(&end, ROLLBACK_METHOD, ROLLBACK_VERDICT) else {
                 return refused(
-                    "the segment has no room for another record; nothing was restored".into(),
+                    "the segment has no room for another record; nothing was restored".to_string(),
                 );
             };
             Ok(SegmentAppend {
@@ -2078,7 +2078,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             let end = ledger::start();
             let Some(record) = ledger::write(&end, ROLLBACK_METHOD, ROLLBACK_VERDICT) else {
                 return refused(
-                    "the segment has no room for another record; nothing was restored".into(),
+                    "the segment has no room for another record; nothing was restored".to_string(),
                 );
             };
             Ok(SegmentAppend {
@@ -2203,13 +2203,13 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         || named.ino() != pinned.ino()
     {
         return Err(
-            "the segment changed since it was preflighted; the record was not appended".into(),
+            "the segment changed since it was preflighted; the record was not appended".to_string(),
         );
     }
     let current_len = pinned.len();
     if current_len != sapp.end_len {
         return Err(
-            "the segment changed since it was preflighted; the record was not appended".into(),
+            "the segment changed since it was preflighted; the record was not appended".to_string(),
         );
     }
     // F-57: length and inode alone miss an in-place rewrite of the
@@ -2291,7 +2291,7 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
             .map_err(|error| error.to_string())?;
         let Some(end) = ledger::replay(ledger::start(), &bytes) else {
             return Err(
-                "the appended record does not verify; the segment changed concurrently".into(),
+                "the appended record does not verify; the segment changed concurrently".to_string(),
             );
         };
         if end.count != sapp.end.count.saturating_add(1)
@@ -2303,7 +2303,7 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
             || &bytes[bytes.len() - ledger::RECORD..] != &sapp.record[..]
         {
             return Err(
-                "the appended record does not verify; the segment changed concurrently".into(),
+                "the appended record does not verify; the segment changed concurrently".to_string(),
             );
         }
         Ok(())
