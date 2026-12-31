@@ -1715,11 +1715,12 @@ fn write_new_pinned(base: &Path, rel: &str, bytes: &[u8]) -> Run<()> {
 
 /// Syncs a directory so a creation directly under it is durable.
 fn sync_dir(path: &Path) -> Run<()> {
-    let dir = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(path)
-        .map_err(io_fail)?;
+    // F-92: pin through `open_root_dir` (`O_NOFOLLOW|O_DIRECTORY|O_NONBLOCK`),
+    // never a bare read-only open: a FIFO swapped in at the path during
+    // the rename window would otherwise block the open indefinitely
+    // while the capture lock is held, and a non-directory must refuse
+    // promptly instead.
+    let dir = open_root_dir(path)?;
     // F-146: any sync failure (including EINVAL) is an error.
     dir.sync_all().map_err(io_fail)
 }
@@ -2059,6 +2060,53 @@ fn beside_lock_path(path: &Path) -> Run<PathBuf> {
     })
 }
 
+/// Opens the lock file at `path`: read-only when one already exists
+/// (F-94: an exclusive `flock` works on an `O_RDONLY` fd, as in
+/// `acquire_existing_segment_lock`, F-148, so a mode-`0400` lock file
+/// must not fail `EACCES`), write-access only when creating it
+/// (owner-only, F-96). A symlink or non-regular file there is refused.
+fn open_lock_file(path: &Path) -> Run<fs::File> {
+    let existing = match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return refused(format!("{} is not a regular file", path.display()));
+            }
+            true
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(io_fail(error)),
+    };
+    if existing {
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => return Ok(file),
+            // ENXIO: a FIFO swapped in at the lock path.
+            Err(error) if error.raw_os_error() == Some(6) => {
+                return refused(format!("{} is not a regular file", path.display()));
+            }
+            // Raced deletion: fall through and create it below.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(io_fail(error)),
+        }
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => Ok(file),
+        Err(error) if error.raw_os_error() == Some(6) => {
+            refused(format!("{} is not a regular file", path.display()))
+        }
+        Err(error) => Err(io_fail(error)),
+    }
+}
+
 fn acquire_capture_lock(store: &Path) -> Run<SegmentLock> {
     if let Some(parent) = store.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2071,26 +2119,7 @@ fn acquire_capture_lock(store: &Path) -> Run<SegmentLock> {
     // chain: a `..` in the spelling is resolved by the kernel through
     // its preceding components when the lock is created (F-24).
     check_parent_chain(&path)?;
-    if let Ok(metadata) = fs::symlink_metadata(&path) {
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return refused(format!("{} is not a regular file", path.display()));
-        }
-    }
-    let file = match fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        // Owner-only (F-96): a lock created under the umask default
-        // (0644) in a shared parent is pre-plantable/readable by others.
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(error) if error.raw_os_error() == Some(6) => {
-            return refused(format!("{} is not a regular file", path.display()));
-        }
-        Err(error) => return Err(io_fail(error)),
-    };
+    let file = open_lock_file(&path)?;
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
@@ -2305,28 +2334,9 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
     // Refuse a planted symlink or non-regular file at the lock path
     // before opening it (as `preflight_segment` does for the segment);
     // `O_NONBLOCK` plus the `fstat` check below cover a FIFO swapped in
-    // after this check, which a write-only open would otherwise block
-    // on forever.
-    if let Ok(metadata) = fs::symlink_metadata(&path) {
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return refused(format!("{} is not a regular file", path.display()));
-        }
-    }
-    let file = match fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&path)
-    {
-        Ok(file) => file,
-        // ENXIO: a FIFO swapped in at the lock path (a write-only
-        // non-blocking open on a FIFO fails rather than blocking).
-        Err(error) if error.raw_os_error() == Some(6) => {
-            return refused(format!("{} is not a regular file", path.display()));
-        }
-        Err(error) => return Err(io_fail(error)),
-    };
+    // after this check. F-94: an existing lock file opens read-only
+    // (flock works on `O_RDONLY`); write access only when creating it.
+    let file = open_lock_file(&path)?;
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
@@ -2426,6 +2436,14 @@ fn checkpoint_on_segment(bytes: &[u8], at: &ledger::Checkpoint) -> bool {
     found
 }
 
+/// Whether an open failed because the segment is not writable: `EACCES`
+/// (mode `0400`) or `EROFS` (30, a read-only filesystem; its `ErrorKind`
+/// is not `PermissionDenied` on every std) — both are the documented
+/// not-writable refusal (exit 1), not could-not-check (F-93).
+fn is_not_writable(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::PermissionDenied || error.raw_os_error() == Some(30)
+}
+
 fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
     // Validate the parent chain before anything is touched: a missing or
     // symlinked parent is a could-not-check / refusal here, not a
@@ -2454,7 +2472,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                     // that exists but cannot be opened writable is therefore
                     // a refusal (exit 1, nothing restored), not a
                     // could-not-check I/O error (exit 2).
-                    if error.kind() == ErrorKind::PermissionDenied {
+                    if is_not_writable(&error) {
                         Fail::Refused(format!(
                             "{} is not writable; nothing was restored",
                             segment.display()
@@ -4289,6 +4307,65 @@ mod tests {
             preflight_segment(&segment_path),
             Err(Fail::Refused(_))
         ));
+    }
+
+    #[test]
+    fn sync_dir_refuses_a_non_directory_and_a_symlink() {
+        // F-92: pinned `O_DIRECTORY` open refuses promptly (no blocking
+        // open on a swapped-in FIFO; a regular file stands in here).
+        let area = Scratch::new("sync-dir");
+        let file = area.write("plain", b"x\n");
+        assert!(matches!(sync_dir(&file), Err(Fail::Refused(_))));
+        if Path::new("/dev/null").exists() {
+            assert!(matches!(
+                sync_dir(Path::new("/dev/null")),
+                Err(Fail::Refused(_))
+            ));
+        }
+        let link = area.0.join("link");
+        symlink(&area.0, &link).unwrap();
+        assert!(matches!(sync_dir(&link), Err(Fail::Refused(_))));
+        assert!(sync_dir(&area.0).is_ok());
+    }
+
+    #[test]
+    fn erofs_open_failure_is_a_not_writable_refusal() {
+        // F-93: `EROFS` (30) and `EACCES` (13) map to the refusal;
+        // other errors (e.g. `ENOENT`, 2) do not. A read-only mount
+        // cannot be planted from this std surface, so the predicate
+        // `preflight_segment` consults is pinned directly.
+        assert!(is_not_writable(&io::Error::from_raw_os_error(30)));
+        assert!(is_not_writable(&io::Error::from_raw_os_error(13)));
+        assert!(!is_not_writable(&io::Error::from_raw_os_error(2)));
+    }
+
+    #[test]
+    fn a_mode_0400_lock_file_still_locks_both_ways() {
+        // F-94: an existing read-only lock file locks via `O_RDONLY`.
+        use std::os::unix::fs::PermissionsExt as _;
+        let area = Scratch::new("readonly-lock");
+        let segment_path = area.write("segment", &segment().0);
+        let probe = area.write("probe", b"x\n");
+        if fs::metadata(&probe).unwrap().uid() == 0 {
+            return; // Root bypasses mode `0400`, as above.
+        }
+        for target in [segment_path.clone(), area.0.join("store")] {
+            let lock_path = beside_lock_path(&target).unwrap();
+            fs::write(&lock_path, b"stale\n").unwrap();
+            fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        let held_segment = acquire_segment_lock(&segment_path).unwrap();
+        assert!(matches!(
+            acquire_segment_lock(&segment_path),
+            Err(Fail::Refused(_))
+        ));
+        drop(held_segment);
+        let held_capture = acquire_capture_lock(&area.0.join("store")).unwrap();
+        assert!(matches!(
+            acquire_capture_lock(&area.0.join("store")),
+            Err(Fail::Refused(_))
+        ));
+        drop(held_capture);
     }
 
     #[test]
