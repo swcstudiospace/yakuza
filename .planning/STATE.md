@@ -432,8 +432,7 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   recorded in the plan's section 6 (files not guest memory; path
   digests in the core; rollback removes post-snapshot files; the
   ledger's SHA-256 copied into the core and pinned by test vectors).
-- Next units: 12-02 (proved //snapshot core), 12-03 (//snapshot_tool),
-  12-04 (CI evidence leg + ROADMAP tick on evidenced criteria).
+- Next unit: 12-04 (CI evidence leg + ROADMAP tick on evidenced criteria).
 ## W5 build: unit 17-04 landed - the hypervisor seam (2026-12-31)
 
 - PR #52: the proved //seam core (the full Hypervisor trait method
@@ -542,3 +541,31 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
   the FND-05 record.
 - With 17-07, every ungated Phase 17 unit is landed: 17-01 to
   17-05 and 17-07. Phase 17's criterion itself waits on 17-06.
+
+## W11 build: unit 12-03 landed - the snapshot tool (2026-12-31)
+
+- PR #54: the //snapshot_tool Rust-dialect shell (plan section 3)
+  over the proved //snapshot core - capture, verify and rollback
+  against the ledger segment, with the pinned-fd discipline the
+  plan requires (resolved parents, O_NOFOLLOW component opens,
+  preflight before any mutation, the segment lock held across a
+  rollback apply). Merged as ac6792683 on 2026-12-31.
+- The review leg ran 17+ rounds. The final rounds introduced two
+  compile breaks (a RefOsStr/OsString mismatch on the reserved
+  segment name, and an Iterator::partition_point call outside the
+  dialect's std surface); post-merge verification caught them on
+  main and PR #59 repaired both (merged; main at 112c467cd).
+- Evidence: PR #59's CI all green (54 pass); locally on merged
+  main, toolchain/test-under-qemu.sh snapshot_tool
+  snapshot_tool_test - 82 passed, 0 failed.
+- Review record, as achieved: reviewer 3/5 in the settled cycle,
+  driver 0/5 on the raw ledger. All 56 findings open at close-out
+  are dispositioned on PR #54 (originating-session disposition,
+  comment 8250439897): the F-20 blocker does not reproduce (fsync
+  on an O_RDONLY directory fd is the standard idiom and the
+  capture suite exercises the path end to end), F-112 was stale,
+  the majors are fixed at head or addressed with residuals
+  recorded, and F-107 (the lock-path stat/open window) is accepted
+  with its reasoning on the record.
+- 12-02's proved //snapshot core is on main. Remaining in
+  Phase 12: 12-04 (CI evidence leg + ROADMAP tick).
