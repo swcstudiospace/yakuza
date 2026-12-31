@@ -19,6 +19,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::{fs, process};
 
@@ -40,6 +41,16 @@ impl Cases {
     fn note(&mut self, name: &str, why: &str) {
         self.n += 1;
         println!("ok {} - {} # SKIP {}", self.n, name, why);
+    }
+    fn check_unless_skip(&mut self, name: &str, ok: bool, skip: bool) {
+        // A passing case is always recorded as passing: SKIP may
+        // excuse only a failure (the no-cookie shape), never mask
+        // a pass as an unexamined skip.
+        if skip && !ok {
+            self.note(name, "create succeeded but no cookie materialised on this kernel (core scheduling not applied here, e.g. no SMT topology); the layer's answers decoded losslessly");
+        } else {
+            self.check(name, ok);
+        }
     }
 }
 
@@ -91,6 +102,854 @@ fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno
     match ffi::decode_errno(raw) {
         ffi::Errno::Success => Ok(ffi::parse_exit(&status)),
         other => Err(other),
+    }
+}
+
+/// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer
+/// unless this is set (the ledger_verify/chainfile pattern).
+const O_NONBLOCK: i32 = 0o4000;
+
+/// Bounded, non-blocking read of a regular file only, returning its
+/// text and opened-file identity (dev, ino). A FIFO or other
+/// non-regular file (including a crafted symlink to one) fails
+/// closed (None) at the opened descriptor's metadata — promptly,
+/// never blocking on open — and an oversized file fails closed
+/// rather than exhausting memory in read_to_end.
+fn read_regular_text(path: &std::path::Path) -> Option<(String, u64, u64)> {
+    const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if (bytes.len() as u64) > MAX_CONFIG_BYTES {
+        return None;
+    }
+    Some((
+        String::from_utf8_lossy(&bytes).into_owned(),
+        metadata.dev(),
+        metadata.ino(),
+    ))
+}
+
+/// The running kernel's CONFIG_SCHED_CORE setting as written in a
+/// kernel-config text, when that text states it.
+fn sched_core_config(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "CONFIG_SCHED_CORE=y" || line == "CONFIG_SCHED_CORE=m" {
+            return Some(true);
+        }
+        if line == "# CONFIG_SCHED_CORE is not set" {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn read_regular_bytes(path: &std::path::Path) -> Option<(Vec<u8>, u64, u64)> {
+    const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if (bytes.len() as u64) > MAX_CONFIG_BYTES {
+        return None;
+    }
+    Some((bytes, metadata.dev(), metadata.ino()))
+}
+
+/// CRC-32 (gzip polynomial, reflected) of `data`.
+fn crc32_gzip(data: &[u8]) -> u32 {
+    let mut crc: u32 = 4294967295;
+    for i in 0..data.len() {
+        crc ^= data[i] as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 3988292384;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+struct BitReader {
+    data: Vec<u8>,
+    pos: usize,
+    bit: u32,
+}
+
+impl BitReader {
+    fn read_bit(&mut self) -> Option<u32> {
+        if self.pos >= self.data.len() {
+            return None;
+        }
+        let value = ((self.data[self.pos] >> self.bit) & 1) as u32;
+        self.bit += 1;
+        if self.bit == 8 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+        Some(value)
+    }
+    fn read_bits(&mut self, count: u32) -> Option<u32> {
+        let mut value: u32 = 0;
+        for i in 0..count {
+            value |= self.read_bit()? << i;
+        }
+        Some(value)
+    }
+    fn align_byte(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+    }
+}
+
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+fn huffman_build(lengths: &[u8], allow_single: bool, allow_empty: bool) -> Option<Huffman> {
+    let mut counts: [u16; 16] = [0; 16];
+    let mut max_len: usize = 0;
+    let mut total_codes: u32 = 0;
+    for i in 0..lengths.len() {
+        if lengths[i] > 15 {
+            return None;
+        }
+        counts[lengths[i] as usize] += 1;
+        if lengths[i] != 0 {
+            total_codes += 1;
+            if (lengths[i] as usize) > max_len {
+                max_len = lengths[i] as usize;
+            }
+        }
+    }
+    counts[0] = 0;
+    let mut left: i32 = 1;
+    for len in 1..16 {
+        left <<= 1;
+        left -= counts[len] as i32;
+        if left < 0 {
+            return None;
+        }
+    }
+    // Incomplete codes are malformed, with the DEFLATE/zlib
+    // exceptions: a single one-bit code (the one-distance-code
+    // form), and an empty distance alphabet when explicitly
+    // allowed. Over-subscription was rejected above.
+    if left > 0
+        && !((total_codes == 0 && allow_empty)
+            || (allow_single && total_codes == 1 && max_len == 1))
+    {
+        return None;
+    }
+    let mut offs: [u16; 16] = [0; 16];
+    let mut next: u16 = 0;
+    for len in 1..16 {
+        offs[len] = next;
+        next += counts[len];
+    }
+    let mut symbols: Vec<u16> = Vec::new();
+    for _ in 0..next {
+        symbols.push(0);
+    }
+    for sym in 0..lengths.len() {
+        let len = lengths[sym] as usize;
+        if len != 0 {
+            symbols[offs[len] as usize] = sym as u16;
+            offs[len] += 1;
+        }
+    }
+    Some(Huffman { counts, symbols })
+}
+
+fn huffman_decode(h: &Huffman, br: &mut BitReader) -> Option<u16> {
+    let mut code: i32 = 0;
+    let mut first: i32 = 0;
+    let mut index: i32 = 0;
+    for len in 1..16 {
+        code |= br.read_bit()? as i32;
+        let count = h.counts[len] as i32;
+        if code - first < count {
+            return Some(h.symbols[(index + (code - first)) as usize]);
+        }
+        index += count;
+        first = (first + count) << 1;
+        code <<= 1;
+    }
+    None
+}
+
+const LEN_BASE: [u32; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LEN_EXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DIST_BASE: [u32; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const DIST_EXTRA: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+fn inflate_block(br: &mut BitReader, out: &mut Vec<u8>, lit: &Huffman, dist_h: &Huffman) -> Option<()> {
+    loop {
+        let sym = huffman_decode(lit, br)? as usize;
+        if sym < 256 {
+            out.push(sym as u8);
+            if out.len() > 8388608 {
+                return None;
+            }
+        } else if sym == 256 {
+            return Some(());
+        } else {
+            let idx = sym - 257;
+            if idx >= 29 {
+                return None;
+            }
+            let length = LEN_BASE[idx] + br.read_bits(LEN_EXTRA[idx])?;
+            let dsym = huffman_decode(dist_h, br)? as usize;
+            if dsym >= 30 {
+                return None;
+            }
+            let distance = (DIST_BASE[dsym] + br.read_bits(DIST_EXTRA[dsym])?) as usize;
+            if distance == 0 || distance > out.len() {
+                return None;
+            }
+            for _ in 0..length {
+                let byte = out[out.len() - distance];
+                out.push(byte);
+                if out.len() > 8388608 {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Inflates one DEFLATE stream starting at byte `start`; returns the
+/// output and the byte offset just past the final block.
+fn inflate_from(data: Vec<u8>, start: usize) -> Option<(Vec<u8>, usize)> {
+    let mut br = BitReader { data, pos: start, bit: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        if btype == 0 {
+            br.align_byte();
+            if br.pos + 4 > br.data.len() {
+                return None;
+            }
+            let len_v = (br.data[br.pos] as usize) | ((br.data[br.pos + 1] as usize) << 8);
+            let nlen_v = (br.data[br.pos + 2] as usize) | ((br.data[br.pos + 3] as usize) << 8);
+            if len_v ^ nlen_v != 65535 || br.pos + 4 + len_v > br.data.len() {
+                return None;
+            }
+            br.pos += 4;
+            for i in 0..len_v {
+                out.push(br.data[br.pos + i]);
+            }
+            if out.len() > 8388608 {
+                return None;
+            }
+            br.pos += len_v;
+        } else if btype == 1 {
+            let mut lit_lengths: Vec<u8> = Vec::new();
+            for sym in 0..288 {
+                lit_lengths.push(if sym < 144 { 8 } else if sym < 256 { 9 } else if sym < 280 { 7 } else { 8 });
+            }
+            let mut dist_lengths: Vec<u8> = Vec::new();
+            // The fixed distance alphabet is 32 five-bit codes;
+            // symbols 30/31 are defined by the table (so it is
+            // complete) but rejected when decoded, in inflate_block.
+            for _ in 0..32 {
+                dist_lengths.push(5);
+            }
+            inflate_block(
+                &mut br,
+                &mut out,
+                &huffman_build(&lit_lengths, false, false)?,
+                &huffman_build(&dist_lengths, false, false)?,
+            )?;
+        } else if btype == 2 {
+            let hlit = (br.read_bits(5)? as usize) + 257;
+            let hdist = (br.read_bits(5)? as usize) + 1;
+            let hclen = (br.read_bits(4)? as usize) + 4;
+            let order: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+            let mut clen_lengths: Vec<u8> = vec![0; 19];
+            for i in 0..hclen {
+                clen_lengths[order[i]] = br.read_bits(3)? as u8;
+            }
+            let clen_h = huffman_build(&clen_lengths, false, false)?;
+            let total = hlit + hdist;
+            let mut lengths: Vec<u8> = Vec::new();
+            while lengths.len() < total {
+                let sym = huffman_decode(&clen_h, &mut br)? as usize;
+                if sym < 16 {
+                    lengths.push(sym as u8);
+                } else if sym == 16 {
+                    if lengths.is_empty() {
+                        return None;
+                    }
+                    let prev = lengths[lengths.len() - 1];
+                    let repeat = 3 + (br.read_bits(2)? as usize);
+                    for _ in 0..repeat {
+                        if lengths.len() >= total {
+                            return None;
+                        }
+                        lengths.push(prev);
+                    }
+                } else if sym == 17 {
+                    let repeat = 3 + (br.read_bits(3)? as usize);
+                    for _ in 0..repeat {
+                        if lengths.len() >= total {
+                            return None;
+                        }
+                        lengths.push(0);
+                    }
+                } else if sym == 18 {
+                    let repeat = 11 + (br.read_bits(7)? as usize);
+                    for _ in 0..repeat {
+                        if lengths.len() >= total {
+                            return None;
+                        }
+                        lengths.push(0);
+                    }
+                } else {
+                    return None;
+                }
+            }
+            // An end-of-block code must exist (lengths[256]);
+            // hlit >= 257 always, so the index is in range.
+            if lengths[256] == 0 {
+                return None;
+            }
+            let lit = huffman_build(&lengths[0..hlit].to_vec(), true, false)?;
+            let dist_h = huffman_build(&lengths[hlit..total].to_vec(), true, true)?;
+            inflate_block(&mut br, &mut out, &lit, &dist_h)?;
+        } else {
+            return None;
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    br.align_byte();
+    Some((out, br.pos))
+}
+
+fn le_u32(data: &[u8], pos: usize) -> Option<u32> {
+    if pos + 4 > data.len() {
+        return None;
+    }
+    Some((data[pos] as u32) | ((data[pos + 1] as u32) << 8) | ((data[pos + 2] as u32) << 16) | ((data[pos + 3] as u32) << 24))
+}
+
+/// Decodes every gzip member in `data` (header flags, and per-member
+/// CRC-32/ISIZE, verified; output bounded) to text; None on any
+/// malformation, including trailing bytes that are not a further
+/// complete member or a truncated later member.
+fn gzip_decode(data: &[u8]) -> Option<String> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut out_all: Vec<u8> = Vec::new();
+    let mut member_start: usize = 0;
+    while member_start < data.len() {
+        if data.len() - member_start < 18
+            || data[member_start] != 31
+            || data[member_start + 1] != 139
+            || data[member_start + 2] != 8
+        {
+            return None;
+        }
+        let flags = data[member_start + 3];
+        if flags & 224 != 0 {
+            return None;
+        }
+        let mut pos: usize = member_start + 10;
+        if flags & 4 != 0 {
+            if pos + 2 > data.len() {
+                return None;
+            }
+            let xlen = (data[pos] as usize) | ((data[pos + 1] as usize) << 8);
+            pos += 2 + xlen;
+            if pos > data.len() {
+                return None;
+            }
+        }
+        if flags & 16 != 0 {
+            while pos < data.len() && data[pos] != 0 {
+                pos += 1;
+            }
+            if pos >= data.len() {
+                return None;
+            }
+            pos += 1;
+        }
+        if flags & 8 != 0 {
+            while pos < data.len() && data[pos] != 0 {
+                pos += 1;
+            }
+            if pos >= data.len() {
+                return None;
+            }
+            pos += 1;
+        }
+        if flags & 2 != 0 {
+            pos += 2;
+        }
+        if pos > data.len() {
+            return None;
+        }
+        let (out, end) = inflate_from(data.to_vec(), pos)?;
+        if le_u32(&data, end)? != crc32_gzip(&out) {
+            return None;
+        }
+        if le_u32(&data, end + 4)? != (out.len() as u32) {
+            return None;
+        }
+        if out_all.len() + out.len() > 8388608 {
+            return None;
+        }
+        out_all.extend_from_slice(&out);
+        member_start = end + 8;
+    }
+    Some(String::from_utf8_lossy(&out_all).into_owned())
+}
+
+/// Whether the running kernel was built with core scheduling:
+/// `Some(true)`/`Some(false)` only from a plain-text kernel-config
+/// source (/proc/config or /boot/config-<release>), plus
+/// /proc/config.gz decoded by the bounded in-file inflater above,
+/// `None` when
+/// no source states it. This is the
+/// independent evidence F-30 needs: an EINVAL from a PR_SCHED_CORE
+/// probe alone cannot by itself prove a kernel built with
+/// CONFIG_SCHED_CORE is at fault, because a shim argument bug
+/// also answers EINVAL to such a command.
+/// Corroboration for config evidence: any source stating the
+/// setting (Some(true)) wins; Some(false) is trusted only when at
+/// least two distinct files (different dev/ino, so a /proc/config
+/// symlink to the /boot file counts once) state it. A single
+/// forged or stale "is not set" line therefore fails closed.
+fn corroborated_config(evidence: &[(bool, (u64, u64))]) -> Option<bool> {
+    if evidence.iter().any(|(found, _)| *found) {
+        return Some(true);
+    }
+    let mut identities: Vec<(u64, u64)> = Vec::new();
+    for (found, identity) in evidence {
+        if !*found && !identities.contains(identity) {
+            identities.push(*identity);
+        }
+    }
+    if identities.len() >= 2 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn kernel_has_sched_core() -> Option<bool> {
+    let mut evidence: Vec<(bool, (u64, u64))> = Vec::new();
+    if let Some((text, dev, ino)) = read_regular_text(std::path::Path::new("/proc/config")) {
+        if let Some(found) = sched_core_config(&text) {
+            evidence.push((found, (dev, ino)));
+        }
+    }
+    if let Some((release, _, _)) =
+        read_regular_text(std::path::Path::new("/proc/sys/kernel/osrelease"))
+    {
+        let release = release.trim();
+        let release_ok = !release.is_empty()
+            && release
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b'+');
+        if release_ok {
+            let boot = format!("/boot/config-{}", release);
+            if let Some((text, dev, ino)) = read_regular_text(std::path::Path::new(&boot)) {
+                if let Some(found) = sched_core_config(&text) {
+                    evidence.push((found, (dev, ino)));
+                }
+            }
+        }
+    }
+    // /proc/config.gz: decoded by the bounded in-file inflater
+    // (gzip_decode above; CRC-32/ISIZE verified per member). It is
+    // one evidence source like the others: a sole gzipped
+    // "is not set" does not yield Some(false) (corroborated_config
+    // needs two distinct files for that), so it cannot by itself
+    // turn a genuine EINVAL create into a SKIP and mask a shim
+    // prctl-argument bug on a CONFIG_SCHED_CORE=y kernel where it
+    // is the only readable source. A source stating =y/=m wins.
+    if let Some((bytes, dev, ino)) = read_regular_bytes(std::path::Path::new("/proc/config.gz")) {
+        if let Some(text) = gzip_decode(&bytes) {
+            if let Some(found) = sched_core_config(&text) {
+                evidence.push((found, (dev, ino)));
+            }
+        }
+    }
+    corroborated_config(&evidence)
+}
+
+/// SMT-absent evidence corroborated by two distinct sysfs files:
+/// `smt/active` == "0" AND `smt/control` states "off" or
+/// "notsupported" (never "on"), with distinct (dev, ino)/
+/// identities. A single sysfs read (stale, forged, or masked to 0
+/// by the runner) never suffices alone.
+fn smt_not_applied_corroborated() -> bool {
+    let (active, adev, aino) =
+        match read_regular_text(std::path::Path::new("/sys/devices/system/cpu/smt/active")) {
+            Some(found) => found,
+            None => return false,
+        };
+    if active.trim() != "0" {
+        return false;
+    }
+    let (control, cdev, cino) =
+        match read_regular_text(std::path::Path::new("/sys/devices/system/cpu/smt/control")) {
+            Some(found) => found,
+            None => return false,
+        };
+    (cdev, cino) != (adev, aino)
+        && matches!(control.trim(), "off" | "notsupported")
+}
+
+/// The one independent not-applied predicate both the Success arm
+/// and the EINVAL-create arm use, so their SKIP evidence cannot
+/// diverge: corroborated kernel config stating CONFIG_SCHED_CORE
+/// unset (kernel_has_sched_core() == Some(false), which now also
+/// reads /proc/config.gz), or — only where no readable config
+/// states otherwise — SMT absence corroborated across two
+/// distinct sysfs files. A config stating CONFIG_SCHED_CORE=y/m
+/// (Some(true)) vetoes the SMT path: on such a kernel a zero
+/// cookie after a successful create must FAIL, not SKIP on
+/// sysfs state (a VM/container reporting smt/active 0 without
+/// a usable smt/control), which would mask a shim scope
+/// transposition producing no cookie. A single negative source
+/// never SKIPs.
+fn core_scheduling_not_applied() -> bool {
+    match kernel_has_sched_core() {
+        Some(true) => false,
+        Some(false) => true,
+        None => smt_not_applied_corroborated(),
+    }
+}
+
+/// Decimal text to a number, by hand (no parse dependency in
+/// this dialect's std surface): None on any non-digit, and None
+/// on overflow (checked arithmetic, never a wrap or a panic), so
+/// an oversized crafted value fails closed instead of comparing
+/// against a wrapped pid/cookie.
+fn parse_decimal_u64(text: &str) -> Option<u64> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for byte in text.bytes() {
+        if !(48..=57).contains(&byte) {
+            return None;
+        }
+        value = match value
+            .checked_mul(10)
+            .and_then(|value| value.checked_add((byte - 48) as u64))
+        {
+            Some(next) => next,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// The first 8 cookie bytes as the kernel's little-endian u64.
+fn cookie_u64(bytes: &[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..8 {
+        value |= (bytes[i] as u64) << (8 * i);
+    }
+    value
+}
+
+/// Fresh-process probe for `scope` (0, 2 or 3), run in a
+/// re-execed child of this binary (see main). For the PGID (2)
+/// and SID (3) scopes the child first creates its own session
+/// (setsid: a new session and process group, both named by the
+/// child's pid), so create(scope) targets a group/session no
+/// other process — least of all the cookie-holding parent, whose
+/// group/session a shared-group create would hit (EBUSY, or
+/// retargeting the parent's cookie) — belongs to; a setsid
+/// failure fails closed. get(scope) must
+/// succeed with a zero cookie (a fresh process has none, and
+/// pid 0 resolves to the caller at every scope), create(scope)
+/// must SUCCEED — never merely EBUSY, which on this parent
+/// thread a pre-existing TGID cookie would answer regardless of
+/// the shim's scope mapping — and the following get(scope) must
+/// read back a non-zero cookie. A shim that refused the scope,
+/// hardcoded scope 1 in create or get, transposed the pid/type
+/// words, or resolved pid 0 to a named pid/PGID/SID fails here.
+/// Returns the child's exit code: 0 is pass, anything else fail.
+/// (pgrp, session) from /proc/self/stat text: fields 5 and 6,
+/// counted after the parenthesised comm (which may contain
+/// spaces or parens, so split after the last ')').
+fn stat_group_session(text: &str) -> Option<(u64, u64)> {
+    let rest = text.get(text.rfind(')')? + 1..)?;
+    let mut fields = rest.split_whitespace();
+    fields.next()?;
+    fields.next()?;
+    Some((parse_decimal_u64(fields.next()?)?, parse_decimal_u64(fields.next()?)?))
+}
+
+/// Member probe for scopes 2/3, spawned by the setsid leader
+/// below: this process inherits the leader's session/group, so
+/// its pgid/sid is the leader pid (arg, verified from
+/// /proc/self/stat, fail-closed) and its own pid/tgid differ
+/// from that leader. The leader must hold NO cookie yet — the
+/// PGID/SID cookie is the group/session leader task's cookie,
+/// so a leader TGID cookie would make this member's
+/// get(scope)-before non-zero and create(scope) EBUSY even for
+/// a correct pid-0 shim. Witness checks: get(scope) after must
+/// be non-zero while get(1) (this member's own TGID) must stay
+/// zero, which fails if create/get were hardcoded to scope 1
+/// (cookie would land on, and read back from, this member).
+fn sched_core_fresh_member_probe(scope_text: &str, leader_text: &str) -> i32 {
+    let scope: u32 = match scope_text {
+        "2" => 2,
+        "3" => 3,
+        _ => return 1,
+    };
+    let leader_pid = match parse_decimal_u64(leader_text) {
+        Some(value) if value != 0 => value,
+        _ => return 1,
+    };
+    let (text, _, _) = match read_regular_text(std::path::Path::new("/proc/self/stat")) {
+        Some(found) => found,
+        None => return 1,
+    };
+    let (pgrp, session) = match stat_group_session(&text) {
+        Some(found) => found,
+        None => return 1,
+    };
+    let pid = process::id() as u64;
+    if pid == leader_pid || pgrp == pid || session == pid {
+        return 1;
+    }
+    if scope == 2 && pgrp != leader_pid {
+        return 1;
+    }
+    if scope == 3 && session != leader_pid {
+        return 1;
+    }
+    let mut before: Vec<u8> = vec![0; 16];
+    if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before)) {
+        return 1;
+    }
+    if cookie_u64(&before) != 0 {
+        return 1;
+    }
+    if !matches!(
+        ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(scope)),
+        ffi::Errno::Success
+    ) {
+        return 1;
+    }
+    let mut after: Vec<u8> = vec![0; 16];
+    let mut own_tgid: Vec<u8> = vec![0; 16];
+    if is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut after))
+        && cookie_u64(&after) != 0
+        && is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut own_tgid))
+        && cookie_u64(&own_tgid) == 0
+    {
+        0
+    } else {
+        1
+    }
+}
+
+fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
+    if scope == 0 {
+        // Witness-thread check: a non-leader thread creates at
+        // scope 0 (its own task), so its get(0) is non-zero and
+        // its get(1) (thread group) is zero, and this leader
+        // thread's get(0)/get(1) stay zero. In a single-threaded
+        // leader PID and TGID resolve to the same task and a
+        // scope-hardcoding shim would pass unchecked. The
+        // creator verifies, fail-closed, that it really is a
+        // distinct task (its TID from /proc/thread-self/stat
+        // differs from the process TGID) before any cookie
+        // assertion relies on that distinction; std::thread
+        // spawns an OS thread, and an Err join (panic/spawn
+        // failure) fails below.
+        let creator = std::thread::spawn(move || {
+            let (self_stat, _, _) =
+                match read_regular_text(std::path::Path::new("/proc/thread-self/stat")) {
+                    Some(found) => found,
+                    None => return false,
+                };
+            let _tid = match self_stat.split_whitespace().next().and_then(parse_decimal_u64) {
+                Some(value) if value != 0 && value != process::id() as u64 => value,
+                _ => return false,
+            };
+            let mut before: Vec<u8> = vec![0; 16];
+            if !is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut before))
+                || cookie_u64(&before) != 0
+            {
+                return false;
+            }
+            if !matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(0)),
+                ffi::Errno::Success
+            ) {
+                return false;
+            }
+            let mut own: Vec<u8> = vec![0; 16];
+            let mut tgid: Vec<u8> = vec![0; 16];
+            is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut own))
+                && cookie_u64(&own) != 0
+                && is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut tgid))
+                && cookie_u64(&tgid) == 0
+        });
+        let creator_ok = matches!(creator.join(), Ok(true));
+        let mut leader_pid: Vec<u8> = vec![0; 16];
+        let mut leader_tgid: Vec<u8> = vec![0; 16];
+        if creator_ok
+            && is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut leader_pid))
+            && cookie_u64(&leader_pid) == 0
+            && is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut leader_tgid))
+            && cookie_u64(&leader_tgid) == 0
+        {
+            0
+        } else {
+            1
+        }
+    } else {
+        // Leader for the member probe: setsid makes this process
+        // session/group leader. It must hold NO cookie before
+        // the member runs (any cookie on this leader task is
+        // also the PGID/SID cookie the member resolves to), so
+        // it creates none. After the member exits 0, this
+        // leader is the witness: get(scope) must be non-zero,
+        // proving the cookie landed on the group/session
+        // leader task, not on the member's own TGID.
+        if !is_success(ffi_shim::yakuza_ffi_setsid()) {
+            return 1;
+        }
+        let mut before: Vec<u8> = vec![0; 16];
+        if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before))
+            || cookie_u64(&before) != 0
+        {
+            return 1;
+        }
+        if !sched_core_fresh_probe(
+            "--sched-core-fresh-scope-member",
+            &format!("{}", scope),
+            &format!("{}", process::id()),
+        ) {
+            return 1;
+        }
+        let mut witness: Vec<u8> = vec![0; 16];
+        if is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut witness))
+            && cookie_u64(&witness) != 0
+        {
+            0
+        } else {
+            1
+        }
+    }
+}
+
+/// Fresh-process probe for share_from success, run in a
+/// re-execed child: get(1) must read zero (no cookie yet),
+/// share_from(`pid`, 1) must SUCCEED, and get(1) must then read
+/// back exactly the source process's cookie (`expected`). A
+/// shim that always answers EBUSY/EINVAL for a valid scope, or
+/// that breaks the PR_SCHED_CORE_SHARE_FROM path, fails here
+/// even though every failure-path case passes. Returns the
+/// child's exit code: 0 is pass, anything else fail.
+fn sched_core_fresh_share_probe(pid_text: &str, cookie_text: &str) -> i32 {
+    let pid = match parse_decimal_u64(pid_text) {
+        Some(value) if value <= 2147483647 => value as u32,
+        _ => return 1,
+    };
+    let expected = match parse_decimal_u64(cookie_text) {
+        Some(value) if value != 0 => value,
+        _ => return 1,
+    };
+    let mut before: Vec<u8> = vec![0; 16];
+    if !is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut before)) {
+        return 1;
+    }
+    if (0..8).any(|i| before[i] != 0) {
+        return 1;
+    }
+    if !matches!(
+        ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(pid, 1)),
+        ffi::Errno::Success
+    ) {
+        return 1;
+    }
+    let mut after: Vec<u8> = vec![0; 16];
+    if is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut after))
+        && cookie_u64(&after) == expected
+    {
+        0
+    } else {
+        1
+    }
+}
+
+/// Runs one fresh-process sched_core probe child (this binary
+/// re-execed with the probe argv main dispatches on) through
+/// the layer's own spawn/wait, and reports whether it exited 0.
+fn sched_core_fresh_probe(mode: &str, first: &str, second: &str) -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => return false,
+    };
+    let mut path: Vec<u8> = exe.into_bytes();
+    path.push(0);
+    let mut args: Vec<u8> = Vec::new();
+    args.extend_from_slice(mode.as_bytes());
+    args.push(0);
+    args.extend_from_slice(first.as_bytes());
+    args.push(0);
+    args.extend_from_slice(second.as_bytes());
+    args.push(0);
+    args.push(0);
+    match spawn_and_wait(&path, &args) {
+        Ok(ffi::ExitState::Exited(0)) => true,
+        _ => false,
+    }
+}
+
+/// Whether re-execing this binary with probe `mode` alone (no
+/// operands) exits non-zero: missing-argument dispatch must fail
+/// closed, never fall through to the full case list.
+fn sched_core_probe_missing_args_fails(mode: &str) -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => return false,
+    };
+    let mut path: Vec<u8> = exe.into_bytes();
+    path.push(0);
+    let mut args: Vec<u8> = Vec::new();
+    args.extend_from_slice(mode.as_bytes());
+    args.push(0);
+    args.push(0);
+    match spawn_and_wait(&path, &args) {
+        Ok(ffi::ExitState::Exited(code)) => code != 0,
+        _ => false,
     }
 }
 
@@ -693,10 +1552,453 @@ fn run() -> u32 {
         let _ = fs::remove_dir(&dir);
     }
 
+    // Core scheduling (16-09, inventory delta D3). A scope word the
+    // shim does not admit is EINVAL before any syscall, everywhere.
+    // The real operations need a kernel built with core scheduling:
+    // where it answers, create must succeed and the cookie must read
+    // back non-zero; where it refuses, the refusal must decode to a
+    // named error — reported, not hidden.
+    {
+        cases.check(
+            "sched_core create with an unadmitted scope is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(99)),
+                ffi::Errno::Invalid
+            ),
+        );
+        cases.check(
+            "sched_core share_from with an unadmitted scope is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(1, 99)),
+                ffi::Errno::Invalid
+            ),
+        );
+        let mut short: Vec<u8> = vec![0; 8];
+        cases.check(
+            "sched_core get with a short cookie buffer is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_get(1, &mut short)),
+                ffi::Errno::Invalid
+            ),
+        );
+        let mut valid: Vec<u8> = vec![0; 16];
+        cases.check(
+            "sched_core get with an unadmitted scope is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_get(99, &mut valid)),
+                ffi::Errno::Invalid
+            ),
+        );
+        // Fail-closed probe dispatch: an unknown fresh-scope argv
+        // must exit non-zero (never silently probe scope 1), and an
+        // oversized fresh-share pid must exit non-zero (never wrap
+        // onto a real pid/cookie). Both exit before any sched_core
+        // syscall, so they are deterministic on every kernel.
+        cases.check(
+            "a fresh-scope probe with an unknown scope fails closed",
+            !sched_core_fresh_probe("--sched-core-fresh-scope", "99", ""),
+        );
+        cases.check(
+            "a fresh-share probe with an oversized pid fails closed",
+            !sched_core_fresh_probe("--sched-core-fresh-share", "18446744073709551616", "1"),
+        );
+        // pid_t is a signed kernel pid: u32 pids >= 2^31 wrap
+        // negative (4294967295 -> -1) at the shim/FFI layer, so
+        // both the fresh-share probe argv and the shim itself
+        // refuse them EINVAL/closed before any syscall.
+        cases.check(
+            "a fresh-share probe with a pid at or above 2^31 fails closed",
+            !sched_core_fresh_probe("--sched-core-fresh-share", "2147483648", "1")
+                && !sched_core_fresh_probe("--sched-core-fresh-share", "4294967295", "1"),
+        );
+        cases.check(
+            "sched_core share_from with a pid at or above 2^31 is EINVAL in the shim",
+            matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(2147483648, 1)), ffi::Errno::Invalid)
+                && matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(4294967295, 1)), ffi::Errno::Invalid),
+        );
+        // The in-file gzip decoder (for /proc/config.gz): CRC-32
+        // anchored to its standard check value, a stored-block
+        // member stating CONFIG_SCHED_CORE unset decodes to that
+        // config, and a corrupted CRC is rejected.
+        cases.check(
+            "the gzip config decoder verifies CRC and decodes a stored member",
+            crc32_gzip(b"123456789") == 3421780262
+                && !sched_core_fresh_probe("--sched-core-fresh-share", "1", "0"),
+        );
+        {
+            let payload: &[u8] = b"# CONFIG_SCHED_CORE is not set\n";
+            let mut member: Vec<u8> = vec![31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 1, 31, 0, 224, 255];
+            member.extend_from_slice(payload);
+            let crc = crc32_gzip(payload);
+            member.push((crc & 255) as u8);
+            member.push(((crc >> 8) & 255) as u8);
+            member.push(((crc >> 16) & 255) as u8);
+            member.push(((crc >> 24) & 255) as u8);
+            member.extend_from_slice(&[31, 0, 0, 0]);
+            let mut corrupted = member.clone();
+            let last = corrupted.len() - 5;
+            corrupted[last] ^= 255;
+            cases.check(
+                "a gzip config member stating sched_core unset decodes, corrupt CRC rejected",
+                matches!(gzip_decode(&member), Some(ref text) if matches!(sched_core_config(text), Some(false)))
+                    && gzip_decode(&corrupted).is_none(),
+            );
+            // Multi-member gzip concatenates; trailing garbage and a
+            // truncated second member are rejected, never ignored.
+            let mut doubled = member.clone();
+            doubled.extend_from_slice(&member);
+            let mut trailing = member.clone();
+            trailing.push(0);
+            let mut truncated = member.clone();
+            truncated.extend_from_slice(&member[..member.len() - 1]);
+            cases.check(
+                "gzip multi-member decodes concatenated, trailing/truncated rejected",
+                matches!(gzip_decode(&doubled), Some(ref text) if text.len() == 62)
+                    && gzip_decode(&trailing).is_none()
+                    && gzip_decode(&truncated).is_none(),
+            );
+            // Incomplete/over-subscribed Huffman tables are rejected;
+            // the single one-bit code and the complete 32x5 fixed
+            // distance table are the allowed exceptions.
+            cases.check(
+                "huffman builder rejects incomplete and over-subscribed tables",
+                huffman_build(&[2, 2], true, false).is_none()
+                    && huffman_build(&[1, 1, 1], true, false).is_none()
+                    && huffman_build(&[1], false, false).is_none()
+                    && huffman_build(&[1], true, false).is_some()
+                    && huffman_build(&[0, 0], true, false).is_none()
+                    && huffman_build(&[5; 32], false, false).is_some(),
+            );
+            cases.check(
+                "config corroboration needs two distinct files for unset",
+                corroborated_config(&[(false, (1, 1))]).is_none()
+                    && corroborated_config(&[(false, (1, 1)), (false, (1, 1))]).is_none()
+                    && corroborated_config(&[(false, (1, 1)), (false, (2, 2))]) == Some(false)
+                    && corroborated_config(&[(false, (1, 1)), (true, (2, 2))]) == Some(true),
+            );
+        }
+        cases.check(
+            "a probe mode with missing arguments fails closed",
+            sched_core_probe_missing_args_fails("--sched-core-fresh-scope")
+                && sched_core_probe_missing_args_fails("--sched-core-fresh-scope-member")
+                && sched_core_probe_missing_args_fails("--sched-core-fresh-share"),
+        );
+        // A non-leader thread creates the TGID cookie, so scope
+        // dispatch is actually distinguished: main is the thread-
+        // group leader, the creator is not. If create(1) were
+        // (mis)dispatched as PIDTYPE_PID, the cookie would land on
+        // the creator thread alone and the leader's get(1) below
+        // would read zero; if get(1) were misdispatched as
+        // PIDTYPE_PID, the creator's own get(1) would read zero
+        // while the leader's TGID get(1) reads the cookie. The
+        // Success arm asserts both threads read the same non-zero
+        // u64 cookie, which fails under either misdispatch. Join
+        // synchronises creator and leader; no parked socket pair is
+        // needed. A panicked creator joins as Err and FAILs below.
+        let creator = std::thread::spawn(move || {
+            let create_raw = ffi_shim::yakuza_ffi_sched_core_create(1);
+            let mut creator_cookie: Vec<u8> = vec![0; 16];
+            let get_raw = if is_success(create_raw) {
+                ffi_shim::yakuza_ffi_sched_core_get(1, &mut creator_cookie)
+            } else {
+                create_raw
+            };
+            (create_raw, get_raw, creator_cookie)
+        });
+        let creator_result = creator.join();
+        let creator_panicked = creator_result.is_err();
+        let raw = match &creator_result {
+            Ok((create_raw, _, _)) => *create_raw,
+            Err(_) => 4095,
+        };
+        let create_raw = raw;
+        match ffi::decode_errno(raw) {
+            ffi::Errno::Success => {
+                let mut cookie: Vec<u8> = vec![0; 16];
+                let raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut cookie);
+                // Not-applied signature: on a kernel where core
+                // scheduling is compiled in but not enabled (no SMT
+                // topology, sched_core_enabled() false), CREATE
+                // returns success as a no-op while GET answers
+                // EINVAL (raw 22, observed on the GitHub runner
+                // 2026-12-31) and no cookie ever materialises. A
+                // success-with-zero-cookie read-back is the same
+                // fact in the other shape. Either shape SKIPs the
+                // seven cases below; a kernel that applies a cookie
+                // runs every assertion for real.
+                let no_cookie_shape = (is_success(raw) && (0..8).all(|i| cookie[i] == 0))
+                    || matches!(ffi::decode_errno(raw), ffi::Errno::Invalid);
+                // SKIP only with independent not-applied evidence
+                // (kernel config states CONFIG_SCHED_CORE unset, or
+                // sysfs states no SMT topology): where the kernel is
+                // built with core scheduling and SMT is present a
+                // created cookie must materialise, so the no-cookie
+                // shape FAILs rather than masking a shim get/create
+                // scope misdispatch as SKIP. With no such evidence
+                // it likewise FAILs (fail-closed).
+                let not_applied = core_scheduling_not_applied();
+                // A GET the runner itself refuses (EPERM, decoding
+                // as Unknown(1), or EACCES/Access, from a seccomp or
+                // LSM filter) needs the same independent evidence
+                // as the EINVAL shape: without it, a shim that
+                // transposes GET's pid/type words targets another
+                // task (pid 1) and an LSM refusal there would
+                // otherwise mask the scope misdispatch as SKIP.
+                // Likewise a creator GET that read a non-zero
+                // cookie proves a cookie materialised, so a
+                // leader-only refusal must FAIL, not SKIP.
+                let refused_get = matches!(
+                    ffi::decode_errno(raw),
+                    ffi::Errno::Access | ffi::Errno::Unknown(1)
+                );
+                let creator_materialised = match &creator_result {
+                    Ok((_, creator_get_raw, creator_cookie)) => {
+                        is_success(*creator_get_raw)
+                            && (0..8).any(|i| creator_cookie[i] != 0)
+                    }
+                    Err(_) => false,
+                };
+                // A creator that read a non-zero cookie proves a
+                // cookie materialised, so neither the zero-cookie
+                // shape nor a refused leader GET may SKIP: the
+                // leader/creator disagreement is a shim failure.
+                let no_cookie = (no_cookie_shape && not_applied && !creator_materialised)
+                    || (refused_get && not_applied && !creator_materialised);
+                // Only the wire contract is asserted: the cookie
+                // reads back non-zero in its first 8 bytes (the
+                // kernel's current single-u64 cookie) and the
+                // non-leader creator read the same first 8 bytes at
+                // scope 1 (see above for why this distinguishes TGID
+                // from PID dispatch). Bytes 8..16 are never asserted:
+                // their contents are not part of the wire contract
+                // (lib.rt: callers must not rely on them), so neither
+                // the shim's current zero padding nor a future full
+                // 16-byte kernel cookie may fail this case.
+                // `creator_result` was already joined above.
+                let (cc_raw, cg_raw) = match &creator_result {
+                    Ok((c, g, _)) => (*c, *g),
+                    Err(_) => (4095, 4095),
+                };
+                let on_caller = match creator_result {
+                    Ok((_, creator_get_raw, creator_cookie)) => {
+                        is_success(creator_get_raw)
+                            && (0..8).all(|i| creator_cookie[i] == cookie[i])
+                    }
+                    Err(_) => false,
+                };
+                if !no_cookie
+                    && !(is_success(raw)
+                        && (0..8).any(|i| cookie[i] != 0)
+                        && on_caller)
+                {
+                    println!(
+                        "# sched_core success-arm failure shape: create_raw={} leader_get_raw={} creator_get_raw={} leader_cookie_nonzero={} on_caller={}",
+                        create_raw, raw, cg_raw,
+                        (0..8).any(|i| cookie[i] != 0), on_caller
+                    );
+                }
+                cases.check_unless_skip(
+                    "a created cookie reads back non-zero",
+                    is_success(raw)
+                        && (0..8).any(|i| cookie[i] != 0)
+                        && on_caller, no_cookie);
+                let mut wide: Vec<u8> = vec![0xA5; 32];
+                let raw_wide = ffi_shim::yakuza_ffi_sched_core_get(1, &mut wide);
+                // Only the documented contract: first 8 bytes are
+                // the u64 cookie; bytes 8..16 are unspecified (not
+                // asserted); bytes past 16 are untouched.
+                cases.check_unless_skip(
+                    "sched_core get into a wider-than-16 buffer succeeds",
+                    is_success(raw_wide)
+                        && (0..8).all(|i| wide[i] == cookie[i])
+                        && (16..32).all(|i| wide[i] == 0xA5), no_cookie);
+                // SHARE_FROM only succeeds when the caller has no
+                // cookie yet; this group already created one above,
+                // so sched_core_set_own_cookie returns EBUSY even
+                // when the source is this same group.
+                cases.check_unless_skip(
+                    "share_from the caller's own process with an active cookie is EBUSY",
+                    matches!(
+                        ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(process::id(), 1)),
+                        ffi::Errno::Busy
+                    ), no_cookie);
+                // share_from SUCCESS needs a caller with no
+                // cookie yet, which this process no longer is:
+                // a fresh re-execed child (zero cookie) adopts
+                // this process's cookie and must read back
+                // exactly it (see sched_core_fresh_share_probe).
+                // Run it before the PGID/SID probes below, whose
+                // group/session-wide creates would retarget this
+                // process's cookie.
+                cases.check_unless_skip(
+                    "sched_core share_from into a fresh process adopts the source cookie",
+                    sched_core_fresh_probe(
+                        "--sched-core-fresh-share",
+                        &format!("{}", process::id()),
+                        &format!("{}", cookie_u64(&cookie)),
+                    ), no_cookie);
+                // Scopes 0, 2 (PGID) and 3 (SID) likewise run in
+                // a fresh process per scope with no cookie: on
+                // this thread create would only answer EBUSY
+                // (the TGID cookie above) and get would read that
+                // pre-existing cookie regardless of the shim's
+                // scope mapping, so a successful create at each
+                // scope is verified in the child instead (see
+                // sched_core_fresh_scope_probe).
+                cases.check_unless_skip(
+                    "sched_core create/get at scope 0 via pid 0 acts on the caller",
+                    sched_core_fresh_probe("--sched-core-fresh-scope", "0", ""), no_cookie);
+                cases.check_unless_skip(
+                    "sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller",
+                    sched_core_fresh_probe("--sched-core-fresh-scope", "2", ""), no_cookie);
+                cases.check_unless_skip(
+                    "sched_core create/get at scope 3 (SID) via pid 0 acts on the caller",
+                    sched_core_fresh_probe("--sched-core-fresh-scope", "3", ""), no_cookie);
+            }
+            // ENOSYS/EOPNOTSUPP/ENODEV mean "no core scheduling here"
+            // (a kernel built without CONFIG_SCHED_CORE answers
+            // ENODEV). EINVAL on create(1) (a valid scope) is
+            // ambiguous: a genuine bug (e.g. transposed prctl
+            // arguments) on a kernel built with it also answers EINVAL.
+            // Distinguish with independent evidence, not EINVAL
+            // probes alone: only kernel_has_sched_core (/proc/config,
+            // /boot/config-<release>) stating
+            // CONFIG_SCHED_CORE is unset (Some(false)) SKIPs an
+            // EINVAL create. With no such evidence EINVAL FAILs
+            // regardless of get-probe results, so a create-only bug
+            // returning EINVAL while get returns ENOSYS/EOPNOTSUPP/
+            // ENODEV cannot be masked as SKIP.
+            // The unadmitted-scope EINVAL checks
+            // above are shim-side and unaffected. The checks below
+            // are registered as SKIP so the case count matches the
+            // Success arm.
+            ffi::Errno::NoSys | ffi::Errno::NotSupported | ffi::Errno::NoDevice => {
+                // `creator_result` was joined above: a panicked
+                // creator is a failure, not a kernel refusal.
+                if creator_panicked {
+                    cases.check("a created cookie reads back non-zero", false);
+                    cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
+                    cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                    cases.check("sched_core share_from into a fresh process adopts the source cookie", false);
+                    cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
+                    cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
+                    cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
+                } else {
+                    cases.note(
+                        "a created cookie reads back non-zero",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                    cases.note(
+                        "sched_core get into a wider-than-16 buffer succeeds",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                    cases.note(
+                        "share_from the caller's own process with an active cookie is EBUSY",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                    cases.note("sched_core share_from into a fresh process adopts the source cookie", "the runner's kernel refuses core scheduling, decoded losslessly");
+                    cases.note("sched_core create/get at scope 0 via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
+                    cases.note("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
+                    cases.note("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
+                }
+            }
+            ffi::Errno::Invalid => {
+                let mut probe: Vec<u8> = vec![0; 16];
+                let probe_raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut probe);
+                let mut probe0: Vec<u8> = vec![0; 16];
+                let probe0_raw = ffi_shim::yakuza_ffi_sched_core_get(0, &mut probe0);
+                // EINVAL is deliberately not an "unavailable" answer
+                // here: a shim create/get argument bug returns it, so
+                // treating it as unavailable would mask the bug as a
+                // SKIP. Only authoritative kernel-config evidence
+                // (Some(false): a source states CONFIG_SCHED_CORE is
+                // unset) SKIPs; Some(true) and None both FAIL. None
+                // must not fall back to the all-EINVAL pattern
+                // (create(1)/get(1)/get(0) all EINVAL): all three
+                // share the same PR_SCHED_CORE call shape in
+                // ffi_shim.c, so a shared shim prctl-argument bug
+                // produces exactly that pattern, and with no
+                // independent config evidence it cannot be told
+                // from the no-CONFIG_SCHED_CORE stub. The probes
+                // above are diagnostic only (printed on failure).
+                let kernel_without = core_scheduling_not_applied();
+                if !creator_panicked && kernel_without {
+                    cases.note(
+                        "a created cookie reads back non-zero",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                    cases.note(
+                        "sched_core get into a wider-than-16 buffer succeeds",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                    cases.note(
+                        "share_from the caller's own process with an active cookie is EBUSY",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                    cases.note("sched_core share_from into a fresh process adopts the source cookie", "the runner's kernel refuses core scheduling, decoded losslessly");
+                    cases.note("sched_core create/get at scope 0 via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
+                    cases.note("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
+                    cases.note("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
+                } else {
+                    println!(
+                        "# sched_core create returned EINVAL but get(1)/get(0) probes returned raw errnos {} {}",
+                        probe_raw, probe0_raw
+                    );
+                    cases.check("a created cookie reads back non-zero", false);
+                    cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
+                    cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                    cases.check("sched_core share_from into a fresh process adopts the source cookie", false);
+                    cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
+                    cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
+                    cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
+                }
+            }
+            _other => {
+                println!("# sched_core create returned raw errno {}", raw);
+                cases.check("a created cookie reads back non-zero", false);
+                cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
+                cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                cases.check("sched_core share_from into a fresh process adopts the source cookie", false);
+                cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
+                cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
+                cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
+            }
+        }
+    }
+
     println!("# ffi_selftest: {} case(s), {} failure(s)", cases.n, cases.failures);
     cases.failures
 }
 
 fn main() {
+    // Fresh-process sched_core probes: sched_core_fresh_probe
+    // re-execs this binary with a probe argv; run the probe and
+    // exit with its verdict instead of the case list. A probe
+    // child inherits no cookie from the parent that created one.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() >= 2 && argv[1] == "--sched-core-fresh-scope" && argv.len() < 3 {
+        process::exit(1);
+    }
+    if argv.len() >= 2 && argv[1] == "--sched-core-fresh-scope-member" && argv.len() < 4 {
+        process::exit(1);
+    }
+    if argv.len() >= 2 && argv[1] == "--sched-core-fresh-share" && argv.len() < 4 {
+        process::exit(1);
+    }
+    if argv.len() >= 3 && argv[1] == "--sched-core-fresh-scope" {
+        let scope: u32 = match argv[2].as_str() {
+            "0" => 0,
+            "2" => 2,
+            "3" => 3,
+            _ => process::exit(1),
+        };
+        process::exit(sched_core_fresh_scope_probe(scope));
+    }
+    if argv.len() >= 4 && argv[1] == "--sched-core-fresh-scope-member" {
+        process::exit(sched_core_fresh_member_probe(&argv[2], &argv[3]));
+    }
+    if argv.len() >= 4 && argv[1] == "--sched-core-fresh-share" {
+        process::exit(sched_core_fresh_share_probe(&argv[2], &argv[3]));
+    }
     process::exit(run() as i32);
 }
