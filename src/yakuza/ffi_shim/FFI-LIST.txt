@@ -9,6 +9,10 @@ yakuza_ffi_version              lib.rt:yakuza_ffi_version        ffi_probe step 
 yakuza_ffi_spawn                lib.rt:yakuza_ffi_spawn          ffi_selftest spawn/wait, ffi_probe step 2
 yakuza_ffi_confine_and_exec     lib.rt:yakuza_ffi_confine_and_exec ffi_selftest confine flags 0
 yakuza_ffi_wait                 lib.rt:yakuza_ffi_wait           ffi_selftest spawn/wait
+yakuza_ffi_mount                lib.rt:yakuza_ffi_mount          ffi_selftest mount operations
+yakuza_ffi_umount               lib.rt:yakuza_ffi_umount         ffi_selftest mount operations
+yakuza_ffi_setns                lib.rt:yakuza_ffi_setns          ffi_selftest namespace entry
+yakuza_ffi_netns_persist        lib.rt:yakuza_ffi_netns_persist  ffi_selftest netns persist
 yakuza_ffi_close                lib.rt:yakuza_ffi_close          ffi_selftest, ffi_probe
 yakuza_ffi_pidfd_signal         lib.rt:yakuza_ffi_pidfd_signal   ffi_selftest signal by pidfd
 yakuza_ffi_mmap_anon            lib.rt:yakuza_ffi_mmap_anon      ffi_selftest mmap, ffi_probe
