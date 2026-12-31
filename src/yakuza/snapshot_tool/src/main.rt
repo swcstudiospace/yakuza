@@ -21,10 +21,10 @@
 
 #![dialect(Rust)]
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs, process};
@@ -181,7 +181,10 @@ fn read_regular_bounded(path: &Path, max: u64) -> Run<Vec<u8>> {
             // Classified here, at the open that failed, not by a second
             // stat by the caller (F-110): a missing file is a refusal
             // (exit 1), not a could-not-check I/O error (exit 2).
-            Fail::Refused(format!("{} does not exist; not a regular file", path.display()))
+            Fail::Refused(format!(
+                "{} does not exist; not a regular file",
+                path.display()
+            ))
         } else {
             io_fail(error)
         }
@@ -238,9 +241,7 @@ fn resolved_path(path: &Path) -> Run<PathBuf> {
                 // the kernel would pop its target's parent instead (F-72).
                 // Refuse rather than let disjointness checks disagree with
                 // the later pinned opens.
-                if current != PathBuf::from("/")
-                    && fs::symlink_metadata(&current).is_err()
-                {
+                if current != PathBuf::from("/") && fs::symlink_metadata(&current).is_err() {
                     return refused(format!(
                         "{} contains .. after a component that does not exist; cannot resolve it safely",
                         path.display()
@@ -352,11 +353,7 @@ fn ensure_dir_path(path: &Path) -> Run<()> {
 /// them at apply time); anything below the first missing one is missing.
 fn check_dir_chain(base: &Path, dir: &Path) -> Run<()> {
     let Ok(rel) = dir.strip_prefix(base) else {
-        return refused(format!(
-            "{} is not under {}",
-            dir.display(),
-            base.display()
-        ));
+        return refused(format!("{} is not under {}", dir.display(), base.display()));
     };
     // Pinned walk: each component is opened relative to the previous
     // directory fd (via /proc/self/fd), so a swap in the tree's path
@@ -391,11 +388,7 @@ fn ensure_dir_chain(base: &Path, dir: &Path) -> Run<()> {
 fn ensure_dir_chain_tracked(base: &Path, dir: &Path, created: &mut Vec<PathBuf>) -> Run<()> {
     check_real_dir(base)?;
     let Ok(rel) = dir.strip_prefix(base) else {
-        return refused(format!(
-            "{} is not under {}",
-            dir.display(),
-            base.display()
-        ));
+        return refused(format!("{} is not under {}", dir.display(), base.display()));
     };
     // Pinned creation: each component is opened (or created) relative
     // to the previous directory fd, never by the tree's path name, so
@@ -449,19 +442,31 @@ fn prune_created_dirs(created: &[PathBuf], restored_files: &HashSet<PathBuf>) ->
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                     match fs::read_dir(dir) {
                         Ok(mut entries) if entries.next().is_none() => {
-                            failures.push(format!("created directory {} was not removed: {error}", dir.display()));
+                            failures.push(format!(
+                                "created directory {} was not removed: {error}",
+                                dir.display()
+                            ));
                         }
                         Ok(_) => {}
-                        Err(read_error) => failures.push(format!("created directory {} was not removed: {read_error}", dir.display())),
+                        Err(read_error) => failures.push(format!(
+                            "created directory {} was not removed: {read_error}",
+                            dir.display()
+                        )),
                     }
                 }
                 Ok(metadata)
                     if metadata.is_file()
                         && !metadata.file_type().is_symlink()
                         && restored_files.contains(dir) => {}
-                Ok(_) => failures.push(format!("{} left behind by pruning is not a real directory", dir.display())),
+                Ok(_) => failures.push(format!(
+                    "{} left behind by pruning is not a real directory",
+                    dir.display()
+                )),
                 Err(metadata_error) if metadata_error.kind() == ErrorKind::NotFound => {}
-                Err(metadata_error) => failures.push(format!("created directory {} was not removed: {metadata_error}", dir.display())),
+                Err(metadata_error) => failures.push(format!(
+                    "created directory {} was not removed: {metadata_error}",
+                    dir.display()
+                )),
             },
         }
     }
@@ -505,7 +510,10 @@ fn open_child(parent: &fs::File, name: &std::ffi::OsStr) -> io::Result<fs::File>
 /// Every parent component is opened relative to the fd before it.
 fn pinned_parent(tree: &Path, rel: &str) -> Result<(fs::File, String), String> {
     let parts: Vec<&str> = rel.split('/').collect();
-    if parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..") {
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
         return Err(format!("{rel} has a component that may not be traversed"));
     }
     let Some(base_name) = parts.last() else {
@@ -568,14 +576,22 @@ fn read_pinned_file(parent: &fs::File, name: &std::ffi::OsStr, max: u64) -> Run<
         return refused(format!("{} is not a regular file", path.display()));
     }
     if metadata.len() > max {
-        return refused(format!("{} exceeds the {}-byte size bound", path.display(), max));
+        return refused(format!(
+            "{} exceeds the {}-byte size bound",
+            path.display(),
+            max
+        ));
     }
     let mut bytes = Vec::new();
     file.take(max.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(io_fail)?;
     if bytes.len() as u64 > max {
-        return refused(format!("{} exceeds the {}-byte size bound", path.display(), max));
+        return refused(format!(
+            "{} exceeds the {}-byte size bound",
+            path.display(),
+            max
+        ));
     }
     Ok(bytes)
 }
@@ -604,9 +620,14 @@ fn collect_pinned(
         };
         let kind = entry.file_type().map_err(|e| e.to_string())?;
         if kind.is_symlink() || !kind.is_dir() {
-            return Err(format!("{}/{} is not a real directory", real.display(), name));
+            return Err(format!(
+                "{}/{} is not a real directory",
+                real.display(),
+                name
+            ));
         }
-        let child = open_child(dir, &name_os).map_err(|e| format!("{}: {e}", real.join(name).display()))?;
+        let child =
+            open_child(dir, &name_os).map_err(|e| format!("{}: {e}", real.join(name).display()))?;
         collect_pinned(&child, &real.join(name), out, depth + 1)?;
         out.push(real.join(name));
     }
@@ -632,7 +653,10 @@ fn check_target(path: &Path, allow_missing: bool) -> Run<()> {
             if allow_missing {
                 Ok(())
             } else {
-                refused(format!("{} vanished before it could be removed", path.display()))
+                refused(format!(
+                    "{} vanished before it could be removed",
+                    path.display()
+                ))
             }
         }
         Err(error) => Err(io_fail(error)),
@@ -652,7 +676,11 @@ fn revalidate_target(tree: &Path, target: &Path, allow_missing: bool) -> Run<()>
     // stat the target under the final pinned parent fd, so a swap in
     // the path namespace cannot be followed by the check itself.
     let Ok(rel) = target.strip_prefix(tree) else {
-        return refused(format!("{} is not under {}", target.display(), tree.display()));
+        return refused(format!(
+            "{} is not under {}",
+            target.display(),
+            tree.display()
+        ));
     };
     let parts: Vec<_> = rel.components().collect();
     let Some(last) = parts.last() else {
@@ -666,7 +694,10 @@ fn revalidate_target(tree: &Path, target: &Path, allow_missing: bool) -> Run<()>
                 return if allow_missing {
                     Ok(())
                 } else {
-                    refused(format!("{} vanished before it could be removed", target.display()))
+                    refused(format!(
+                        "{} vanished before it could be removed",
+                        target.display()
+                    ))
                 };
             }
             Err(error) if error.raw_os_error() == Some(20) || error.raw_os_error() == Some(40) => {
@@ -690,7 +721,10 @@ fn revalidate_target(tree: &Path, target: &Path, allow_missing: bool) -> Run<()>
             if allow_missing {
                 Ok(())
             } else {
-                refused(format!("{} vanished before it could be removed", target.display()))
+                refused(format!(
+                    "{} vanished before it could be removed",
+                    target.display()
+                ))
             }
         }
         Err(error) => Err(io_fail(error)),
@@ -726,7 +760,11 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_set: &HashSet<String>)
     let mut current = tree.to_path_buf();
     let parts: Vec<&str> = rel.split('/').collect();
     for part in &parts[..parts.len().saturating_sub(1)] {
-        prefix = if prefix.is_empty() { part.to_string() } else { format!("{prefix}/{part}") };
+        prefix = if prefix.is_empty() {
+            part.to_string()
+        } else {
+            format!("{prefix}/{part}")
+        };
         current.push(part);
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
@@ -750,8 +788,7 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_set: &HashSet<String>)
                 }
             }
             Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    || error.raw_os_error() == Some(20) =>
+                if error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(20) =>
             {
                 continue;
             }
@@ -770,10 +807,16 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_set: &HashSet<String>)
                 Ok(())
             } else if metadata.is_dir() {
                 let files = tree_files(&target)?;
-                if files.iter().all(|(child, _)| remove_set.contains(&format!("{rel}/{child}"))) {
+                if files
+                    .iter()
+                    .all(|(child, _)| remove_set.contains(&format!("{rel}/{child}")))
+                {
                     Ok(())
                 } else {
-                    refused(format!("{} is a directory holding files that stay", target.display()))
+                    refused(format!(
+                        "{} is a directory holding files that stay",
+                        target.display()
+                    ))
                 }
             } else {
                 refused(format!("{} is not a regular file", target.display()))
@@ -781,7 +824,9 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_set: &HashSet<String>)
         }
         // NotFound: absent. ENOTDIR (20): a removed blocking file stands
         // where a parent must be created; the target cannot exist yet.
-        Err(error) if error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(20) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(20) => {
+            Ok(())
+        }
         Err(error) => Err(io_fail(error)),
     }
 }
@@ -809,7 +854,11 @@ fn collect_empty_dirs(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
 /// recording each directory actually removed in `removed_dirs` (in
 /// removal order) so undo can recreate exactly the prior empty dirs,
 /// including after a mid-way failure.
-fn remove_empty_dir_tree(tree: &Path, rel: &str, removed_dirs: &mut Vec<PathBuf>) -> Result<(), String> {
+fn remove_empty_dir_tree(
+    tree: &Path,
+    rel: &str,
+    removed_dirs: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     // Pinned: collect and remove beneath directory fds opened
     // component-wise from the tree root, deepest first.
     let (parent, base_name) = pinned_parent(tree, rel)?;
@@ -860,7 +909,10 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
     // sit at a predictable path in a shared directory. A tree with no
     // parent/file name (e.g. `/`) is refused instead.
     let (Some(parent), Some(name)) = (tree.parent(), tree.file_name()) else {
-        return Err(format!("staging beside {}: tree has no parent directory", tree.display()));
+        return Err(format!(
+            "staging beside {}: tree has no parent directory",
+            tree.display()
+        ));
     };
     if !parent.as_os_str().is_empty() {
         check_real_dir(parent).map_err(fail_text)?;
@@ -910,7 +962,10 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
                     if mode & 0o077 != 0 {
                         drop(dir_file);
                         let _ = fs::remove_dir(&dir);
-                        return Err(format!("staging beside {}: cannot restrict permissions to 0700", tree.display()));
+                        return Err(format!(
+                            "staging beside {}: cannot restrict permissions to 0700",
+                            tree.display()
+                        ));
                     }
                 }
                 return Ok(StagingArea { dir });
@@ -919,7 +974,10 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
             Err(error) => return Err(format!("staging beside {}: {error}", tree.display())),
         }
     }
-    Err(format!("staging beside {}: no free staging directory", tree.display()))
+    Err(format!(
+        "staging beside {}: no free staging directory",
+        tree.display()
+    ))
 }
 
 /// Applies an existing regular target's permission bits to the staged
@@ -991,7 +1049,10 @@ fn write_new(path: &Path, bytes: &[u8]) -> Run<()> {
             .map_err(io_fail)?;
         let mode = file.metadata().map_err(io_fail)?.permissions().mode();
         if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
-            return error(format!("{}: cannot restrict permissions to 0600", path.display()));
+            return error(format!(
+                "{}: cannot restrict permissions to 0600",
+                path.display()
+            ));
         }
     }
     file.write_all(bytes).map_err(io_fail)?;
@@ -1062,7 +1123,15 @@ fn name_ok(name: &str) -> bool {
 /// Collects the regular files under `dir` into `out`, with paths relative to the walk's
 /// root. A symlink or a non-regular, non-directory entry anywhere in the tree is a
 /// refusal, never followed and never skipped.
-fn walk(dir: &fs::File, real: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>, total: &mut u64, count: &mut u64, depth: usize) -> Run<()> {
+fn walk(
+    dir: &fs::File,
+    real: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, Vec<u8>)>,
+    total: &mut u64,
+    count: &mut u64,
+    depth: usize,
+) -> Run<()> {
     // Pinned walk: entries are read from the directory fd and every
     // recursion/read opens its child beneath that fd, so a dir swapped
     // for a symlink in the path namespace is never followed.
@@ -1089,7 +1158,9 @@ fn walk(dir: &fs::File, real: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8
         if kind.is_dir() {
             let child = match open_child(dir, &entry.file_name()) {
                 Ok(child) => child,
-                Err(error) if error.raw_os_error() == Some(20) || error.raw_os_error() == Some(40) => {
+                Err(error)
+                    if error.raw_os_error() == Some(20) || error.raw_os_error() == Some(40) =>
+                {
                     return refused(format!("{rel} is not a real directory"));
                 }
                 Err(error) => return Err(io_fail(error)),
@@ -1146,16 +1217,22 @@ fn tree_files(root: &Path) -> Run<Vec<(String, Vec<u8>)>> {
 /// Builds the recorded list for a walked tree: items sorted by path digest, as the
 /// core's decision functions require. Two paths with one digest are a refusal.
 fn recorded(files: Vec<(String, Vec<u8>)>) -> Run<Vec<Recorded>> {
-    let mut out: Vec<Recorded> = files
-        .into_iter()
-        .map(|(rel, bytes)| {
-            let mut item = [0u8; snapshot::ITEM];
-            item[0..32].copy_from_slice(&snapshot::digest(rel.as_bytes()));
-            item[32..64].copy_from_slice(&snapshot::digest(&bytes));
-            item[64..72].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
-            Recorded { rel, bytes, item }
-        })
-        .collect();
+    let mut out: Vec<Recorded> = Vec::with_capacity(files.len());
+    for (rel, bytes) in files {
+        // The core's digest refuses an input over its byte bound (unit
+        // 12-02 as landed): a refusal here, never a truncated digest.
+        let Some(path_digest) = snapshot::digest(rel.as_bytes()) else {
+            return refused(format!("the path {rel} exceeds the digest bound"));
+        };
+        let Some(content_digest) = snapshot::digest(&bytes) else {
+            return refused(format!("{rel} exceeds the digest bound"));
+        };
+        let mut item = [0u8; snapshot::ITEM];
+        item[0..32].copy_from_slice(&path_digest);
+        item[32..64].copy_from_slice(&content_digest);
+        item[64..72].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+        out.push(Recorded { rel, bytes, item });
+    }
     out.sort_by(|a, b| a.item[0..32].cmp(&b.item[0..32]));
     for pair in out.windows(2) {
         if pair[0].path_digest() == pair[1].path_digest() {
@@ -1177,7 +1254,9 @@ fn items(records: &[Recorded]) -> Vec<u8> {
 /// The manifest for a recorded list bound to `at`: header and chained entries.
 fn manifest(at: &ledger::Checkpoint, records: &[Recorded]) -> Run<Vec<u8>> {
     let header = snapshot::header(at, records.len() as u64);
-    let mut root = snapshot::begin(&header);
+    let Some(mut root) = snapshot::begin(&header) else {
+        return error("the header's digest cannot be taken");
+    };
     let mut out = Vec::with_capacity(snapshot::HEADER + records.len() * snapshot::ENTRY);
     out.extend_from_slice(&header);
     for record in records {
@@ -1211,7 +1290,10 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
     // (exit 1), not a could-not-check I/O error (F-71).
     match fs::symlink_metadata(store) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return refused(format!("{} holds no snapshot manifest; not a snapshot store", store.display()));
+            return refused(format!(
+                "{} holds no snapshot manifest; not a snapshot store",
+                store.display()
+            ));
         }
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             return refused(format!("{} is not a real directory", store.display()));
@@ -1314,9 +1396,7 @@ fn acquire_capture_lock(store: &Path) -> Run<SegmentLock> {
     }
     match file.try_lock() {
         Ok(()) => Ok(SegmentLock { file }),
-        Err(fs::TryLockError::WouldBlock) => {
-            refused("another capture holds the store lock".into())
-        }
+        Err(fs::TryLockError::WouldBlock) => refused("another capture holds the store lock".into()),
         Err(fs::TryLockError::Other(error)) => Err(io_fail(error)),
     }
 }
@@ -1489,16 +1569,30 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 return refused("the segment does not replay; nothing was restored".into());
             };
             let Some(record) = ledger::write(&end, ROLLBACK_METHOD, ROLLBACK_VERDICT) else {
-                return refused("the segment has no room for another record; nothing was restored".into());
+                return refused(
+                    "the segment has no room for another record; nothing was restored".into(),
+                );
             };
-            Ok(SegmentAppend { file: Some(file), end, end_len: bytes.len() as u64, record })
+            Ok(SegmentAppend {
+                file: Some(file),
+                end,
+                end_len: bytes.len() as u64,
+                record,
+            })
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let end = ledger::start();
             let Some(record) = ledger::write(&end, ROLLBACK_METHOD, ROLLBACK_VERDICT) else {
-                return refused("the segment has no room for another record; nothing was restored".into());
+                return refused(
+                    "the segment has no room for another record; nothing was restored".into(),
+                );
             };
-            Ok(SegmentAppend { file: None, end, end_len: 0, record })
+            Ok(SegmentAppend {
+                file: None,
+                end,
+                end_len: 0,
+                record,
+            })
         }
         Err(error) => Err(io_fail(error)),
     }
@@ -1525,7 +1619,11 @@ fn tail_is_record_prefix(file: &mut fs::File, end_len: u64, record: &[u8]) -> bo
         return false;
     }
     let mut tail = Vec::new();
-    if (&*file).take(tail_len as u64).read_to_end(&mut tail).is_err() {
+    if (&*file)
+        .take(tail_len as u64)
+        .read_to_end(&mut tail)
+        .is_err()
+    {
         return false;
     }
     tail.len() == tail_len && tail.as_slice() == &record[..tail_len]
@@ -1548,7 +1646,11 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
             .custom_flags(O_NOFOLLOW | O_NONBLOCK)
             .open(segment)
             .map_err(|error| format!("appending the rollback record: {error}"))?;
-        if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+        if !file
+            .metadata()
+            .map_err(|error| error.to_string())?
+            .is_file()
+        {
             return Err(format!("{} is not a regular file", segment.display()));
         }
         owned = Some(file);
@@ -1570,11 +1672,15 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         || named.dev() != pinned.dev()
         || named.ino() != pinned.ino()
     {
-        return Err("the segment changed since it was preflighted; the record was not appended".into());
+        return Err(
+            "the segment changed since it was preflighted; the record was not appended".into(),
+        );
     }
     let current_len = pinned.len();
     if current_len != sapp.end_len {
-        return Err("the segment changed since it was preflighted; the record was not appended".into());
+        return Err(
+            "the segment changed since it was preflighted; the record was not appended".into(),
+        );
     }
     if let Err(error) = file.write_all(&sapp.record) {
         // `write_all` may have written partially before failing; put the
@@ -1600,20 +1706,25 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         return Err(format!("appending the rollback record: {error}"));
     }
     let verified = (|| -> Result<(), String> {
-        file.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| error.to_string())?;
         let mut bytes = Vec::new();
         (&*file)
             .take(TOTAL_BOUND.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
         let Some(end) = ledger::replay(ledger::start(), &bytes) else {
-            return Err("the appended record does not verify; the segment changed concurrently".into());
+            return Err(
+                "the appended record does not verify; the segment changed concurrently".into(),
+            );
         };
         if end.count != sapp.end.count.saturating_add(1)
             || bytes.len() < ledger::RECORD
             || &bytes[bytes.len() - ledger::RECORD..] != sapp.record[..]
         {
-            return Err("the appended record does not verify; the segment changed concurrently".into());
+            return Err(
+                "the appended record does not verify; the segment changed concurrently".into(),
+            );
         }
         Ok(())
     })();
@@ -1678,12 +1789,16 @@ fn undo_applied(
                 let target = tree.join(rel);
                 match revalidate_target(tree, &target, true) {
                     Ok(()) => match fs::symlink_metadata(&target) {
-                        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                        Ok(metadata)
+                            if metadata.is_file() && !metadata.file_type().is_symlink() =>
+                        {
                             if let Err(error) = remove_file_pinned(tree, rel, true) {
                                 failures.push(format!("undoing {rel}: {error}"));
                             }
                         }
-                        Ok(_) => failures.push(format!("undoing {rel}: target is not a regular file; left in place")),
+                        Ok(_) => failures.push(format!(
+                            "undoing {rel}: target is not a regular file; left in place"
+                        )),
                         Err(error) if error.kind() == ErrorKind::NotFound => {}
                         Err(error) => failures.push(format!("undoing {rel}: {error}")),
                     },
@@ -1813,14 +1928,18 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         let on_disk = match pinned_parent(store, &format!("files/{}", record.rel))
             .map_err(Fail::Refused)
             .and_then(|(parent, name)| {
-                read_pinned_file(&parent, std::ffi::OsStr::new(&name), record.bytes.len() as u64)
+                read_pinned_file(
+                    &parent,
+                    std::ffi::OsStr::new(&name),
+                    record.bytes.len() as u64,
+                )
             }) {
             Ok(bytes) => bytes,
             Err(fail) => return outcome_of(fail),
         };
         let mut want = [0u8; 32];
         want.copy_from_slice(&record.item[32..64]);
-        if on_disk != record.bytes || snapshot::digest(&on_disk) != want {
+        if on_disk != record.bytes || snapshot::digest(&on_disk) != Some(want) {
             return Outcome::Refused(format!(
                 "the mirror file {} no longer matches the manifest; nothing was restored",
                 record.rel
@@ -1832,7 +1951,10 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     // over each rel's (depth-bounded) ancestor prefixes, not by scanning
     // every restore per remove.
     let remove_set: HashSet<String> = removes.iter().map(|&i| current[i].rel.clone()).collect();
-    let restore_set: HashSet<&str> = restores.iter().map(|&i| loaded.records[i].rel.as_str()).collect();
+    let restore_set: HashSet<&str> = restores
+        .iter()
+        .map(|&i| loaded.records[i].rel.as_str())
+        .collect();
     let restore_ancestors: HashSet<String> = restores
         .iter()
         .flat_map(|&i| {
@@ -1894,8 +2016,17 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             // Undo below re-prunes and reports any left behind (F-113).
             let _ = prune_created_dirs(&created_dirs, &HashSet::new());
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-                Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
-                Err(undo) => Outcome::NotRecorded(format!("{message}; partially restored (removed: {}); undo failed: {undo}", removed.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>().join(", "))),
+                Ok(()) => Outcome::Error(format!(
+                    "{message}; earlier changes were rolled back, the tree is as it was"
+                )),
+                Err(undo) => Outcome::NotRecorded(format!(
+                    "{message}; partially restored (removed: {}); undo failed: {undo}",
+                    removed
+                        .iter()
+                        .map(|(r, _)| r.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
             };
         }
         removed.push((record.rel.clone(), record.bytes.clone()));
@@ -1905,11 +2036,15 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     for &index in &restores {
         let record = &loaded.records[index];
         let target = tree.join(&record.rel);
-        let is_dir = fs::symlink_metadata(&target).map(|m| m.is_dir() && !m.file_type().is_symlink()).unwrap_or(false);
+        let is_dir = fs::symlink_metadata(&target)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
         if is_dir {
             if let Err(message) = remove_empty_dir_tree(tree, &record.rel, &mut removed_dirs) {
                 return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-                    Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
+                    Ok(()) => Outcome::Error(format!(
+                        "{message}; earlier changes were rolled back, the tree is as it was"
+                    )),
                     Err(undo) => Outcome::NotRecorded(format!("{message}; undo failed: {undo}")),
                 };
             }
@@ -1936,19 +2071,26 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
                 return Outcome::Error(if prune_failures.is_empty() {
                     message
                 } else {
-                    format!("{message}; created directories were not pruned: {}", prune_failures.join("; "))
+                    format!(
+                        "{message}; created directories were not pruned: {}",
+                        prune_failures.join("; ")
+                    )
                 });
             }
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-                Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
+                Ok(()) => Outcome::Error(format!(
+                    "{message}; earlier changes were rolled back, the tree is as it was"
+                )),
                 Err(undo) => Outcome::NotRecorded(format!("{message}; undo failed: {undo}")),
             };
         }
     }
     // Prior bytes by rel, indexed once (F-132): the apply loop looks up
     // each restore's prior here instead of scanning `current` per restore.
-    let current_by_rel: HashMap<&str, &[u8]> =
-        current.iter().map(|entry| (entry.rel.as_str(), entry.bytes.as_slice())).collect();
+    let current_by_rel: HashMap<&str, &[u8]> = current
+        .iter()
+        .map(|entry| (entry.rel.as_str(), entry.bytes.as_slice()))
+        .collect();
     // Apply: re-validate each target immediately before its rename/remove.
     // A failure undoes the applies so far; if the undo itself fails the
     // partial application is reported explicitly on stdout.
@@ -1966,14 +2108,22 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
                 let _ = fs::remove_file(path);
             }
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-                Ok(()) => Outcome::Error(format!("{message}; earlier restores were rolled back, the tree is as it was")),
+                Ok(()) => Outcome::Error(format!(
+                    "{message}; earlier restores were rolled back, the tree is as it was"
+                )),
                 Err(undo) => Outcome::NotRecorded(format!(
                     "{message}; partially restored (applied: {}); undo failed: {undo}",
-                    applied.iter().map(|(rel, _)| rel.as_str()).collect::<Vec<_>>().join(", ")
+                    applied
+                        .iter()
+                        .map(|(rel, _)| rel.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
             };
         }
-        let prior = current_by_rel.get(record.rel.as_str()).map(|bytes| (*bytes).to_vec());
+        let prior = current_by_rel
+            .get(record.rel.as_str())
+            .map(|bytes| (*bytes).to_vec());
         applied.push((record.rel.clone(), prior));
     }
     // Already-removed / already-applied rels, indexed once (F-132) and
@@ -1995,10 +2145,16 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             .and_then(|()| remove_file_pinned(tree, &record.rel, false));
         if let Err(message) = failure {
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-                Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
+                Ok(()) => Outcome::Error(format!(
+                    "{message}; earlier changes were rolled back, the tree is as it was"
+                )),
                 Err(undo) => Outcome::NotRecorded(format!(
                     "{message}; partially restored (removed: {}); undo failed: {undo}",
-                    removed.iter().map(|(rel, _)| rel.as_str()).collect::<Vec<_>>().join(", ")
+                    removed
+                        .iter()
+                        .map(|(rel, _)| rel.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
             };
         }
@@ -2031,8 +2187,10 @@ fn main() {
     // `args_os`, not `args`: a non-UTF8 argument is a usage error (2),
     // never a panic from `env::args`.
     let os_arguments: Vec<_> = env::args_os().collect();
-    let Some(arguments): Option<Vec<String>> =
-        os_arguments.iter().map(|arg| arg.to_str().map(str::to_string)).collect()
+    let Some(arguments): Option<Vec<String>> = os_arguments
+        .iter()
+        .map(|arg| arg.to_str().map(str::to_string))
+        .collect()
     else {
         eprintln!("usage: snapshot_tool capture <tree> <store> <count> <head> | verify <store> <count> <head> | rollback <tree> <store> <count> <head> <segment-file>");
         process::exit(2);
@@ -2180,11 +2338,11 @@ mod tests {
                 "210fae46b12afab416ca164b0a4903ac47a4a0d49f850a93123da4548ce66725",
             ),
         ] {
-            assert_eq!(hex(&snapshot::digest(input)), expected);
+            assert_eq!(hex(&snapshot::digest(input).unwrap()), expected);
         }
         let million = vec![b'a'; 1_000_000];
         assert_eq!(
-            hex(&snapshot::digest(&million)),
+            hex(&snapshot::digest(&million).unwrap()),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
     }
@@ -2339,10 +2497,7 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         symlink(&outside, store.join("files")).unwrap();
         let (_, at) = segment();
-        assert!(matches!(
-            capture(&tree, &store, &at),
-            Err(Fail::Refused(_))
-        ));
+        assert!(matches!(capture(&tree, &store, &at), Err(Fail::Refused(_))));
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
@@ -2357,10 +2512,7 @@ mod tests {
         let store = area.0.join("store");
         symlink(&outside, &store).unwrap();
         let (_, at) = segment();
-        assert!(matches!(
-            capture(&tree, &store, &at),
-            Err(Fail::Refused(_))
-        ));
+        assert!(matches!(capture(&tree, &store, &at), Err(Fail::Refused(_))));
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
@@ -2399,7 +2551,11 @@ mod tests {
     }
 
     #[test]
-    fn rollback_to_an_empty_snapshot_removes_everything() {
+    fn an_empty_snapshot_is_refused_and_removes_nothing() {
+        // Plan §4 item 10 as amended at unit 12-02's landing: a zero-entry
+        // manifest never holds in the core, so a rollback to an empty
+        // capture is a refusal and no file is removed — an empty item
+        // list must never authorise removing every current file.
         let area = Scratch::new("empty");
         let tree = area.0.join("tree");
         fs::create_dir(&tree).unwrap();
@@ -2408,12 +2564,14 @@ mod tests {
         capture(&tree, &store, &at).unwrap();
         area.write("tree/later.txt", b"later\n");
         area.write("tree/nested/more.txt", b"more\n");
+        let before = tree_state(&tree);
+        assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
         let segment_path = area.write("segment", &segment().0);
         assert!(matches!(
             rollback(&tree, &store, &at, &segment_path),
-            Outcome::Recorded(2)
+            Outcome::Refused(_)
         ));
-        assert!(tree_state(&tree).is_empty());
+        assert_eq!(tree_state(&tree), before);
     }
 
     #[test]
@@ -2429,7 +2587,10 @@ mod tests {
         area.write("tree/x", b"changed ex\n");
         area.write("tree/x.snapshot-staged", b"changed staged\n");
         let segment_path = area.write("segment", &segment().0);
-        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(2)));
+        assert!(matches!(
+            rollback(&tree, &store, &at, &segment_path),
+            Outcome::Recorded(2)
+        ));
         assert_eq!(area.read("tree/x"), b"ex\n");
         assert_eq!(area.read("tree/x.snapshot-staged"), b"staged\n");
     }
@@ -2479,7 +2640,10 @@ mod tests {
         let (area, tree, store, at) = captured("overlap");
         let before = tree_state(&tree);
         let inside = tree.join("segment");
-        assert!(matches!(rollback(&tree, &store, &at, &inside), Outcome::Refused(_)));
+        assert!(matches!(
+            rollback(&tree, &store, &at, &inside),
+            Outcome::Refused(_)
+        ));
         assert!(!inside.exists());
         assert_eq!(tree_state(&tree), before);
         assert!(matches!(
@@ -2496,14 +2660,23 @@ mod tests {
         let stale = PathBuf::from(format!("{}.snapshot-lock", segment_path.display()));
         fs::write(&stale, b"stale\n").unwrap();
         area.write("tree/top.txt", b"changed\n");
-        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(2)));
+        assert!(matches!(
+            rollback(&tree, &store, &at, &segment_path),
+            Outcome::Recorded(2)
+        ));
         // While the lock is held, a second rollback is refused; after
         // release (as on process death) it proceeds again.
         let held = acquire_segment_lock(&segment_path).unwrap();
         area.write("tree/top.txt", b"changed again\n");
-        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Refused(_)));
+        assert!(matches!(
+            rollback(&tree, &store, &at, &segment_path),
+            Outcome::Refused(_)
+        ));
         drop(held);
-        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(3)));
+        assert!(matches!(
+            rollback(&tree, &store, &at, &segment_path),
+            Outcome::Recorded(3)
+        ));
     }
 
     #[test]
@@ -2513,7 +2686,10 @@ mod tests {
         area.write("tree/top.txt", b"changed\n");
         let segment_path = area.0.join("segment");
         assert!(!segment_path.exists());
-        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(0)));
+        assert!(matches!(
+            rollback(&tree, &store, &at, &segment_path),
+            Outcome::Recorded(0)
+        ));
         assert_eq!(tree_state(&tree), before);
         let bytes = fs::read(&segment_path).unwrap();
         let end = ledger::replay(ledger::start(), &bytes).unwrap();
@@ -2532,7 +2708,10 @@ mod tests {
         let lock_path = PathBuf::from(format!("{}.snapshot-lock", segment_path.display()));
         symlink(&victim, &lock_path).unwrap();
         area.write("tree/top.txt", b"changed\n");
-        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Refused(_)));
+        assert!(matches!(
+            rollback(&tree, &store, &at, &segment_path),
+            Outcome::Refused(_)
+        ));
         assert_eq!(area.read("tree/top.txt"), b"changed\n");
         assert_eq!(tree_state(&tree).len(), before.len());
         assert_eq!(fs::read(&victim).unwrap(), b"victim\n");
@@ -2563,7 +2742,10 @@ mod tests {
         let store = area.0.join("store");
         fs::create_dir(&store).unwrap();
         assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
-        assert!(matches!(load(&area.0.join("absent"), &at), Err(Fail::Refused(_))));
+        assert!(matches!(
+            load(&area.0.join("absent"), &at),
+            Err(Fail::Refused(_))
+        ));
     }
 
     #[test]
@@ -2580,14 +2762,26 @@ mod tests {
         let ours = ledger::write(&end_at, ROLLBACK_METHOD, ROLLBACK_VERDICT).unwrap();
         let other = ledger::write(&end_at, 3, 1).unwrap();
         let open = |path: &Path| {
-            fs::OpenOptions::new().read(true).append(true).open(path).unwrap()
+            fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(path)
+                .unwrap()
         };
         let mut partial_bytes = base.clone();
         partial_bytes.extend_from_slice(&ours[..10]);
         let partial_path = area.write("partial", &partial_bytes);
-        assert!(tail_is_record_prefix(&mut open(&partial_path), base.len() as u64, &ours));
+        assert!(tail_is_record_prefix(
+            &mut open(&partial_path),
+            base.len() as u64,
+            &ours
+        ));
         let empty_path = area.write("empty", &base);
-        assert!(tail_is_record_prefix(&mut open(&empty_path), base.len() as u64, &ours));
+        assert!(tail_is_record_prefix(
+            &mut open(&empty_path),
+            base.len() as u64,
+            &ours
+        ));
         let mut concurrent_bytes = base.clone();
         concurrent_bytes.extend_from_slice(&other);
         let concurrent_path = area.write("concurrent", &concurrent_bytes);
@@ -2602,7 +2796,10 @@ mod tests {
         let area = Scratch::new("write-new-mode");
         let path = area.0.join("file");
         write_new(&path, b"x\n").unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(matches!(write_new(&path, b"y\n"), Err(Fail::Refused(_))));
     }
 
@@ -2718,8 +2915,14 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
         area.write("tree/top.txt", b"changed\n");
         let segment_path = area.write("segment", &segment().0);
-        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(2)));
-        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(matches!(
+            rollback(&tree, &store, &at, &segment_path),
+            Outcome::Recorded(2)
+        ));
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 
     #[test]
@@ -2730,8 +2933,14 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o4755)).unwrap();
         area.write("tree/top.txt", b"changed\n");
         let segment_path = area.write("segment", &segment().0);
-        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(2)));
-        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o755);
+        assert!(matches!(
+            rollback(&tree, &store, &at, &segment_path),
+            Outcome::Recorded(2)
+        ));
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
     }
 
     #[test]
@@ -2744,7 +2953,10 @@ mod tests {
         let swapped = tree.join("created");
         symlink(&victim, &swapped).unwrap();
         assert!(undo_applied(&tree, &[], &[], &[], &[swapped.clone()]).is_err());
-        assert!(fs::symlink_metadata(&swapped).unwrap().file_type().is_symlink());
+        assert!(fs::symlink_metadata(&swapped)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]
@@ -2772,8 +2984,14 @@ mod tests {
     #[test]
     fn a_lock_path_beside_ignores_a_trailing_separator() {
         // F-131: 'newstore/' must lock beside the store, not inside it.
-        assert_eq!(beside_lock_path(Path::new("newstore/")), PathBuf::from("newstore.snapshot-lock"));
-        assert_eq!(beside_lock_path(Path::new("/a/store/")), PathBuf::from("/a/store.snapshot-lock"));
+        assert_eq!(
+            beside_lock_path(Path::new("newstore/")),
+            PathBuf::from("newstore.snapshot-lock")
+        );
+        assert_eq!(
+            beside_lock_path(Path::new("/a/store/")),
+            PathBuf::from("/a/store.snapshot-lock")
+        );
         let area = Scratch::new("lock-trailing-slash");
         let store_arg = format!("{}/", area.0.join("store").display());
         let held = acquire_capture_lock(Path::new(&store_arg)).unwrap();

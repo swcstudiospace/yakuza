@@ -232,19 +232,27 @@ In order, and each step refuses the whole rollback on failure:
 
 1. **Verify** the snapshot exactly as §3.2. Nothing in `<tree>` has been
    touched yet.
-2. **Decide**: digest the current tree, run the core's `decide`. A
+2. **Preflight the segment** (added at unit 12-03, amending the order
+   below as first written): the segment is locked against concurrent
+   appends and replayed from `ledger::start()` before anything is
+   touched; a segment that does not replay refuses the whole rollback
+   here, with the tree untouched — strictly safer than discovering it
+   after the files are restored. A segment changed after preflight is
+   detected at append time and not appended over.
+3. **Decide**: digest the current tree, run the core's `decide`. A
    refusal here still leaves `<tree>` untouched.
-3. **Apply**: for each Restore, write the mirrored file's bytes to a temporary
+4. **Apply**: for each Restore, write the mirrored file's bytes to a temporary
    file in the same directory and rename over the target (a crash
    mid-apply never leaves a half-written file at a recorded path); for
    each Remove, unlink. Directories are created as needed for restores
    and left in place when emptied by removals (directory removal is not
-   part of the recorded state — files are).
-4. **Record**: append the rollback to the ledger segment. The record is
-   built with `ledger::write` at the segment's replayed end, with
+   part of the recorded state — files are). An apply that fails part-way
+   is undone from the pre-rollback state before the failure is reported.
+5. **Record**: append the rollback to the ledger segment. The record is
+   built with `ledger::write` at the segment's replayed end (from the
+   preflight), with
    method `ROLLBACK_METHOD = 0x1201` and verdict `1` (performed), and
-   appended to `<segment-file>`. If the segment does not replay cleanly
-   from `ledger::start()`, or the append fails, the rollback reports
+   appended to `<segment-file>`. If the append itself fails, the rollback reports
    failure — the files are already restored at that point, so the report
    says so plainly ("restored, not recorded") and exits 1; silently
    claiming the criterion's second half would be the defect this phase
@@ -277,7 +285,9 @@ or a leg of unit 12-04's script:
 7. A file modified after capture → rollback restores the recorded bytes.
 8. A symlink planted in the tree or the store → refusal, never followed.
 9. A segment that does not replay (a record byte changed) → rollback
-   reports "restored, not recorded" and exits 1; it does not append.
+   refuses at preflight (§3.3 step 2, as amended at 12-03), before
+   touching the tree, and exits 1; it does not append. A segment
+   changed after preflight is likewise not appended over.
 10. Capture over an empty tree → no snapshot the core will hold:
     `replay`/`holds` refuse a zero-entry manifest and
     `decide_current`/`decide_recorded` return `None` on an empty manifest
@@ -327,8 +337,10 @@ marked complete only when its own success criteria are evidenced.
 - **Rollback removes post-snapshot files** — "returns to a recorded
   state" (ROADMAP goal) admits no other reading; a keep-extras rollback
   would leave the tree in a state that was never recorded. (§2.3)
-- **Verify-all, then apply; record last, and say so if recording
-  fails** — a partial restore decided by the shell, or a silent missing
-  ledger record, are both worse than a loud partial outcome. (§3.3)
+- **Verify-all, preflight the segment, then apply; record last, and
+  say so if recording fails** — a partial restore decided by the shell,
+  or a silent missing ledger record, are both worse than a loud
+  partial outcome; and a segment that cannot take the record is known
+  before the tree is touched, not after. (§3.3, as amended at 12-03)
 - **Method code `0x1201` for the rollback record**, subject to the
   collision check named in §3.3.
