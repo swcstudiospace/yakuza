@@ -1229,7 +1229,18 @@ fn run() -> u32 {
                 // it likewise FAILs (fail-closed).
                 let not_applied = matches!(kernel_has_sched_core(), Some(false))
                     || matches!(smt_active(), Some(false));
-                let no_cookie = no_cookie_shape && not_applied;
+                // A GET the runner itself refuses (EPERM, decoding
+                // as Unknown(1), or EACCES/Access, from a seccomp or
+                // LSM filter) is runner-refusal evidence of the same
+                // kind: a kernel never answers EPERM/EACCES to a
+                // caller-scoped GET with an admitted scope, so the
+                // shape cannot be a shim argument bug in disguise
+                // (a bug answers EINVAL, handled above).
+                let refused_get = matches!(
+                    ffi::decode_errno(raw),
+                    ffi::Errno::Access | ffi::Errno::Unknown(1)
+                );
+                let no_cookie = (no_cookie_shape && not_applied) || refused_get;
                 // Only the wire contract is asserted: the cookie
                 // reads back non-zero in its first 8 bytes (the
                 // kernel's current single-u64 cookie) and the
@@ -1241,6 +1252,10 @@ fn run() -> u32 {
                 // the shim's current zero padding nor a future full
                 // 16-byte kernel cookie may fail this case.
                 // `creator_result` was already joined above.
+                let (cc_raw, cg_raw) = match &creator_result {
+                    Ok((c, g, _)) => (*c, *g),
+                    Err(_) => (4095, 4095),
+                };
                 let on_caller = match creator_result {
                     Ok((_, creator_get_raw, creator_cookie)) => {
                         is_success(creator_get_raw)
@@ -1248,6 +1263,17 @@ fn run() -> u32 {
                     }
                     Err(_) => false,
                 };
+                if !no_cookie
+                    && !(is_success(raw)
+                        && (0..8).any(|i| cookie[i] != 0)
+                        && on_caller)
+                {
+                    println!(
+                        "# sched_core success-arm failure shape: create_raw={} leader_get_raw={} creator_create_raw={} creator_get_raw={} leader_cookie_nonzero={} on_caller={}",
+                        cc_raw, raw, cc_raw, cg_raw,
+                        (0..8).any(|i| cookie[i] != 0), on_caller
+                    );
+                }
                 cases.check_unless_skip(
                     "a created cookie reads back non-zero",
                     is_success(raw)
