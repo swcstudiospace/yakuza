@@ -14,5 +14,5 @@ rattle_binary(
 rattle_test(
     name = "snapshot_tool_test",
     crate = ":snapshot_tool",
-    proved = False,
+    proved = True,
 )

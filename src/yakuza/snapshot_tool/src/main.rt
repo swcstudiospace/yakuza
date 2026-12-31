@@ -3,8 +3,9 @@
 //! The snapshot tool: `snapshot_tool capture|verify|rollback ...`.
 //!
 //! The file system around the proved `snapshot` core, in the established shape of
-//! `ledger_verify`: this file is in the Rust dialect, checked for memory safety with no
-//! contract, so only its tests say what it does. Every decision that matters — whether a
+//! `ledger_verify`: this file is in the Rust dialect, proved for memory safety
+//! (`proved = True` in `BUILD.bazel`), so a memory-safety regression fails the
+//! proving pass; its tests pin behaviour. Every decision that matters — whether a
 //! manifest holds against a ledger checkpoint, and what a rollback must do with each
 //! file — comes from the core.
 //!
@@ -1273,11 +1274,14 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
 fn apply_existing_mode(staged: &Path, target: &Path) -> Result<(), String> {
     match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            // Mask to 0o777: dropping setuid/setgid/sticky, so restoring
-            // onto an untrusted tree cannot recreate a privileged-mode
-            // file from bits an attacker planted on the current target
-            // (F-118). rwx bits (e.g. executable) are preserved.
-            let mode = metadata.permissions().mode() & 0o777;
+            // Mask to 0o777 dropping setuid/setgid/sticky (F-118), then
+            // strip group/world-writable (0o022): restoring onto an
+            // attacker-planted world-writable target must not preserve
+            // world-writable mode on the restored recorded bytes, which
+            // would weaken the 0o600 staging guarantee (F-75). Owner
+            // bits and read/execute bits (e.g. the executable bit) are
+            // preserved: 0o666 -> 0o644, 0o777 -> 0o755.
+            let mode = metadata.permissions().mode() & 0o777 & !0o022;
             fs::set_permissions(staged, fs::Permissions::from_mode(mode))
                 .map_err(|error| format!("restoring {}: {error}", target.display()))
         }
@@ -1292,13 +1296,28 @@ fn apply_existing_mode(staged: &Path, target: &Path) -> Result<(), String> {
 /// Used to undo partially applied rollbacks; the target's directory
 /// chain is (re)created below `tree` only.
 fn restore_bytes_to(tree: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
+    let area = staging_area(tree)?;
+    restore_bytes_with_area(tree, rel, bytes, &area)
+}
+
+/// `restore_bytes_to` through an already-created staging area, so an
+/// undo restoring many files creates the staging directory beside the
+/// tree once instead of per file: undo correctness then does not
+/// depend on repeatedly resolving/creating beside a tree parent that
+/// may have been swapped or removed mid-undo (F-76).
+fn restore_bytes_with_area(
+    tree: &Path,
+    rel: &str,
+    bytes: &[u8],
+    area: &StagingArea,
+) -> Result<(), String> {
     let target = tree.join(rel);
     if let Some(parent) = target.parent() {
         ensure_dir_chain(tree, parent).map_err(fail_text)?;
     }
     revalidate_target(tree, &target, true).map_err(fail_text)?;
-    let area = staging_area(tree)?;
-    let staged = area.staged_path("staged");
+    let slot = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let staged = area.staged_path(&format!("undo-{slot}"));
     write_new(&staged, bytes).map_err(fail_text)?;
     if let Err(fail) = revalidate_target(tree, &target, true) {
         return Err(fail_text(fail));
@@ -1792,7 +1811,14 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     check_disjoint(tree, "tree", store, "store")?;
     // The lock file beside the store is created inside its parent:
     // disjointness against the store alone does not cover it (F-17).
-    check_disjoint(tree, "tree", &beside_lock_path(store)?, "store lock")?;
+    // As in rollback, the lock path must also be disjoint from the
+    // store itself: if it resolved inside the store (e.g. a store
+    // spelled `.` or with no file name), `acquire_capture_lock` would
+    // create it inside the store before `ensure_dir_path(store)`,
+    // violating the beside-store invariant (F-74).
+    let store_lock = beside_lock_path(store)?;
+    check_disjoint(tree, "tree", &store_lock, "store lock")?;
+    check_disjoint(store, "store", &store_lock, "store lock")?;
     let _held = acquire_capture_lock(store)?;
     // Ensure (creating if missing) and verify the store itself as a real
     // directory before probing store/manifest through it (F-135):
@@ -1957,11 +1983,43 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
 /// no handle yet (it is created `O_NOFOLLOW|O_CREAT|O_APPEND` at append).
 struct SegmentAppend {
     file: Option<fs::File>,
+    /// The segment bytes replayed at preflight, so the caller can check
+    /// a supplied checkpoint lies on this chain (F-73).
+    bytes: Vec<u8>,
     end: ledger::Checkpoint,
     /// The segment length the record was chained to; an append that does
     /// not verify (or writes partially) is truncated back to this length.
     end_len: u64,
     record: [u8; ledger::RECORD],
+}
+
+/// Whether `at` is a checkpoint on the chain `bytes` replay to: the
+/// start, or the end after some prefix of whole records. A snapshot
+/// bound to a checkpoint the segment has moved past still has its
+/// checkpoint on the chain; one bound to a checkpoint never on this
+/// segment (superseded caller-supplied state, or a different ledger)
+/// does not (F-73).
+fn checkpoint_on_segment(bytes: &[u8], at: &ledger::Checkpoint) -> bool {
+    let mut current = ledger::start();
+    if current.count == at.count && current.head == at.head {
+        return true;
+    }
+    if bytes.len() % ledger::RECORD != 0 {
+        return false;
+    }
+    for chunk in bytes.chunks_exact(ledger::RECORD) {
+        let Ok(record) = <[u8; ledger::RECORD]>::try_from(chunk) else {
+            return false;
+        };
+        let Some(next) = ledger::advance(&current, &record) else {
+            return false;
+        };
+        current = next;
+        if current.count == at.count && current.head == at.head {
+            return true;
+        }
+    }
+    false
 }
 
 fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
@@ -2010,6 +2068,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             };
             Ok(SegmentAppend {
                 file: Some(file),
+                bytes,
                 end,
                 end_len: bytes.len() as u64,
                 record,
@@ -2024,6 +2083,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             };
             Ok(SegmentAppend {
                 file: None,
+                bytes: Vec::new(),
                 end,
                 end_len: 0,
                 record,
@@ -2290,6 +2350,10 @@ fn undo_applied(
     created_dirs: &[PathBuf],
 ) -> Result<(), String> {
     let mut failures: Vec<String> = Vec::new();
+    // One staging area for the whole undo, created lazily on the first
+    // restore and reused (F-76); a creation failure is recorded once.
+    let mut undo_area: Option<StagingArea> = None;
+    let mut undo_area_failed = false;
     // Files this undo itself restores, by full path, so the final prune
     // does not report a restored regular file standing at a created
     // directory's path as a leftover (F-128); and applied priors by rel,
@@ -2306,8 +2370,24 @@ fn undo_applied(
     for (rel, prior) in applied.iter().rev() {
         match prior {
             Some(bytes) => {
-                if let Err(message) = restore_bytes_to(tree, rel, bytes) {
-                    failures.push(message);
+                if undo_area.is_none() && !undo_area_failed {
+                    match staging_area(tree) {
+                        Ok(area) => undo_area = Some(area),
+                        Err(message) => {
+                            undo_area_failed = true;
+                            failures.push(message);
+                        }
+                    }
+                }
+                match undo_area.as_ref() {
+                    Some(area) => {
+                        if let Err(message) = restore_bytes_with_area(tree, rel, bytes, area) {
+                            failures.push(message);
+                        }
+                    }
+                    None => failures.push(format!(
+                        "undoing {rel}: no staging area beside the tree"
+                    )),
                 }
             }
             None => {
@@ -2354,8 +2434,24 @@ fn undo_applied(
         if applied_prior.get(rel.as_str()).map(|prior| *prior) == Some(bytes) {
             continue;
         }
-        if let Err(message) = restore_bytes_to(tree, rel, bytes) {
-            failures.push(message);
+        if undo_area.is_none() && !undo_area_failed {
+            match staging_area(tree) {
+                Ok(area) => undo_area = Some(area),
+                Err(message) => {
+                    undo_area_failed = true;
+                    failures.push(message);
+                }
+            }
+        }
+        match undo_area.as_ref() {
+            Some(area) => {
+                if let Err(message) = restore_bytes_with_area(tree, rel, bytes, area) {
+                    failures.push(message);
+                }
+            }
+            None => failures.push(format!(
+                "undoing {rel}: no staging area beside the tree"
+            )),
         }
     }
     if failures.is_empty() {
@@ -2465,6 +2561,15 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         Ok(sapp) => sapp,
         Err(fail) => return outcome_of(fail),
     };
+    // F-73: the supplied checkpoint must lie on the segment being
+    // appended to, not merely bind the manifest: a store captured at
+    // an old checkpoint must not roll back against a segment that
+    // checkpoint was never on.
+    if !checkpoint_on_segment(&sapp.bytes, at) {
+        return Outcome::Refused(
+            "the supplied checkpoint is not on the segment; nothing was restored".to_string(),
+        );
+    }
     // Re-verify the mirror bytes to be restored against the manifest
     // digests before touching anything: a mirror file swapped after
     // `load` (same size, different bytes) is refused here, so rollback
@@ -2772,13 +2877,25 @@ fn main() {
                 Err(fail) => fail_out(fail),
             }
         }
-        [_, "verify", store, count, head] => {
+        [_, "verify", store, segment, count, head] => {
             let Some(at) = checkpoint(count, head) else {
                 eprintln!(
-                    "usage: snapshot_tool verify <store> <count> <head, 64 hexadecimal digits>"
+                    "usage: snapshot_tool verify <store> <segment-file> <count> <head, 64 hexadecimal digits>"
                 );
                 process::exit(2);
             };
+            // F-73: bind the supplied checkpoint to the segment itself,
+            // not only to the manifest: a store captured at an old
+            // checkpoint must not report "holds" against a ledger that
+            // checkpoint is not on.
+            let on_segment = match read_regular(Path::new(segment)) {
+                Ok(bytes) => checkpoint_on_segment(&bytes, &at),
+                Err(fail) => fail_out(fail),
+            };
+            if !on_segment {
+                println!("refused: the supplied checkpoint is not on the segment");
+                process::exit(1);
+            }
             match load(Path::new(store), &at) {
                 Ok(loaded) => println!(
                     "holds: {} files bound to checkpoint {} {}",
@@ -3732,6 +3849,40 @@ mod tests {
             snapshot::decide_current(&sorted, &sorted, 0),
             Some(snapshot::Act::Keep)
         ));
+    }
+
+    #[test]
+    fn existing_mode_strips_group_and_world_writable() {
+        // F-75: a planted 0o666/0o777 target must not make the restored
+        // recorded bytes group/world-writable; executable bits survive.
+        use std::os::unix::fs::PermissionsExt as _;
+        let area = Scratch::new("mode-strip");
+        let target = area.write("target", b"x");
+        let staged = area.write("staged", b"y");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o666)).unwrap();
+        apply_existing_mode(&staged, &target).unwrap();
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o777)).unwrap();
+        apply_existing_mode(&staged, &target).unwrap();
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn checkpoint_on_segment_requires_the_checkpoint_on_the_chain() {
+        // F-73: the segment's end is on its chain; a later checkpoint
+        // chained past it (never recorded in these bytes) is not.
+        let (bytes, at) = segment();
+        assert!(checkpoint_on_segment(&bytes, &at));
+        assert!(checkpoint_on_segment(&bytes, &ledger::start()));
+        let record = ledger::write(&at, 7, 1).unwrap();
+        let later = ledger::advance(&at, &record).unwrap();
+        assert!(!checkpoint_on_segment(&bytes, &later));
     }
 }
 
