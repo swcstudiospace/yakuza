@@ -176,6 +176,11 @@ fn read_regular_bounded(path: &Path, max: u64) -> Run<Vec<u8>> {
     let (file, metadata) = open_regular_meta(path).map_err(|error| {
         if error.kind() == ErrorKind::InvalidData {
             Fail::Refused(error.to_string())
+        } else if error.kind() == ErrorKind::NotFound {
+            // Classified here, at the open that failed, not by a second
+            // stat by the caller (F-110): a missing file is a refusal
+            // (exit 1), not a could-not-check I/O error (exit 2).
+            Fail::Refused(format!("{} does not exist; not a regular file", path.display()))
         } else {
             io_fail(error)
         }
@@ -420,13 +425,36 @@ fn ensure_dir_chain_tracked(base: &Path, dir: &Path, created: &mut Vec<PathBuf>)
     Ok(())
 }
 
-/// Best-effort removal of the directories in `created`, deepest first.
-/// `remove_dir` only succeeds on an empty directory, so a directory that
-/// by undo time holds a (re)restored file — or anything else — is left.
-fn prune_created_dirs(created: &[PathBuf]) {
+/// Removal of the directories in `created`, deepest first, returning a
+/// failure for each directory this rollback created that was not removed
+/// and does not legitimately hold a (re)restored file (`remove_dir` only
+/// succeeds on an empty directory, so a non-empty real directory is the
+/// expected remainder, not a failure). An empty real directory left
+/// behind, or a symlink/non-directory swapped in at the created path, is
+/// reported so undo cannot claim the tree is exactly as it was (F-113).
+fn prune_created_dirs(created: &[PathBuf]) -> Vec<String> {
+    let mut failures = Vec::new();
     for dir in created.iter().rev() {
-        let _ = fs::remove_dir(dir);
+        match fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => match fs::symlink_metadata(dir) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    match fs::read_dir(dir) {
+                        Ok(mut entries) if entries.next().is_none() => {
+                            failures.push(format!("created directory {} was not removed: {error}", dir.display()));
+                        }
+                        Ok(_) => {}
+                        Err(read_error) => failures.push(format!("created directory {} was not removed: {read_error}", dir.display())),
+                    }
+                }
+                Ok(_) => failures.push(format!("{} left behind by pruning is not a real directory", dir.display())),
+                Err(metadata_error) if metadata_error.kind() == ErrorKind::NotFound => {}
+                Err(metadata_error) => failures.push(format!("created directory {} was not removed: {metadata_error}", dir.display())),
+            },
+        }
     }
+    failures
 }
 
 /// The `/proc/self/fd/N` path naming the directory `file` pins. Resolving
@@ -876,7 +904,11 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
 fn apply_existing_mode(staged: &Path, target: &Path) -> Result<(), String> {
     match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            let mode = metadata.permissions().mode() & 0o7777;
+            // Mask to 0o777: dropping setuid/setgid/sticky, so restoring
+            // onto an untrusted tree cannot recreate a privileged-mode
+            // file from bits an attacker planted on the current target
+            // (F-118). rwx bits (e.g. executable) are preserved.
+            let mode = metadata.permissions().mode() & 0o777;
             fs::set_permissions(staged, fs::Permissions::from_mode(mode))
                 .map_err(|error| format!("restoring {}: {error}", target.display()))
         }
@@ -1161,21 +1193,9 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
         Ok(_) => {}
         Err(error) => return Err(io_fail(error)),
     }
-    let bytes = match read_regular(&store.join("manifest")) {
-        Ok(bytes) => bytes,
-        Err(fail)
-            if matches!(
-                fs::symlink_metadata(store.join("manifest")),
-                Err(error) if error.kind() == ErrorKind::NotFound
-            ) =>
-        {
-            return refused(format!(
-                "{} holds no snapshot manifest; not a snapshot store",
-                store.display()
-            ));
-        }
-        Err(fail) => return Err(fail),
-    };
+    // Missing manifest classified as Refused by the read itself (F-110);
+    // no second stat here, which could misclassify after a swap.
+    let bytes = read_regular(&store.join("manifest"))?;
     if bytes.len() < snapshot::HEADER || (bytes.len() - snapshot::HEADER) % snapshot::ENTRY != 0 {
         return refused("the manifest is truncated or has trailing bytes");
     }
@@ -1512,7 +1532,9 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         // solely a prefix of our record, never truncating a concurrent
         // writer's record appended in the window.
         if tail_is_record_prefix(file, sapp.end_len, &sapp.record) {
-            let _ = file.set_len(sapp.end_len);
+            if file.set_len(sapp.end_len).is_ok() {
+                let _ = file.sync_all();
+            }
         }
         return Err(format!("appending the rollback record: {error}"));
     }
@@ -1521,7 +1543,9 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         // reporting not-recorded while leaving them would break replay
         // for later appends, so truncate back when the tail is ours.
         if tail_is_record_prefix(file, sapp.end_len, &sapp.record) {
-            let _ = file.set_len(sapp.end_len);
+            if file.set_len(sapp.end_len).is_ok() {
+                let _ = file.sync_all();
+            }
         }
         return Err(format!("appending the rollback record: {error}"));
     }
@@ -1551,7 +1575,12 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         let len_now = file.metadata().map(|m| m.len()).unwrap_or(0);
         if len_now == sapp.end_len + ledger::RECORD as u64 {
             return Err(match file.set_len(sapp.end_len) {
-                Ok(()) => format!("{message}; the segment was truncated back to its preflighted length"),
+                // Sync the truncation so a crash cannot resurrect the
+                // unverified record (F-115).
+                Ok(()) => match file.sync_all() {
+                    Ok(()) => format!("{message}; the segment was truncated back to its preflighted length"),
+                    Err(error) => format!("{message}; the segment was truncated back but the truncation could not be synced: {error}"),
+                },
                 Err(error) => format!("{message}; truncating the segment back failed: {error}"),
             });
         }
@@ -1602,7 +1631,7 @@ fn undo_applied(
     // a directory created where a blocking file was removed stands empty
     // at that file's path, and restoring the file would refuse it as not
     // a regular file. `remove_dir` leaves any non-empty directory.
-    prune_created_dirs(created_dirs);
+    failures.extend(prune_created_dirs(created_dirs));
     // Recreate directories removed to empty a restore target only now,
     // after the applied undo/prune: an applied file still standing where
     // a removed directory belonged would fail the recreation (ENOTDIR).
@@ -1626,14 +1655,20 @@ fn undo_applied(
     }
     if failures.is_empty() {
         // Prune exactly the directories this rollback created that are
-        // now empty; ones holding restored files fail removal silently.
-        prune_created_dirs(created_dirs);
-        Ok(())
+        // now empty; ones holding restored files are kept (not failures).
+        // A created directory left empty, or swapped for a symlink, is a
+        // failure: undo must not report the tree exactly as it was (F-113).
+        let prune_failures = prune_created_dirs(created_dirs);
+        if prune_failures.is_empty() {
+            Ok(())
+        } else {
+            Err(prune_failures.join("; "))
+        }
     } else {
         // F-77: do not leave the directory tree undo itself created
         // behind a failed undo; `remove_dir` keeps any that now hold
         // restored files.
-        prune_created_dirs(&undo_created);
+        failures.extend(prune_created_dirs(&undo_created));
         Err(failures.join("; "))
     }
 }
@@ -1773,7 +1808,8 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             .map_err(fail_text)
             .and_then(|()| remove_file_pinned(tree, &record.rel, false));
         if let Err(message) = failure {
-            prune_created_dirs(&created_dirs);
+            // Undo below re-prunes and reports any left behind (F-113).
+            let _ = prune_created_dirs(&created_dirs);
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
                 Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
                 Err(undo) => Outcome::NotRecorded(format!("{message}; partially restored (removed: {}); undo failed: {undo}", removed.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>().join(", "))),
@@ -1813,8 +1849,12 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
                 let _ = fs::remove_file(path);
             }
             if removed.is_empty() && removed_dirs.is_empty() {
-                prune_created_dirs(&created_dirs);
-                return Outcome::Error(message);
+                let prune_failures = prune_created_dirs(&created_dirs);
+                return Outcome::Error(if prune_failures.is_empty() {
+                    message
+                } else {
+                    format!("{message}; created directories were not pruned: {}", prune_failures.join("; "))
+                });
             }
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
                 Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
@@ -2571,6 +2611,31 @@ mod tests {
         let segment_path = area.write("segment", &segment().0);
         assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(2)));
         assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn a_restored_file_drops_setuid_bits_from_an_existing_target() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (area, tree, store, at) = captured("mode-setuid-dropped");
+        let target = tree.join("top.txt");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o4755)).unwrap();
+        area.write("tree/top.txt", b"changed\n");
+        let segment_path = area.write("segment", &segment().0);
+        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(2)));
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o755);
+    }
+
+    #[test]
+    fn undo_reports_a_created_dir_swapped_for_a_symlink() {
+        let area = Scratch::new("undo-prune-symlink");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let victim = area.0.join("victim");
+        fs::create_dir(&victim).unwrap();
+        let swapped = tree.join("created");
+        symlink(&victim, &swapped).unwrap();
+        assert!(undo_applied(&tree, &[], &[], &[], &[swapped.clone()]).is_err());
+        assert!(fs::symlink_metadata(&swapped).unwrap().file_type().is_symlink());
     }
 
     #[test]
