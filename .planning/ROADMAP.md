@@ -236,7 +236,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 - [x] 16-02: FFI scaffolding: the `ffi` crates in the security-core shape (proved marshalling core,
   the listed foreign calls in a thin shim, Bazel targets), with the proofs, the false-contract leg
   and the axioms-diff leg green in CI
-- [ ] 16-03: Boundary tests: totality and lossless-error tests over every boundary function, and
+- [x] 16-03: Boundary tests: totality and lossless-error tests over every boundary function, and
   ownership tests (double-close, use-after-close), against the real foreign side in CI
 - [x] 16-04: Parity harness mechanics: the harness runs the frozen baseline suite as an artefact
   and records per-area results; fixture runs only, recorded as structural, never as parity
@@ -248,7 +248,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   layer operations under the §2 rules
 - [ ] 16-08: Signal a process by pidfd (filed by 17-01, inventory §14 D2):
   `pidfd_send_signal` as one named operation — signal number in, lossless error out
-- [ ] 16-09: Core-scheduling prctl (filed by 17-01, inventory §14 D3): PR_SCHED_CORE
+- [x] 16-09: Core-scheduling prctl (filed by 17-01, inventory §14 D3): PR_SCHED_CORE
   create / share-from / get as named operations, the pinned native prctl subset
   covering name/dumpable/no-new-privs only
 - [ ] 16-06: Evidence write-back and the downstream freeze: boundary version v1 frozen with its

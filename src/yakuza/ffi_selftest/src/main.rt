@@ -987,6 +987,15 @@ fn signal_by_pidfd(cases: &mut Cases) {
     let _ = ffi_shim::yakuza_ffi_close(pidfd);
 }
 
+fn spawn_true_pidfd() -> i32 {
+    let mut pidfd: i32 = -1;
+    if is_success(ffi_shim::yakuza_ffi_spawn(b"/bin/true\0", b"", &mut pidfd)) {
+        pidfd
+    } else {
+        -1
+    }
+}
+
 fn run() -> u32 {
     let mut cases = Cases { n: 0, failures: 0 };
 
@@ -1963,6 +1972,214 @@ fn run() -> u32 {
                 cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
                 cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
             }
+        }
+    }
+
+    // Boundary tests (16-03): ownership against the real foreign
+    // side — a handle closed twice, and uses after the close — plus
+    // the named-error case of the boundary functions the scaffolding
+    // smoke did not already produce. The proved side's totality and
+    // losslessness over marshalling inputs are the ffi crate's own
+    // tests (errno_table_is_complete_and_lossless,
+    // exit_and_kvm_structures_refuse_every_malformed_shape).
+    {
+        // Fresh pidfd per negative case (see `spawn_true_pidfd`): each
+        // case closes its own handle, then makes exactly one use of the
+        // just-closed number, with no open in between to recycle it.
+        {
+            let pidfd = spawn_true_pidfd();
+            cases.check("ownership: spawn for the close cases", pidfd >= 0);
+            if pidfd >= 0 {
+                let mut status: Vec<u8> = vec![0; 8];
+                let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+                cases.check("ownership: wait before close succeeds", is_success(raw));
+                let first_close_ok = is_success(ffi_shim::yakuza_ffi_close(pidfd));
+                // Probe immediately, before any cases.check: capture the
+                // second close's errno now so nothing can recycle the
+                // just-closed fd number in between.
+                let second_close_is_badfd = if first_close_ok {
+                    matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(pidfd)), ffi::Errno::BadFd)
+                } else {
+                    false
+                };
+                // After a successful close the stale number may be
+                // recycled by any later open, so it is not reused
+                // below. (On the failed-close path below the
+                // descriptor is still open and owned, so the number
+                // stays valid until that cleanup close.)
+                cases.check("ownership: the first close closes", first_close_ok);
+                if first_close_ok {
+                    cases.check("ownership: a second close is EBADF, not a trap", second_close_is_badfd);
+                } else {
+                    // The first close failed, so the pidfd is still
+                    // open: this cleanup path makes its one successful
+                    // close instead of probing a still-open descriptor
+                    // as a second close, or leaking it if that failed.
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.check("ownership: a second close is EBADF, not a trap", false);
+                }
+            }
+        }
+        {
+            let pidfd = spawn_true_pidfd();
+            if pidfd >= 0 {
+                let mut status: Vec<u8> = vec![0; 8];
+                let wait_ok = is_success(ffi_shim::yakuza_ffi_wait(pidfd, &mut status));
+                cases.check("ownership: wait before close succeeds (wait-after-close setup)", wait_ok);
+                if !wait_ok {
+                    // Setup (wait) failed, already recorded above: do
+                    // not misreport it as the after-close probe. Close
+                    // once for cleanup and skip the probe.
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.note("ownership: wait after close is EBADF", "skipped: setup wait failed (recorded above)");
+                } else if !is_success(ffi_shim::yakuza_ffi_close(pidfd)) {
+                    // Setup close failed, so the pidfd is still open:
+                    // record that failure, clean up with one close,
+                    // and only then skip the probe.
+                    cases.check("ownership: close before wait after close succeeds", false);
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.note("ownership: wait after close is EBADF", "skipped: setup close failed (recorded above)");
+                } else {
+                    // Probe immediately (reusing the pre-close `status`
+                    // buffer): capture the errno before any allocation
+                    // or cases.check can recycle the fd number.
+                    let wait_is_badfd = matches!(
+                        ffi::decode_errno(ffi_shim::yakuza_ffi_wait(pidfd, &mut status)),
+                        ffi::Errno::BadFd
+                    );
+                    // The probe is captured; the stale number is
+                    // not reused, so no later open can be affected.
+                    cases.check("ownership: wait after close is EBADF", wait_is_badfd);
+                }
+            } else {
+                cases.check("ownership: wait after close is EBADF", false);
+            }
+        }
+        {
+            let pidfd = spawn_true_pidfd();
+            if pidfd >= 0 {
+                let mut status: Vec<u8> = vec![0; 8];
+                let wait_ok = is_success(ffi_shim::yakuza_ffi_wait(pidfd, &mut status));
+                cases.check("ownership: wait before close succeeds (signal-after-close setup)", wait_ok);
+                if !wait_ok {
+                    // Setup (wait) failed, already recorded above: not
+                    // a signal-after-close probe failure. Clean up and skip.
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.note("ownership: signal after close is EBADF", "skipped: setup wait failed (recorded above)");
+                } else if !is_success(ffi_shim::yakuza_ffi_close(pidfd)) {
+                    // Setup close failed, so the pidfd is still open:
+                    // record that failure, clean up with one close,
+                    // and only then skip the probe.
+                    cases.check("ownership: close before signal after close succeeds", false);
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.note("ownership: signal after close is EBADF", "skipped: setup close failed (recorded above)");
+                } else {
+                    // Probe immediately: capture the errno before any
+                    // cases.check can recycle the just-closed fd number.
+                    let signal_is_badfd = matches!(
+                        ffi::decode_errno(ffi_shim::yakuza_ffi_pidfd_signal(pidfd, 0)),
+                        ffi::Errno::BadFd
+                    );
+                    // The probe is captured; the stale number is
+                    // not reused, so no later open can be affected.
+                    cases.check("ownership: signal after close is EBADF", signal_is_badfd);
+                }
+            } else {
+                cases.check("ownership: signal after close is EBADF", false);
+            }
+        }
+        let mut addr: usize = 0;
+        cases.check(
+            "mmap of length zero is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_mmap_anon(0, 3, &mut addr)),
+                ffi::Errno::Invalid
+            ),
+        );
+        cases.check(
+            "mmap of a file through a descriptor that is not open is EBADF",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_mmap_file(-1, 0, 4096, 1, &mut addr)),
+                ffi::Errno::BadFd
+            ),
+        );
+        {
+            // Prove the range unmapped ourselves: map a page, unmap it,
+            // then mprotect that just-unmapped range. A fixed address
+            // such as 4096 may be mapped in some loader layouts.
+            let mut probe_addr: usize = 0;
+            let mapped = is_success(ffi_shim::yakuza_ffi_mmap_anon(4096, 3, &mut probe_addr)) && probe_addr != 0;
+            let saved_addr = probe_addr;
+            let unmapped = mapped && is_success(ffi_shim::yakuza_ffi_munmap(probe_addr, 4096));
+            // Probe as the very next foreign call: capture the raw
+            // mprotect result immediately after the unmap, before
+            // any cases.check (allocation/output there could remap
+            // `saved_addr`). Nothing unmaps again. If the one munmap
+            // failed, the mapping is left for process exit rather
+            // than risking a second munmap.
+            let mprotect_raw = if unmapped {
+                ffi_shim::yakuza_ffi_mprotect(saved_addr, 4096, 1)
+            } else {
+                0
+            };
+            // Report the setup step that actually failed (map/unmap)
+            // as its own case, and only assert ENOMEM when unmapped:
+            // otherwise mprotect was never attempted and an ENOMEM
+            // failure message would misdiagnose the setup failure.
+            cases.check("mprotect setup: probe mapping is mapped", mapped);
+            cases.check("mprotect setup: probe mapping is unmapped", !mapped || unmapped);
+            if unmapped {
+                cases.check(
+                    "mprotect of a just-unmapped range is ENOMEM by name",
+                    matches!(ffi::decode_errno(mprotect_raw), ffi::Errno::NoMemory),
+                );
+            } else {
+                cases.note(
+                    "mprotect of a just-unmapped range is ENOMEM by name",
+                    "skipped: setup map/unmap failed (recorded above), mprotect not attempted",
+                );
+            }
+        }
+        let mut count: u32 = 0;
+        cases.check(
+            "send_fds through a descriptor that is not a socket is a named error",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_send_fds(-1, &[0], &mut count)),
+                ffi::Errno::BadFd
+            ),
+        );
+        // Valid socket fd, so only the zero-length buffer can trigger
+        // EINVAL (an invalid fd would make EBADF vs EINVAL order-dependent).
+        match UnixStream::pair() {
+            Ok((sock_a, _sock_b)) => {
+                let mut none: Vec<i32> = vec![];
+                cases.check(
+                    "recv_fds with room for no descriptors is EINVAL",
+                    matches!(
+                        ffi::decode_errno(ffi_shim::yakuza_ffi_recv_fds(sock_a.as_raw_fd(), &mut none, &mut count)),
+                        ffi::Errno::Invalid
+                    ),
+                );
+            }
+            Err(_) => cases.check("recv_fds with room for no descriptors is EINVAL", false),
+        }
+        let mut pidfd: i32 = -1;
+        cases.check(
+            "spawn of a directory is EACCES by name",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_spawn(b"/tmp\0", b"", &mut pidfd)),
+                ffi::Errno::Access
+            ),
+        );
+        // An unnamed errno survives by number: KVM_GET_API_VERSION on
+        // a plain file is ENOTTY (25), which the §2.2 table does not
+        // name, so it must arrive as Unknown(25) — lossless, not
+        // collapsed to a generic failure.
+        let file = fs::File::open("/dev/null").expect("the null device opens");
+        let mut version: u32 = 0;
+        match ffi::decode_errno(ffi_shim::yakuza_ffi_kvm_api_version(file.as_raw_fd(), &mut version)) {
+            ffi::Errno::Unknown(raw) => cases.check("an unnamed errno crosses by number (ENOTTY=25)", raw == 25),
+            _other => cases.check("an unnamed errno crosses by number (ENOTTY=25)", false),
         }
     }
 
