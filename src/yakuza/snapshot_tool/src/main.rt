@@ -410,6 +410,23 @@ fn check_disjoint(first: &Path, first_name: &str, second: &Path, second_name: &s
     Ok(())
 }
 
+/// Refuses when `inner` is `outer` or inside it, but not when `outer`
+/// is merely inside `inner`: a staging parent beside the tree commonly
+/// also holds the store/segment as siblings, and a sibling inside the
+/// parent does not overlap the staging directory created in it (F-159).
+fn check_not_inside(inner: &Path, inner_name: &str, outer: &Path, outer_name: &str) -> Run<()> {
+    let inner = resolved_path(inner)?;
+    let outer = resolved_path(outer)?;
+    if inner == outer || inner.starts_with(&outer) {
+        return refused(format!(
+            "the {inner_name} and the {outer_name} overlap ({} and {}); they must be disjoint",
+            inner.display(),
+            outer.display()
+        ));
+    }
+    Ok(())
+}
+
 fn fail_text(fail: Fail) -> String {
     match fail {
         Fail::Refused(message) | Fail::Error(message) => message,
@@ -951,6 +968,45 @@ fn open_root_dir(path: &Path) -> Run<fs::File> {
             }
             Err(error) => Err(io_fail(error)),
         };
+    }
+    // F-160: resolve only the parent, then open the final component
+    // `O_NOFOLLOW` beneath it: resolving the whole path canonicalizes
+    // a final-component symlink to its target, so the pinned open
+    // would never see (and would silently follow) that link. A
+    // trailing `..` means the effective final component is not the
+    // last normal one, so that spelling keeps the resolved open.
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir().map_err(io_fail)?.join(path)
+    };
+    let components: Vec<Component> = absolute.components().collect();
+    let last_normal = components
+        .iter()
+        .rposition(|component| matches!(component, Component::Normal(_)));
+    if let Some(index) = last_normal {
+        if !components[index + 1..]
+            .iter()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            let Component::Normal(final_name) = components[index].clone() else {
+                unreachable!()
+            };
+            let mut parent_path = PathBuf::from("/");
+            for component in &components[..index] {
+                parent_path.push(component.as_os_str());
+            }
+            let resolved_parent = resolved_path(&parent_path)?;
+            let parent = open_dir_pinned_absolute(&resolved_parent)?;
+            return open_child(&parent, final_name.as_os_str()).map_err(|error| {
+                if matches!(error.raw_os_error(), Some(20) | Some(40)) {
+                    Fail::Refused(format!("{} is not a real directory", path.display()))
+                } else {
+                    io_fail(error)
+                }
+            });
+        }
     }
     let resolved = resolved_path(path)?;
     open_dir_pinned_absolute(&resolved)
@@ -3331,13 +3387,34 @@ fn undo_applied(
         // other restored entry under a genuinely created directory
         // means created structure persists, so undo must not report
         // the tree exactly as it was.
+        // F-161: compare in resolved form only: `restored_files` use
+        // the caller's tree spelling (`tree.join(rel)`, possibly
+        // relative or through a symlinked ancestor) while
+        // `ensure_dir_chain_tracked` records created dirs under
+        // `resolved_path(base)`, so lexical equality/`starts_with`
+        // never matches for such spellings and a legitimately
+        // restored blocking file is misreported as a prune leftover.
+        let resolve_or = |path: &Path| resolved_path(path).unwrap_or_else(|_| path.to_path_buf());
+        let resolved_created: Vec<PathBuf> =
+            created_dirs.iter().map(|dir| resolve_or(dir)).collect();
+        let resolved_removed: Vec<PathBuf> =
+            removed_dirs.iter().map(|dir| resolve_or(dir)).collect();
+        let resolved_undo_created: Vec<PathBuf> =
+            undo_created.iter().map(|dir| resolve_or(dir)).collect();
+        let resolved_undo_restore_created: Vec<PathBuf> = undo_restore_created
+            .iter()
+            .map(|dir| resolve_or(dir))
+            .collect();
         let prior_state_files: HashSet<PathBuf> = restored_files
             .iter()
             .filter(|path| {
-                created_dirs.iter().any(|dir| *path == dir)
-                    || removed_dirs.iter().any(|dir| path.starts_with(dir))
-                    || undo_created.iter().any(|dir| path.starts_with(dir))
-                    || undo_restore_created.iter().any(|dir| path.starts_with(dir))
+                let resolved = resolve_or(path);
+                resolved_created.iter().any(|dir| resolved == *dir)
+                    || resolved_removed.iter().any(|dir| resolved.starts_with(dir))
+                    || resolved_undo_created.iter().any(|dir| resolved.starts_with(dir))
+                    || resolved_undo_restore_created
+                        .iter()
+                        .any(|dir| resolved.starts_with(dir))
             })
             .cloned()
             .collect();
@@ -3565,7 +3642,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
                 (store_lock.as_path(), "store lock"),
                 (segment_lock.as_path(), "segment lock"),
             ] {
-                if let Err(fail) = check_disjoint(parent, "staging parent", second, second_name) {
+                if let Err(fail) = check_not_inside(parent, "staging parent", second, second_name) {
                     return outcome_of(fail);
                 }
             }
@@ -4896,6 +4973,66 @@ mod tests {
         symlink(&area.0, &link).unwrap();
         assert!(matches!(sync_dir(&link), Err(Fail::Refused(_))));
         assert!(sync_dir(&area.0).is_ok());
+    }
+
+    #[test]
+    fn a_staging_parent_holding_a_sibling_store_is_not_inside_it() {
+        // F-159: store inside the staging parent (sibling layout) is
+        // allowed; the parent inside/equal to the store is not.
+        let area = Scratch::new("staging-parent-siblings");
+        let store = area.0.join("store");
+        fs::create_dir(&store).unwrap();
+        assert!(check_not_inside(&area.0, "staging parent", &store, "store").is_ok());
+        assert!(matches!(
+            check_not_inside(&store, "staging parent", &store, "store"),
+            Err(Fail::Refused(_))
+        ));
+        assert!(matches!(
+            check_not_inside(&store.join("sub"), "staging parent", &store, "store"),
+            Err(Fail::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn open_root_dir_refuses_a_final_component_symlink() {
+        // F-160: the pinned open must see (and refuse) a symlink at
+        // the final component, not its canonicalized target.
+        let area = Scratch::new("final-component-link");
+        let real = area.0.join("real");
+        fs::create_dir(&real).unwrap();
+        area.write("real/file.txt", b"x\n");
+        let link = area.0.join("link");
+        symlink(&real, &link).unwrap();
+        assert!(matches!(open_root_dir(&link), Err(Fail::Refused(_))));
+        assert!(pinned_parent(&link, "file.txt").is_err());
+        assert!(revalidate_target(&link, &link.join("file.txt"), false).is_err());
+        assert!(open_root_dir(&real).is_ok());
+    }
+
+    #[test]
+    fn undo_restores_a_blocking_file_under_a_symlink_spelled_tree() {
+        // F-161: restored files use the caller's (symlink-spelled)
+        // tree while created dirs are recorded resolved; the final
+        // prune comparison must still recognise the restored
+        // blocking file at the created dir's path.
+        let area = Scratch::new("undo-blocking-file-symlink-spelled");
+        let real_tree = area.0.join("tree");
+        fs::create_dir(&real_tree).unwrap();
+        fs::create_dir(real_tree.join("d")).unwrap();
+        area.write("tree/d/e", b"restored\n");
+        let link = area.0.join("link");
+        symlink(&area.0, &link).unwrap();
+        let tree = link.join("tree");
+        let created_dirs = vec![real_tree.join("d")];
+        undo_applied(
+            &tree,
+            &[("d/e".to_string(), None)],
+            &[("d".to_string(), b"blocking\n".to_vec())],
+            &[],
+            &created_dirs,
+        )
+        .unwrap();
+        assert_eq!(area.read("tree/d"), b"blocking\n");
     }
 
     #[test]
