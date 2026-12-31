@@ -569,8 +569,13 @@ fn prune_created_dirs(
                 // by the emptiness check either.
                 match open_child(&parent_fd, std::ffi::OsStr::new(&name)) {
                     Ok(child) => match fs::read_dir(proc_fd_path(&child)) {
-                        Ok(mut entries) if entries.next().is_none() => failures
-                            .push(format!("created directory {} was not removed: {error}", dir.display())),
+                        Ok(mut entries) => match entries.next() {
+                            None => failures.push(format!(
+                                "created directory {} was not removed: {error}",
+                                dir.display()
+                            )),
+                            Some(_) => {}
+                        },
                         Ok(_) => {}
                         Err(read_error) => failures.push(format!(
                             "created directory {} was not removed: {read_error}",
@@ -1481,7 +1486,7 @@ fn walk(
             // refused during the walk, before anything is touched.
             *dirs += 1;
             if *dirs > MAX_DIRS {
-                return refused("the tree exceeds the directory-count bound".into());
+                return refused("the tree exceeds the directory-count bound".to_string());
             }
             // F-47: refuse at the bound before opening the child, so
             // a deeply nested planted tree holds no fd per level
@@ -1504,19 +1509,19 @@ fn walk(
             // add no manifest entry.
             *count += 1;
             if *count > MAX_ENTRIES {
-                return refused("the tree exceeds the entry-count bound".into());
+                return refused("the tree exceeds the entry-count bound".to_string());
             }
             if metadata.len() > FILE_BOUND {
                 return refused(format!("{rel} exceeds the recorded-file size bound"));
             }
             if metadata.len() > TOTAL_BOUND.saturating_sub(*total) {
-                return refused("the tree exceeds the aggregate size bound".into());
+                return refused("the tree exceeds the aggregate size bound".to_string());
             }
             let remaining = TOTAL_BOUND.saturating_sub(*total).min(FILE_BOUND);
             let bytes = read_pinned_file(dir, &entry.file_name(), remaining)?;
             *total = total.saturating_add(bytes.len() as u64);
             if *total > TOTAL_BOUND {
-                return refused("the tree exceeds the aggregate size bound".into());
+                return refused("the tree exceeds the aggregate size bound".to_string());
             }
             out.push((rel, bytes));
         } else {
@@ -1778,8 +1783,8 @@ fn acquire_capture_lock(store: &Path) -> Run<SegmentLock> {
     }
     match file.try_lock() {
         Ok(()) => Ok(SegmentLock { file }),
-        Err(fs::TryLockError::WouldBlock) => refused("another capture holds the store lock".into()),
-        Err(fs::TryLockError::Other(error)) => Err(io_fail(error)),
+        Err(fs::TryLockError::WouldBlock) => refused("another capture holds the store lock".to_string()),
+        Err(fs::TryLockError::Error(error)) => Err(io_fail(error)),
     }
 }
 
@@ -1940,9 +1945,9 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
     match file.try_lock() {
         Ok(()) => Ok(SegmentLock { file }),
         Err(fs::TryLockError::WouldBlock) => {
-            refused("another rollback holds the segment lock".into())
+            refused("another rollback holds the segment lock".to_string())
         }
-        Err(fs::TryLockError::Other(error)) => Err(io_fail(error)),
+        Err(fs::TryLockError::Error(error)) => Err(io_fail(error)),
     }
 }
 
@@ -1984,7 +1989,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             // F-37: refuse an oversized segment from fstat before
             // allocating up to the bound reading it.
             if segment_meta.len() > TOTAL_BOUND {
-                return refused("the segment exceeds the aggregate size bound".into());
+                return refused("the segment exceeds the aggregate size bound".to_string());
             }
             file.seek(SeekFrom::Start(0)).map_err(io_fail)?;
             let mut bytes = Vec::new();
@@ -1993,10 +1998,10 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 .read_to_end(&mut bytes)
                 .map_err(io_fail)?;
             if bytes.len() as u64 > TOTAL_BOUND {
-                return refused("the segment exceeds the aggregate size bound".into());
+                return refused("the segment exceeds the aggregate size bound".to_string());
             }
             let Some(end) = ledger::replay(ledger::start(), &bytes) else {
-                return refused("the segment does not replay; nothing was restored".into());
+                return refused("the segment does not replay; nothing was restored".to_string());
             };
             let Some(record) = ledger::write(&end, ROLLBACK_METHOD, ROLLBACK_VERDICT) else {
                 return refused(
@@ -2235,7 +2240,7 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
             // with our record last.
             || bytes.len() as u64 != sapp.end_len.saturating_add(ledger::RECORD as u64)
             || bytes.len() < ledger::RECORD
-            || &bytes[bytes.len() - ledger::RECORD..] != sapp.record[..]
+            || &bytes[bytes.len() - ledger::RECORD..] != &sapp.record[..]
         {
             return Err(
                 "the appended record does not verify; the segment changed concurrently".into(),
@@ -2442,7 +2447,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         match snapshot::decide_recorded(&manifest_items, &current_items, index) {
             Some(snapshot::Act::Restore) => restores.push(index),
             Some(_) => {}
-            None => return Outcome::Refused("the core refused the recorded list".into()),
+            None => return Outcome::Refused("the core refused the recorded list".to_string()),
         }
     }
     let mut removes: Vec<usize> = Vec::new();
@@ -2450,7 +2455,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         match snapshot::decide_current(&manifest_items, &current_items, index) {
             Some(snapshot::Act::Remove) => removes.push(index),
             Some(_) => {}
-            None => return Outcome::Refused("the core refused the current list".into()),
+            None => return Outcome::Refused("the core refused the current list".to_string()),
         }
     }
     // Preflight the segment before touching anything: replay it and
@@ -3442,7 +3447,7 @@ mod tests {
         let fifo = area.0.join("segment");
         // `mkfifo` may be absent, or the scratch dir read-only, in a
         // sandboxed test harness: skip rather than panic (F-26).
-        let made = process::Command::new("mkfifo")
+        let made = std::process::Command::new("mkfifo")
             .arg(&fifo)
             .status()
             .map(|status| status.success())
@@ -3719,14 +3724,14 @@ mod tests {
         assert!(snapshot::decide_recorded(&unsorted, &[], 0).is_none());
         let mut sorted = item.to_vec();
         sorted.extend_from_slice(&other);
-        assert_eq!(
+        assert!(matches!(
             snapshot::decide_recorded(&sorted, &[], 1),
             Some(snapshot::Act::Restore)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             snapshot::decide_current(&sorted, &sorted, 0),
             Some(snapshot::Act::Keep)
-        );
+        ));
     }
 }
 
