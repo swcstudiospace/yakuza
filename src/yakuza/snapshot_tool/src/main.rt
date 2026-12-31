@@ -708,12 +708,25 @@ impl Drop for SegmentLock {
 
 fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
     let path = PathBuf::from(format!("{}.snapshot-lock", segment.display()));
+    // Refuse a planted symlink or non-regular file at the lock path
+    // before opening it (as `preflight_segment` does for the segment);
+    // `O_NONBLOCK` plus the `fstat` check below cover a FIFO swapped in
+    // after this check, which a write-only open would otherwise block
+    // on forever.
+    if let Ok(metadata) = fs::symlink_metadata(&path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return refused(format!("{} is not a regular file", path.display()));
+        }
+    }
     let file = fs::OpenOptions::new()
         .write(true)
         .create(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&path)
         .map_err(io_fail)?;
+    if !file.metadata().map_err(io_fail)?.is_file() {
+        return refused(format!("{} is not a regular file", path.display()));
+    }
     match file.try_lock() {
         Ok(()) => Ok(SegmentLock { file }),
         Err(fs::TryLockError::WouldBlock) => {
@@ -786,7 +799,11 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
 fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(), String> {
     let mut owned: Option<fs::File> = None;
     if sapp.file.is_none() {
+        // Read as well as append, like the preflighted existing-segment
+        // handle: verification below re-reads through this handle, and a
+        // write-only one would fail that read and truncate the record back.
         let file = fs::OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -1501,6 +1518,38 @@ mod tests {
         assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Refused(_)));
         drop(held);
         assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(3)));
+    }
+
+    #[test]
+    fn rollback_to_a_missing_segment_records() {
+        let (area, tree, store, at) = captured("missing-segment");
+        let before = tree_state(&tree);
+        area.write("tree/top.txt", b"changed\n");
+        let segment_path = area.0.join("segment");
+        assert!(!segment_path.exists());
+        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Recorded(0)));
+        assert_eq!(tree_state(&tree), before);
+        let bytes = fs::read(&segment_path).unwrap();
+        let end = ledger::replay(ledger::start(), &bytes).unwrap();
+        assert_eq!(end.count, 1);
+        let last = &bytes[bytes.len() - ledger::RECORD..];
+        assert_eq!(&last[40..42], &ROLLBACK_METHOD.to_be_bytes());
+        assert_eq!(last[42], ROLLBACK_VERDICT);
+    }
+
+    #[test]
+    fn a_symlinked_lock_file_is_refused_before_touching() {
+        let (area, tree, store, at) = captured("lock-symlink");
+        let before = tree_state(&tree);
+        let segment_path = area.write("segment", &segment().0);
+        let victim = area.write("victim", b"victim\n");
+        let lock_path = PathBuf::from(format!("{}.snapshot-lock", segment_path.display()));
+        symlink(&victim, &lock_path).unwrap();
+        area.write("tree/top.txt", b"changed\n");
+        assert!(matches!(rollback(&tree, &store, &at, &segment_path), Outcome::Refused(_)));
+        assert_eq!(area.read("tree/top.txt"), b"changed\n");
+        assert_eq!(tree_state(&tree).len(), before.len());
+        assert_eq!(fs::read(&victim).unwrap(), b"victim\n");
     }
 
     #[test]
