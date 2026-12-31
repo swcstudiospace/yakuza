@@ -290,9 +290,10 @@ marked complete only when its own success criteria are evidenced.
   memory/device snapshotting belongs to the VMM phases. (§1)
 - **Path digests in the core, path text in the shell** — keeps proved
   code free of path parsing. (§2.1)
-- **SHA-256 by copy from the ledger, pinned by vectors** — the ledger's
-  module is private; changing Phase 7's surface for reuse is a larger
-  move than a pinned copy. (§2.1)
+- **SHA-256 generalised from the ledger's, pinned by vectors** — the
+  ledger's module is private and record-sized; changing Phase 7's
+  surface for reuse is a larger move than a pinned generalisation.
+  (§2.1, as amended at 12-02)
 - **Rollback removes post-snapshot files** — "returns to a recorded
   state" (ROADMAP goal) admits no other reading; a keep-extras rollback
   would leave the tree in a state that was never recorded. (§2.3)
