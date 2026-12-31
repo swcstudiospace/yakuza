@@ -1,0 +1,28 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+rattle_binary(
+    name = "snapshot_tool",
+    const_eval = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//ledger",
+        "//snapshot",
+        "@rattle//library/std",
+    ],
+)
+
+# F-147/F-158: `proved` is a `rattle_test` attribute here (the established
+# pattern, e.g. `ledger_verify`'s `proved = False`): it would prove the
+# crate under test (`crate = ":snapshot_tool"`), i.e. the shipped
+# binary's crate. It is not an attribute of `rattle_binary`. It stays
+# `False`: this binary imports unproved `std` (`HashMap`, `fs`,
+# threads/atomics, `/proc/self/fd` path handling) and mutates the file
+# system, and nothing in this diff evidences the prover accepting that
+# surface, so claiming memory-safety proof for it would be unverified.
+# The proved cores are `//ledger`/`//snapshot`; this shell is checked
+# by its tests pinning behaviour, as with `ledger_verify`.
+rattle_test(
+    name = "snapshot_tool_test",
+    crate = ":snapshot_tool",
+    proved = False,
+)
