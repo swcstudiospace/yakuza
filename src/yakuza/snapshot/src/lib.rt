@@ -3,7 +3,9 @@
 //! Snapshots of a sandbox's recorded files, bound to a ledger checkpoint, and the decision of
 //! what a rollback must do.
 //!
-//! A snapshot is taken over a sorted list of files. An item is 72 bytes: the SHA-256 digest of
+//! A snapshot is taken over a list of files sorted by path digest, byte-wise ascending —
+//! not by path text, whose order digest order does not follow. The shell must sort items
+//! by path digest before writing a manifest or deciding a rollback. An item is 72 bytes: the SHA-256 digest of
 //! the file's relative path (32 bytes), the SHA-256 digest of its contents (32 bytes) and its
 //! length (8 bytes, most significant first). An entry is an item chained like a ledger record:
 //! the digest of the entry before it (32 bytes) in front of the item, 104 bytes in all. A
@@ -23,7 +25,10 @@
 //! Rollback is decided here, not in the tool that applies it: for each recorded item, keep it
 //! if the current tree's item is identical and restore it otherwise (a missing file's item is
 //! simply absent); for each current item with no recorded one, remove it. Either list being
-//! unsorted or holding a path digest twice is a refusal, never a partial plan.
+//! unsorted by path digest or holding a path digest twice is a refusal, never a partial plan. An empty
+//! manifest item list is also a refusal in both `decide` functions: a failed walk that produced no items
+//! must never authorise removing every current file, so rollback to an empty snapshot is refused here
+//! even though `replay`/`holds` can bind a zero-entry header.
 
 #![targets("x86_64-linux")]
 #![total]
@@ -232,10 +237,11 @@ pub enum Act {
 }
 
 /// The act for the recorded item at `index` in a manifest's item list, against the current
-/// tree's item list — or `None` if there is no such item or either list is not sorted and
-/// unique, in which case no act at all may be taken from the pair of lists.
+/// tree's item list — or `None` if the manifest is empty, there is no such item or either
+/// list is not sorted by path digest and unique, in which case no act at all may be taken
+/// from the pair of lists.
 pub fn decide_recorded(manifest: &[u8], current: &[u8], index: usize) -> Option<Act> {
-    if !sorted_unique(manifest) || !sorted_unique(current) {
+    if manifest.is_empty() || !sorted_unique(manifest) || !sorted_unique(current) {
         return None;
     }
     let chunk = manifest.chunks_exact(ITEM).nth(index)?;
@@ -264,9 +270,10 @@ pub fn decide_recorded(manifest: &[u8], current: &[u8], index: usize) -> Option<
 
 /// The act for the current item at `index` in the current tree's item list, against a
 /// manifest's item list — the mirror of `decide_recorded`, for files the snapshot never
-/// recorded.
+/// recorded. `None` if the manifest is empty (see `decide_recorded`): an empty manifest
+/// never decides `Remove` for every current file.
 pub fn decide_current(manifest: &[u8], current: &[u8], index: usize) -> Option<Act> {
-    if !sorted_unique(manifest) || !sorted_unique(current) {
+    if manifest.is_empty() || !sorted_unique(manifest) || !sorted_unique(current) {
         return None;
     }
     let chunk = current.chunks_exact(ITEM).nth(index)?;
