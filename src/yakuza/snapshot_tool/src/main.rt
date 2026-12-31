@@ -251,8 +251,10 @@ fn check_real_dir(path: &Path) -> Run<()> {
     }
 }
 
-/// Creates `path` if missing, refusing a symlink or non-directory there or
-/// left behind by a racing planter, so created directories are real.
+/// Creates `path` if missing (`0700`, so a newly made parent is not
+/// world-traversable for planting between the check and the use),
+/// refusing a symlink or non-directory there or left behind by a racing
+/// planter, so created directories are real.
 fn ensure_real_dir(path: &Path) -> Run<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -262,7 +264,9 @@ fn ensure_real_dir(path: &Path) -> Run<()> {
             Ok(())
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            fs::create_dir(path).map_err(io_fail)?;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(path).map_err(io_fail)?;
             check_real_dir(path)
         }
         Err(error) => Err(io_fail(error)),
@@ -346,7 +350,9 @@ fn ensure_dir_chain_tracked(base: &Path, dir: &Path, created: &mut Vec<PathBuf>)
                 }
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                fs::create_dir(&current).map_err(io_fail)?;
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(&current).map_err(io_fail)?;
                 check_real_dir(&current)?;
                 created.push(current.clone());
             }
@@ -415,26 +421,34 @@ fn remove_blocks(remove_rel: &str, restore_rel: &str) -> bool {
 
 /// Validates a restore target as it will stand *after* the removes in
 /// `remove_rels` are applied: a parent-chain component that is itself a
-/// remove (a blocking file) passes and everything below it will be
-/// created fresh; a target that is a directory passes only when every
-/// file under it is a remove (it will be emptied, then removed before
-/// the rename). Anything else blocking — a symlink, a non-remove file,
-/// a kept file under a would-be file — is refused before anything moves.
+/// remove *and is on disk a regular file* (a blocking file) means the
+/// chain below it will be created fresh after that remove — but the
+/// target itself is still validated below (a planted symlink or kept
+/// file reachable under a removed prefix is still refused, and the
+/// `remove_rels` target check still runs). A target that is a directory
+/// passes only when every file under it is a remove (it will be emptied,
+/// then removed before the rename). Anything else blocking — a symlink,
+/// a non-remove file, a kept file under a would-be file — is refused
+/// before anything moves.
 fn validate_restore_target(tree: &Path, rel: &str, remove_rels: &[String]) -> Run<()> {
     let mut prefix = String::new();
     let mut current = tree.to_path_buf();
     let parts: Vec<&str> = rel.split('/').collect();
     for part in &parts[..parts.len().saturating_sub(1)] {
         prefix = if prefix.is_empty() { part.to_string() } else { format!("{prefix}/{part}") };
-        if remove_rels.iter().any(|r| r == &prefix) {
-            // The blocking file is removed first; the chain below it is
-            // created fresh, so the target necessarily validates.
-            return Ok(());
-        }
         current.push(part);
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                if metadata.file_type().is_symlink() {
+                    return refused(format!("{} is not a real directory", current.display()));
+                } else if metadata.is_file() {
+                    if remove_rels.iter().any(|r| r == &prefix) {
+                        // Blocking file: removed first, chain below is
+                        // created fresh; fall through to target checks.
+                        break;
+                    }
+                    return refused(format!("{} is not a real directory", current.display()));
+                } else if !metadata.is_dir() {
                     return refused(format!("{} is not a real directory", current.display()));
                 }
             }
@@ -463,24 +477,43 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_rels: &[String]) -> Ru
                 refused(format!("{} is not a regular file", target.display()))
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        // NotFound: absent. ENOTDIR (20): a removed blocking file stands
+        // where a parent must be created; the target cannot exist yet.
+        Err(error) if error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(20) => Ok(()),
         Err(error) => Err(io_fail(error)),
     }
 }
 
-/// Removes `path` and the empty directories under it, deepest first.
-/// Refuses (leaving what it could not) on any non-directory entry.
-fn remove_empty_dir_tree(path: &Path) -> Result<(), String> {
+/// Collects `path` and the real directories under it, deepest first,
+/// refusing on any symlink or non-directory entry. A pre-pass, so a
+/// refusal (e.g. a file planted after validation) removes nothing; a
+/// directory planted after this pass is not in the list, and
+/// `remove_dir` on its parent then fails instead of deleting it.
+fn collect_empty_dirs(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!("{} is not a real directory", path.display()));
+    }
     for entry in fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
-        let kind = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?.file_type();
-        if kind.is_dir() && !kind.is_symlink() {
-            remove_empty_dir_tree(&entry.path())?;
-        } else {
-            return Err(format!("{} is not empty", path.display()));
-        }
+        collect_empty_dirs(&entry.path(), out)?;
     }
-    fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()))
+    out.push(path.to_path_buf());
+    Ok(())
+}
+
+/// Removes `path` and the empty directories under it, deepest first,
+/// recording each directory actually removed in `removed_dirs` (in
+/// removal order) so undo can recreate exactly the prior empty dirs,
+/// including after a mid-way failure.
+fn remove_empty_dir_tree(path: &Path, removed_dirs: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut dirs = Vec::new();
+    collect_empty_dirs(path, &mut dirs)?;
+    for dir in &dirs {
+        fs::remove_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        removed_dirs.push(dir.clone());
+    }
+    Ok(())
 }
 
 /// A staging directory beside (never inside) the tree it serves, removed
@@ -994,13 +1027,16 @@ fn undo_applied(
             None => {
                 let target = tree.join(rel);
                 match revalidate_target(tree, &target, true) {
-                    Ok(()) => {
-                        if fs::symlink_metadata(&target).is_ok() {
+                    Ok(()) => match fs::symlink_metadata(&target) {
+                        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
                             if let Err(error) = fs::remove_file(&target) {
                                 failures.push(format!("undoing {rel}: {error}"));
                             }
                         }
-                    }
+                        Ok(_) => failures.push(format!("undoing {rel}: target is not a regular file; left in place")),
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
+                        Err(error) => failures.push(format!("undoing {rel}: {error}")),
+                    },
                     Err(fail) => failures.push(fail_text(fail)),
                 }
             }
@@ -1117,6 +1153,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     let mut applied: Vec<(String, Option<Vec<u8>>)> = Vec::new();
     let mut removed: Vec<(String, Vec<u8>)> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let mut removed_dirs: Vec<PathBuf> = Vec::new();
     // Unblock first: apply the removes that stand where a restore
     // belongs (a file for a needed directory, or files under a needed
     // file), recording them for undo like any other remove.
@@ -1142,7 +1179,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         let target = tree.join(&record.rel);
         let is_dir = fs::symlink_metadata(&target).map(|m| m.is_dir() && !m.file_type().is_symlink()).unwrap_or(false);
         if is_dir {
-            if let Err(message) = remove_empty_dir_tree(&target) {
+            if let Err(message) = remove_empty_dir_tree(&target, &mut removed_dirs) {
                 return match undo_applied(tree, &applied, &removed, &created_dirs) {
                     Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
                     Err(undo) => Outcome::NotRecorded(format!("{message}; undo failed: {undo}")),
