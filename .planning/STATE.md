@@ -661,3 +661,43 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
   basis), and the `Shellcheck required` failure on main's
   `toolchain/test-e2e-structural.sh` (SC2034, from PR #55) is a
   main-side fix owed by its owning lane, not Phase 12.
+
+## W4 build: unit 16-06 landed - evidence write-back and boundary v1 freeze (2027-01-01)
+
+- The 16-09 sched_core defect found after landing: the
+  selftests were red on main itself (CI run 52959898637 on
+  PR #62's merge; create succeeded while GET answered EINVAL,
+  and the landed record's not-applied classification misread
+  the shape). Root cause, proven against the kernel ABI
+  (sched/core_sched.c), C probes on a live sched_core kernel,
+  and a harness linked against the baseline and fixed shim
+  objects: the shim forwarded the caller's scope as the prctl
+  type word for GET and SHARE_FROM, which the kernel defines
+  only at PIDTYPE_PID; there is no session scope (any type
+  word above PIDTYPE_PGID is EINVAL) and no EBUSY in the
+  interface; cookies are inherited across fork and exec, so
+  the probes' zero-cookie assumptions were wrong too. Fixed
+  in PR #66 (merged 1e21e3415, 2026-12-31): PIDTYPE_PID
+  passed for GET/SHARE_FROM, admitted scopes 0..2 with
+  scope 3 EINVAL pinned by new cases, the selftest probes
+  rebuilt on the true model, and the plan §4 / inventory §7
+  records corrected in the same PR. Review 5/5 in one round;
+  the rattle leg is green on main again. The same PR clears
+  the shellcheck-required red in toolchain/test-snapshot.sh
+  (landed with 12-04) that was failing the Muse Review gate
+  check despite its 5/5 verdicts.
+- Boundary v1 frozen (plan §6 freeze record): FFI-LIST.txt
+  SHA-256 9f7736e2d724a277573ff250a69c379f92873c7f35f3804ca86e87b122a9007a
+  at main 1e21e3415.
+- Phase 16 position: 16-01, 16-02, 16-03, 16-04, 16-06,
+  16-07, 16-08 and 16-09 are landed. 16-05 (parity
+  execution) remains, gated on the in-phase gate (a real
+  baseline: FND-04 evidenced and FND-05's three consecutive
+  passes recorded, through W3 execution on the build host);
+  the Phase 16 ROADMAP criterion stays unticked until
+  16-05's record exists, per the plan. The ROADMAP ticks
+  for 16-08 and 16-09, which lagged their landings
+  (PRs #45 and #62), are applied in this write-back.
+- 16-06 is Gate B for 17-06: Gate B is satisfied by this
+  landing. 17-06 remains gated on Gate A (the FND-05
+  host-load proof) - this landing does not open it.

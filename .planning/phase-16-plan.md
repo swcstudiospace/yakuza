@@ -360,7 +360,13 @@ baseline in the environment of §3.2.
 - **16-06 Evidence write-back and downstream freeze.** STATE.md and this
   plan updated with what the evidence shows; the boundary version (§6)
   frozen as v1 with its FFI-LIST hash; the ROADMAP Phase 16 criterion
-  ticked only on 16-05's record.
+  ticked only on 16-05's record. **Landed 2027-01-01**: the freeze
+  record is at the end of §6; the STATE.md W4 section for this unit
+  carries the evidence summary. With this unit, every Phase 16 unit
+  except 16-05 is landed; 16-05 stays gated on the in-phase gate
+  (FND-04/FND-05, W3 execution), and the Phase 16 success criterion
+  stays unticked until 16-05's record exists, as this bullet
+  provides.
 
 ## 5. CI legs: what "all-green" means for this phase
 
@@ -427,6 +433,20 @@ What later phases may assume, and what they may not:
   or a consumer needing a foreign call the inventory did not list —
   that call enters through a Phase 16 unit, never directly in the
   consumer.
+
+**Freeze record (unit 16-06, 2027-01-01).** Boundary version **v1**
+is frozen as of this record. The frozen boundary is `FFI-LIST.txt`
+at SHA-256
+`9f7736e2d724a277573ff250a69c379f92873c7f35f3804ca86e87b122a9007a`,
+the list as it stands on main at merge commit `1e21e3415` (PR #66,
+the 16-09 sched_core kernel-ABI fix — a contract correction inside
+two listed operations; no call was added, removed or renamed, so
+the list itself is unchanged by it). The freeze is recorded with
+every Phase 16 unit except 16-05 landed (16-05 is an execution
+record against this boundary, not a boundary change; its landing
+does not alter v1). Any later change to a listed call, contract,
+encoding or ownership rule increments the boundary version under
+the rule above and re-opens parity for every consumer.
 
 ## 7. Rattle capability research note (pinned release)
 

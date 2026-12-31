@@ -246,12 +246,12 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 - [x] 16-07: Mount and namespace operations for resource management (filed by 17-01,
   inventory §14 D1): mount/umount and the netns create/persist/enter pair as named
   layer operations under the §2 rules
-- [ ] 16-08: Signal a process by pidfd (filed by 17-01, inventory §14 D2):
+- [x] 16-08: Signal a process by pidfd (filed by 17-01, inventory §14 D2):
   `pidfd_send_signal` as one named operation — signal number in, lossless error out
-- [ ] 16-09: Core-scheduling prctl (filed by 17-01, inventory §14 D3): PR_SCHED_CORE
+- [x] 16-09: Core-scheduling prctl (filed by 17-01, inventory §14 D3): PR_SCHED_CORE
   create / share-from / get as named operations, the pinned native prctl subset
   covering name/dumpable/no-new-privs only
-- [ ] 16-06: Evidence write-back and the downstream freeze: boundary version v1 frozen with its
+- [x] 16-06: Evidence write-back and the downstream freeze: boundary version v1 frozen with its
   FFI-LIST hash; a boundary change re-opens parity for every consumer (Phases 17-20)
 
 #### Phase 17: Shim and runtime
