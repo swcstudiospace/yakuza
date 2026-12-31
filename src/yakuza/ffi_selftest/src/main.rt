@@ -1981,7 +1981,7 @@ fn run() -> u32 {
     // smoke did not already produce. The proved side's totality and
     // losslessness over marshalling inputs are the ffi crate's own
     // tests (errno_table_is_complete_and_lossless,
-    // exit_and_kvm_structures_refuse_every_malformed_shape).
+    // exit_and_kvm_structures_decode_sampled_shapes).
     {
         // Fresh pidfd per negative case (see `spawn_true_pidfd`): each
         // case closes its own handle, then makes exactly one use of the
@@ -2192,17 +2192,13 @@ fn run() -> u32 {
             Err(_) => cases.check("recv_fds with room for no descriptors is EINVAL", false),
         }
         let mut pidfd: i32 = -1;
-        // Linux execve of a directory is typically EACCES, but the
-        // shim's spawn path (open vs exec) may legitimately surface
-        // EISDIR or EINVAL instead, or an unnamed errno carried by
-        // number. Lossless crossing is what this case proves — the
-        // spawn is refused and the error arrives decoded, not one
-        // kernel/shim-specific errno.
+        // The shim spawns via posix_spawn/execve, and Linux execve of
+        // a directory is EACCES: pin that value, decoded by name.
         cases.check(
-            "spawn of a directory is refused, decoded losslessly",
+            "spawn of a directory is EACCES, decoded by name",
             matches!(
                 ffi::decode_errno(ffi_shim::yakuza_ffi_spawn(b"/tmp\0", b"", &mut pidfd)),
-                ffi::Errno::Access | ffi::Errno::IsDir | ffi::Errno::Invalid | ffi::Errno::Unknown(_)
+                ffi::Errno::Access
             ),
         );
         // An unnamed errno survives by number: KVM_GET_API_VERSION on
