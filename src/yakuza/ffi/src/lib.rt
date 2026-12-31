@@ -421,8 +421,11 @@ fn exit_and_kvm_structures_refuse_every_malformed_shape() {
     assert!(exit_core_dumped(&[2, 1, 255, 255, 0, 0, 0, 0]));
     assert!(matches!(parse_exit(&[255, 255, 255, 255, 255, 255, 255, 255]), ExitState::ExitInvalid));
     assert!(matches!(parse_exit(&[1, 0, 0, 1, 0, 0, 1, 0]), ExitState::ExitInvalid));
+    assert!(matches!(parse_kvm_exit(&[2, 0, 0, 0]), KvmExit::KvmIo));
     assert!(matches!(parse_kvm_exit(&[3, 0, 0, 0]), KvmExit::KvmHypercall));
     assert!(matches!(parse_kvm_exit(&[5, 0, 0, 0]), KvmExit::KvmHlt));
+    assert!(matches!(parse_kvm_exit(&[6, 0, 0, 0]), KvmExit::KvmMmio));
+    assert!(matches!(parse_kvm_exit(&[8, 0, 0, 0]), KvmExit::KvmShutdown));
     assert!(matches!(parse_kvm_exit(&[9, 0, 0, 0]), KvmExit::KvmFailEntry));
     assert!(matches!(parse_kvm_exit(&[10, 0, 0, 0]), KvmExit::KvmIntr));
     match parse_kvm_exit(&[0, 0, 0, 0]) {
