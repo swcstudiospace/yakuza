@@ -19,6 +19,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::{fs, process};
 
@@ -64,27 +65,37 @@ fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno
     }
 }
 
-fn read_text_file(path: &std::path::Path) -> Option<String> {
-    // Bounded read: a kernel config is well under this cap, and an
-    // oversized or crafted file must fail closed (None) rather than
-    // exhaust memory in read_to_end.
+/// Linux `O_NONBLOCK`: opening a FIFO read-only waits for a writer
+/// unless this is set (the ledger_verify/chainfile pattern).
+const O_NONBLOCK: i32 = 0o4000;
+
+/// Bounded, non-blocking read of a regular file only, returning its
+/// text and opened-file identity (dev, ino). A FIFO or other
+/// non-regular file (including a crafted symlink to one) fails
+/// closed (None) at the opened descriptor's metadata — promptly,
+/// never blocking on open — and an oversized file fails closed
+/// rather than exhausting memory in read_to_end.
+fn read_regular_text(path: &std::path::Path) -> Option<(String, u64, u64)> {
     const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
-    match fs::File::open(path) {
-        Ok(mut file) => {
-            let mut bytes: Vec<u8> = Vec::new();
-            match file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes) {
-                Ok(_) => {
-                    if (bytes.len() as u64) <= MAX_CONFIG_BYTES {
-                        Some(String::from_utf8_lossy(&bytes).into_owned())
-                    } else {
-                        None
-                    }
-                }
-                Err(_) => None,
-            }
-        }
-        Err(_) => None,
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
     }
+    let mut bytes: Vec<u8> = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if (bytes.len() as u64) > MAX_CONFIG_BYTES {
+        return None;
+    }
+    Some((
+        String::from_utf8_lossy(&bytes).into_owned(),
+        metadata.dev(),
+        metadata.ino(),
+    ))
 }
 
 /// The running kernel's CONFIG_SCHED_CORE setting as written in a
@@ -110,26 +121,51 @@ fn sched_core_config(text: &str) -> Option<bool> {
 /// probe alone cannot by itself prove a kernel built with
 /// CONFIG_SCHED_CORE is at fault, because a shim argument bug
 /// also answers EINVAL to such a command.
-fn kernel_has_sched_core() -> Option<bool> {
-    match read_text_file(std::path::Path::new("/proc/config")) {
-        Some(text) => match sched_core_config(&text) {
-            Some(found) => return Some(found),
-            None => {}
-        },
-        None => {}
+/// Corroboration for config evidence: any source stating the
+/// setting (Some(true)) wins; Some(false) is trusted only when at
+/// least two distinct files (different dev/ino, so a /proc/config
+/// symlink to the /boot file counts once) state it. A single
+/// forged or stale "is not set" line therefore fails closed.
+fn corroborated_config(evidence: &[(bool, (u64, u64))]) -> Option<bool> {
+    if evidence.iter().any(|(found, _)| *found) {
+        return Some(true);
     }
-    match read_text_file(std::path::Path::new("/proc/sys/kernel/osrelease")) {
-        Some(release) => {
-            let boot = format!("/boot/config-{}", release.trim());
-            match read_text_file(std::path::Path::new(&boot)) {
-                Some(text) => match sched_core_config(&text) {
-                    Some(found) => return Some(found),
-                    None => {}
-                },
-                None => {}
+    let mut identities: Vec<(u64, u64)> = Vec::new();
+    for (found, identity) in evidence {
+        if !*found && !identities.contains(identity) {
+            identities.push(*identity);
+        }
+    }
+    if identities.len() >= 2 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn kernel_has_sched_core() -> Option<bool> {
+    let mut evidence: Vec<(bool, (u64, u64))> = Vec::new();
+    if let Some((text, dev, ino)) = read_regular_text(std::path::Path::new("/proc/config")) {
+        if let Some(found) = sched_core_config(&text) {
+            evidence.push((found, (dev, ino)));
+        }
+    }
+    if let Some((release, _, _)) =
+        read_regular_text(std::path::Path::new("/proc/sys/kernel/osrelease"))
+    {
+        let release = release.trim();
+        let release_ok = !release.is_empty()
+            && release
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b'+');
+        if release_ok {
+            let boot = format!("/boot/config-{}", release);
+            if let Some((text, dev, ino)) = read_regular_text(std::path::Path::new(&boot)) {
+                if let Some(found) = sched_core_config(&text) {
+                    evidence.push((found, (dev, ino)));
+                }
             }
         }
-        None => {}
     }
     // /proc/config.gz is gzip-compressed and std has no decoder here;
     // decompress it through a piped child process instead of a
@@ -145,6 +181,13 @@ fn kernel_has_sched_core() -> Option<bool> {
     // The config path is a fixed argv element, never
     // interpolated into a shell string.
     const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+    // Regular-file check before any decompressor opens the path
+    // itself: a FIFO/non-regular /proc/config.gz is never spawned
+    // on, so the child cannot block forever opening it.
+    let gz_identity = match fs::metadata("/proc/config.gz") {
+        Ok(metadata) if metadata.is_file() => Some((metadata.dev(), metadata.ino())),
+        _ => None,
+    };
     for program in ["gzip", "zcat"] {
         let mut command = process::Command::new(program);
         if program == "gzip" {
@@ -176,13 +219,18 @@ fn kernel_has_sched_core() -> Option<bool> {
         let _ = child.wait();
         if read_ok && (bytes.len() as u64) <= MAX_CONFIG_BYTES {
             match sched_core_config(&String::from_utf8_lossy(&bytes)) {
-                Some(found) => return Some(found),
+                Some(found) => {
+                    if let Some(identity) = gz_identity {
+                        evidence.push((found, identity));
+                    }
+                    break;
+                }
                 None => {}
             }
         }
         continue;
     }
-    None
+    corroborated_config(&evidence)
 }
 
 /// Decimal text to a number, by hand (no parse dependency in
@@ -234,17 +282,55 @@ fn cookie_u64(bytes: &[u8]) -> u64 {
 /// hardcoded scope 1 in create or get, transposed the pid/type
 /// words, or resolved pid 0 to a named pid/PGID/SID fails here.
 /// Returns the child's exit code: 0 is pass, anything else fail.
-fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
-    if scope == 2 || scope == 3 {
-        if !is_success(ffi_shim::yakuza_ffi_setsid()) {
-            return 1;
-        }
+/// (pgrp, session) from /proc/self/stat text: fields 5 and 6,
+/// counted after the parenthesised comm (which may contain
+/// spaces or parens, so split after the last ')').
+fn stat_group_session(text: &str) -> Option<(u64, u64)> {
+    let rest = text.get(text.rfind(')')? + 1..)?;
+    let mut fields = rest.split_whitespace();
+    fields.next()?;
+    fields.next()?;
+    Some((parse_decimal_u64(fields.next()?), parse_decimal_u64(fields.next()?)?))
+}
+
+/// Member probe for scopes 2/3, spawned by the setsid leader
+/// below: this process inherits the leader's session/group, so
+/// its pgid/sid is the leader's pid, not its own (verified from
+/// /proc/self/stat, fail-closed). The leader holds a different
+/// TGID cookie (arg), so a shim resolving pid 0 via
+/// getpgrp()/getsid(0) or naming the caller's group/session
+/// would read the leader's cookie (get-before non-zero, create
+/// EBUSY) instead of acting on this caller as pid 0 must.
+fn sched_core_fresh_member_probe(scope_text: &str, cookie_text: &str) -> i32 {
+    let scope: u32 = match scope_text {
+        "2" => 2,
+        "3" => 3,
+        _ => return 1,
+    };
+    let leader_cookie = match parse_decimal_u64(cookie_text) {
+        Some(value) if value != 0 => value,
+        _ => return 1,
+    };
+    let (text, _, _) = match read_regular_text(std::path::Path::new("/proc/self/stat")) {
+        Some(found) => found,
+        None => return 1,
+    };
+    let (pgrp, session) = match stat_group_session(&text) {
+        Some(found) => found,
+        None => return 1,
+    };
+    let pid = process::id() as u64;
+    if scope == 2 && (pgrp == 0 || pgrp == pid) {
+        return 1;
+    }
+    if scope == 3 && (session == 0 || session == pid) {
+        return 1;
     }
     let mut before: Vec<u8> = vec![0; 16];
     if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before)) {
         return 1;
     }
-    if (0..8).any(|i| before[i] != 0) {
+    if (0..8).any(|i| before[i] != 0) || cookie_u64(&before) == leader_cookie {
         return 1;
     }
     if !matches!(
@@ -256,10 +342,66 @@ fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
     let mut after: Vec<u8> = vec![0; 16];
     if is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut after))
         && (0..8).any(|i| after[i] != 0)
+        && cookie_u64(&after) != leader_cookie
     {
         0
     } else {
         1
+    }
+}
+
+fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
+    if scope == 0 {
+        let mut before: Vec<u8> = vec![0; 16];
+        if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before)) {
+            return 1;
+        }
+        if (0..8).any(|i| before[i] != 0) {
+            return 1;
+        }
+        if !matches!(
+            ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(scope)),
+            ffi::Errno::Success
+        ) {
+            return 1;
+        }
+        let mut after: Vec<u8> = vec![0; 16];
+        if is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut after))
+            && (0..8).any(|i| after[i] != 0)
+        {
+            0
+        } else {
+            1
+        }
+    } else {
+        // Leader for the member probe: setsid makes this process
+        // session/group leader; it then holds a TGID cookie no
+        // member shares, and spawns the member probe above, whose
+        // pgid/sid (this pid) differs from its own pid. Probing
+        // pid 0 directly here as leader (pgid==sid==pid) could
+        // not distinguish pid-0 handling from explicit
+        // group/session resolution (F-68).
+        if !is_success(ffi_shim::yakuza_ffi_setsid()) {
+            return 1;
+        }
+        if !is_success(ffi_shim::yakuza_ffi_sched_core_create(1)) {
+            return 1;
+        }
+        let mut leader: Vec<u8> = vec![0; 16];
+        if !is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut leader))
+            || cookie_u64(&leader) == 0
+        {
+            return 1;
+        }
+        if sched_core_fresh_probe(
+            "--sched-core-fresh-scope-member",
+            &format!("{}", scope),
+            &format!("{}", cookie_u64(&leader)),
+        ) {
+            0
+        } else {
+            1
+        }
     }
 }
 
@@ -973,6 +1115,9 @@ fn main() {
             _ => process::exit(1),
         };
         process::exit(sched_core_fresh_scope_probe(scope));
+    }
+    if argv.len() >= 4 && argv[1] == "--sched-core-fresh-scope-member" {
+        process::exit(sched_core_fresh_member_probe(&argv[2], &argv[3]));
     }
     if argv.len() >= 4 && argv[1] == "--sched-core-fresh-share" {
         process::exit(sched_core_fresh_share_probe(&argv[2], &argv[3]));
