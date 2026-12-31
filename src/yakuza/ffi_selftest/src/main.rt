@@ -185,28 +185,125 @@ fn kernel_has_sched_core() -> Option<bool> {
     None
 }
 
-/// Real create/get at one non-TGID scope (0, 2 or 3), on the
-/// calling thread: get(scope) must succeed (pid 0 resolves to the
-/// caller at every scope, ffi_shim.c), create(scope) must succeed
-/// or be EBUSY (a cookie already exists for that scope/entity,
-/// e.g. the TGID cookie just created), and the following
-/// get(scope) must read back a non-zero cookie. A shim that
-/// refused the scope, transposed the pid/type words, or resolved
-/// pid 0 to a named pid/PGID/SID answers EINVAL/ESRCH/EPERM or
-/// reads zero here instead. Only called from the Success arm,
-/// where create(1) already proved a core-scheduling kernel.
-fn sched_core_scope_ok(scope: u32) -> bool {
+/// Decimal text to a number, by hand (no parse dependency in
+/// this dialect's std surface): None on any non-digit.
+fn parse_decimal_u64(text: &str) -> Option<u64> {
+    let mut value: u64 = 0;
+    for byte in text.bytes() {
+        if !(48..=57).contains(&byte) {
+            return None;
+        }
+        value = value * 10 + (byte - 48) as u64;
+    }
+    Some(value)
+}
+
+/// The first 8 cookie bytes as the kernel's little-endian u64.
+fn cookie_u64(bytes: &[u8]) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..8 {
+        value |= (bytes[i] as u64) << (8 * i);
+    }
+    value
+}
+
+/// Fresh-process probe for `scope` (0, 2 or 3), run in a
+/// re-execed child of this binary (see main): get(scope) must
+/// succeed with a zero cookie (a fresh process has none, and
+/// pid 0 resolves to the caller at every scope), create(scope)
+/// must SUCCEED — never merely EBUSY, which on this parent
+/// thread a pre-existing TGID cookie would answer regardless of
+/// the shim's scope mapping — and the following get(scope) must
+/// read back a non-zero cookie. A shim that refused the scope,
+/// hardcoded scope 1 in create or get, transposed the pid/type
+/// words, or resolved pid 0 to a named pid/PGID/SID fails here.
+/// Returns the child's exit code: 0 is pass, anything else fail.
+fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
     let mut before: Vec<u8> = vec![0; 16];
     if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before)) {
-        return false;
+        return 1;
     }
-    let created = ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(scope));
-    if !matches!(created, ffi::Errno::Success | ffi::Errno::Busy) {
-        return false;
+    if (0..8).any(|i| before[i] != 0) {
+        return 1;
+    }
+    if !matches!(
+        ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(scope)),
+        ffi::Errno::Success
+    ) {
+        return 1;
     }
     let mut after: Vec<u8> = vec![0; 16];
-    is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut after))
+    if is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut after))
         && (0..8).any(|i| after[i] != 0)
+    {
+        0
+    } else {
+        1
+    }
+}
+
+/// Fresh-process probe for share_from success, run in a
+/// re-execed child: get(1) must read zero (no cookie yet),
+/// share_from(`pid`, 1) must SUCCEED, and get(1) must then read
+/// back exactly the source process's cookie (`expected`). A
+/// shim that always answers EBUSY/EINVAL for a valid scope, or
+/// that breaks the PR_SCHED_CORE_SHARE_FROM path, fails here
+/// even though every failure-path case passes. Returns the
+/// child's exit code: 0 is pass, anything else fail.
+fn sched_core_fresh_share_probe(pid_text: &str, cookie_text: &str) -> i32 {
+    let pid = match parse_decimal_u64(pid_text) {
+        Some(value) if value <= 4294967295 => value as u32,
+        _ => return 1,
+    };
+    let expected = match parse_decimal_u64(cookie_text) {
+        Some(value) if value != 0 => value,
+        _ => return 1,
+    };
+    let mut before: Vec<u8> = vec![0; 16];
+    if !is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut before)) {
+        return 1;
+    }
+    if (0..8).any(|i| before[i] != 0) {
+        return 1;
+    }
+    if !matches!(
+        ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(pid, 1)),
+        ffi::Errno::Success
+    ) {
+        return 1;
+    }
+    let mut after: Vec<u8> = vec![0; 16];
+    if is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut after))
+        && cookie_u64(&after) == expected
+    {
+        0
+    } else {
+        1
+    }
+}
+
+/// Runs one fresh-process sched_core probe child (this binary
+/// re-execed with the probe argv main dispatches on) through
+/// the layer's own spawn/wait, and reports whether it exited 0.
+fn sched_core_fresh_probe(mode: &str, first: &str, second: &str) -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => return false,
+    };
+    let mut path: Vec<u8> = exe.into_bytes();
+    path.push(0);
+    let mut args: Vec<u8> = Vec::new();
+    args.extend_from_slice(mode.as_bytes());
+    args.push(0);
+    args.extend_from_slice(first.as_bytes());
+    args.push(0);
+    args.extend_from_slice(second.as_bytes());
+    args.push(0);
+    args.push(0);
+    match spawn_and_wait(&path, &args) {
+        Ok(ffi::ExitState::Exited(0)) => true,
+        _ => false,
+    }
 }
 
 /// Signalling through the handle: the live process is found, a bad
@@ -677,27 +774,41 @@ fn run() -> u32 {
                         ffi::Errno::Busy
                     ),
                 );
-                // Scopes 0, 2 (PGID) and 3 (SID) get the same
-                // real-call treatment as scope 1 above, on this
-                // thread via pid 0 (see sched_core_scope_ok): a
-                // pid-0/PGID or pid-0/SID dispatch bug in the shim
-                // (refused scope, transposed words, pid 0 resolved
-                // to a named group/session) fails here instead of
-                // passing untested. PGID/SID are group/session-wide,
-                // so the cross-thread distinction scope 1 gets is
-                // meaningless for them; same-thread create/readback
-                // is the observable contract.
+                // share_from SUCCESS needs a caller with no
+                // cookie yet, which this process no longer is:
+                // a fresh re-execed child (zero cookie) adopts
+                // this process's cookie and must read back
+                // exactly it (see sched_core_fresh_share_probe).
+                // Run it before the PGID/SID probes below, whose
+                // group/session-wide creates would retarget this
+                // process's cookie.
+                cases.check(
+                    "sched_core share_from into a fresh process adopts the source cookie",
+                    sched_core_fresh_probe(
+                        "--sched-core-fresh-share",
+                        &format!("{}", process::id()),
+                        &format!("{}", cookie_u64(&cookie)),
+                    ),
+                );
+                // Scopes 0, 2 (PGID) and 3 (SID) likewise run in
+                // a fresh process per scope with no cookie: on
+                // this thread create would only answer EBUSY
+                // (the TGID cookie above) and get would read that
+                // pre-existing cookie regardless of the shim's
+                // scope mapping, so a successful create at each
+                // scope is verified in the child instead (see
+                // sched_core_fresh_scope_probe).
                 cases.check(
                     "sched_core create/get at scope 0 via pid 0 acts on the caller",
-                    sched_core_scope_ok(0),
+                    sched_core_fresh_probe("--sched-core-fresh-scope", "0", ""),
                 );
                 cases.check(
                     "sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller",
-                    sched_core_scope_ok(2),
+                    sched_core_fresh_probe("--sched-core-fresh-scope", "2", ""),
                 );
                 cases.check(
                     "sched_core create/get at scope 3 (SID) via pid 0 acts on the caller",
-                    sched_core_scope_ok(3),
+                    sched_core_fresh_probe("--sched-core-fresh-scope", "3", ""),
                 );
             }
             // ENOSYS/EOPNOTSUPP/ENODEV mean "no core scheduling here"
@@ -724,6 +835,7 @@ fn run() -> u32 {
                     cases.check("a created cookie reads back non-zero", false);
                     cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
                     cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                    cases.check("sched_core share_from into a fresh process adopts the source cookie", false);
                     cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
                     cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
                     cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
@@ -740,6 +852,7 @@ fn run() -> u32 {
                         "share_from the caller's own process with an active cookie is EBUSY",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
+                    cases.note("sched_core share_from into a fresh process adopts the source cookie", "the runner's kernel refuses core scheduling, decoded losslessly");
                     cases.note("sched_core create/get at scope 0 via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
                     cases.note("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
                     cases.note("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
@@ -777,6 +890,7 @@ fn run() -> u32 {
                         "share_from the caller's own process with an active cookie is EBUSY",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
+                    cases.note("sched_core share_from into a fresh process adopts the source cookie", "the runner's kernel refuses core scheduling, decoded losslessly");
                     cases.note("sched_core create/get at scope 0 via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
                     cases.note("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
                     cases.note("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
@@ -788,6 +902,7 @@ fn run() -> u32 {
                     cases.check("a created cookie reads back non-zero", false);
                     cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
                     cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                    cases.check("sched_core share_from into a fresh process adopts the source cookie", false);
                     cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
                     cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
                     cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
@@ -798,6 +913,7 @@ fn run() -> u32 {
                 cases.check("a created cookie reads back non-zero", false);
                 cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
                 cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                cases.check("sched_core share_from into a fresh process adopts the source cookie", false);
                 cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
                 cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
                 cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
@@ -810,5 +926,22 @@ fn run() -> u32 {
 }
 
 fn main() {
+    // Fresh-process sched_core probes: sched_core_fresh_probe
+    // re-execs this binary with a probe argv; run the probe and
+    // exit with its verdict instead of the case list. A probe
+    // child inherits no cookie from the parent that created one.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() >= 3 && argv[1] == "--sched-core-fresh-scope" {
+        let scope: u32 = match argv[2].as_str() {
+            "0" => 0,
+            "2" => 2,
+            "3" => 3,
+            _ => 1,
+        };
+        process::exit(sched_core_fresh_scope_probe(scope));
+    }
+    if argv.len() >= 4 && argv[1] == "--sched-core-fresh-share" {
+        process::exit(sched_core_fresh_share_probe(&argv[2], &argv[3]));
+    }
     process::exit(run() as i32);
 }

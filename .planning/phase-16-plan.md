@@ -335,7 +335,11 @@ baseline in the environment of §3.2.
   `yakuza_ffi_sched_core_get`: PR_SCHED_CORE as three named operations,
   scope words admitted by the shim. Landed with its real-call cases
   in `ffi_selftest`: get/create at every admitted scope (1
-  cross-thread; 0, 2/PGID and 3/SID on the caller via pid 0), the
+  cross-thread; 0, 2/PGID and 3/SID each in a fresh process
+  with no cookie, where create must succeed — EBUSY on the
+  cookie-holding caller would mask a scope-mapping bug — and
+  share_from succeeding into a fresh process, which adopts the
+  source process's cookie), the
   create call's target (pid 0, the calling process) and the
   single-u64 cookie layout are as landed in `ffi_shim.c` / `lib.rt`.
 - **16-06 Evidence write-back and downstream freeze.** STATE.md and this
