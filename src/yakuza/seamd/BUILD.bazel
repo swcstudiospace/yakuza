@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The unproved shell of the Phase 17 hypervisor seam helper (unit
+# 17-04): a unix-socket server around //seam's helper decisions. The
+# stand-in answers from the core's canned shapes; the real helper
+# hosts the Rust hypervisor crate behind the same protocol (Phase
+# 19's substitution point).
+rattle_binary(
+    name = "seamd",
+    cc_deps = [],
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//seam",
+        "@rattle//library/std",
+    ],
+)

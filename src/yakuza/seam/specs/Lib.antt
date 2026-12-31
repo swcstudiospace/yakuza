@@ -1,0 +1,20 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the seam core promises. This file and the contracts in src/ are the claim; proofs/ only
+-- shows that the code meets it. The contract is the seam's status table (phase-17-plan §4,
+-- unit 17-04): every named refusal crosses the socket with its own number, so the runtime can
+-- tell a dead helper from an absent one and a lifecycle refusal from a malformed frame without
+-- reading prose. The lifecycle table, the frame codec's totality and the client/helper
+-- decisions are pinned by the crate's tests and the structural fixture replay in CI, in the
+-- shape the shim crate set: a proved crate need not contract every function.
+
+from Prim.Native.Nat use ℕ
+from Rattle.seam.types use Error, HelperAbsent, HelperDied, Malformed, Unimplemented, VmmFailure, WrongState
+
+abbrev pub status_code : Error → ℕ
+status_code VmmFailure = 2
+status_code Malformed = 3
+status_code WrongState = 9
+status_code Unimplemented = 12
+status_code HelperDied = 13
+status_code HelperAbsent = 14

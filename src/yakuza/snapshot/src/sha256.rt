@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! SHA-256 (FIPS 180-4) of a byte string of any length.
+//!
+//! The compression rounds are the ledger's (`ledger/src/sha256.rt`, same
+//! constants, same ring schedule), generalised from that module's single
+//! 43-byte record to any input: full 64-byte blocks are compressed as they
+//! come, and the tail is padded into one or two final blocks. It never
+//! panics and it ends; a chunk that does not view as a block, or an input
+//! over `MAX_BYTES`, is `None`, never a digest of a truncated input. That
+//! it computes SHA-256 is not proved: the tests
+//! in `snapshot_tool` compare it with digests from another implementation
+//! (FIPS vectors and Python's hashlib).
+//!
+//! The shapes here are the ones the proof tactic discharges: fixed-size
+//! blocks move by `try_from` and by constant-index copies, never by a
+//! length-checked copy from a variable slice, and the ring is built word
+//! by word, as in the ledger module — an earlier form that filled the
+//! ring and the padding through enumerating loops left goals the tactic
+//! does not prove (unit 12-02's first CI run).
+
+/// The round constants: the first 32 bits of the fractional parts of the cube roots of the
+/// first 64 primes.
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// The state before the first block: the first 32 bits of the fractional parts of the square
+/// roots of the first 8 primes.
+const START: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// One block of the compression function, in the ledger module's ring form.
+fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    // The message schedule needs only the last 16 words, so they are kept in a ring.
+    let mut ring: [u32; 16] = [
+        u32::from_be_bytes([block[0], block[1], block[2], block[3]]),
+        u32::from_be_bytes([block[4], block[5], block[6], block[7]]),
+        u32::from_be_bytes([block[8], block[9], block[10], block[11]]),
+        u32::from_be_bytes([block[12], block[13], block[14], block[15]]),
+        u32::from_be_bytes([block[16], block[17], block[18], block[19]]),
+        u32::from_be_bytes([block[20], block[21], block[22], block[23]]),
+        u32::from_be_bytes([block[24], block[25], block[26], block[27]]),
+        u32::from_be_bytes([block[28], block[29], block[30], block[31]]),
+        u32::from_be_bytes([block[32], block[33], block[34], block[35]]),
+        u32::from_be_bytes([block[36], block[37], block[38], block[39]]),
+        u32::from_be_bytes([block[40], block[41], block[42], block[43]]),
+        u32::from_be_bytes([block[44], block[45], block[46], block[47]]),
+        u32::from_be_bytes([block[48], block[49], block[50], block[51]]),
+        u32::from_be_bytes([block[52], block[53], block[54], block[55]]),
+        u32::from_be_bytes([block[56], block[57], block[58], block[59]]),
+        u32::from_be_bytes([block[60], block[61], block[62], block[63]]),
+    ];
+
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    let mut f = state[5];
+    let mut g = state[6];
+    let mut h = state[7];
+    let mut slot: usize = 0;
+    let mut first_block = true;
+    for &constant in &K {
+        let here = slot % 16;
+        if !first_block {
+            let early = ring[slot.wrapping_add(1) % 16];
+            let late = ring[slot.wrapping_add(14) % 16];
+            let low = early.rotate_right(7) ^ early.rotate_right(18) ^ (early >> 3);
+            let high = late.rotate_right(17) ^ late.rotate_right(19) ^ (late >> 10);
+            ring[here] = ring[here]
+                .wrapping_add(low)
+                .wrapping_add(ring[slot.wrapping_add(9) % 16])
+                .wrapping_add(high);
+        }
+        let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let choose = (e & f) ^ (!e & g);
+        let mixed = h
+            .wrapping_add(sum1)
+            .wrapping_add(choose)
+            .wrapping_add(constant)
+            .wrapping_add(ring[here]);
+        let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(mixed);
+        d = c;
+        c = b;
+        b = a;
+        a = mixed.wrapping_add(sum0).wrapping_add(majority);
+        slot = slot.wrapping_add(1) % 16;
+        if slot == 0 {
+            first_block = false;
+        }
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+/// The largest input this module digests: the shell's per-file bound
+/// (2^31 bytes, phase-12-plan §3.1), enforced here so an oversized input
+/// is refused before any hashing rather than hashed repeatedly.
+const MAX_BYTES: usize = 2_147_483_648;
+
+/// The digest of `data`, or `None` if `data` exceeds `MAX_BYTES` or a
+/// full block does not view as `[u8; 64]` — never a digest of a
+/// truncated or padded substitute, and never a silently skipped block.
+pub fn digest(data: &[u8]) -> Option<[u8; 32]> {
+    if data.len() > MAX_BYTES {
+        return None;
+    }
+    let mut state = START;
+    let mut blocks = data.chunks_exact(64);
+    for chunk in &mut blocks {
+        // A chunk of `chunks_exact(64)` is 64 bytes by construction, but
+        // that is the conversion's to say: on `Err` refuse (the ledger's
+        // let-else pattern), never skip the block and digest as if the
+        // tail arithmetic alone described the input.
+        let Ok(block) = <[u8; 64]>::try_from(chunk) else {
+            return None;
+        };
+        compress(&mut state, &block);
+    }
+
+    // The tail: what is left after the full blocks, a one bit, zeros, and
+    // the length in bits, in one final block if the length fits and two
+    // if it does not. The tail is taken by length, not by the iterator's
+    // remainder: the tactic knows a remainder of `% 64` is under 64, and
+    // does not know that of `chunks_exact`'s remainder (12-02's second
+    // CI run).
+    let tail_len = data.len() % 64;
+    let tail = &data[data.len() - tail_len..];
+    let mut block = [0u8; 64];
+    for index in 0..tail_len {
+        block[index] = tail[index];
+    }
+    block[tail_len] = 0x80;
+    let bits = (data.len() as u64).wrapping_mul(8).to_be_bytes();
+    if tail_len < 56 {
+        block[56..64].copy_from_slice(&bits);
+        compress(&mut state, &block);
+    } else {
+        compress(&mut state, &block);
+        let mut last = [0u8; 64];
+        last[56..64].copy_from_slice(&bits);
+        compress(&mut state, &last);
+    }
+
+    let mut out = [0u8; 32];
+    out[0..4].copy_from_slice(&state[0].to_be_bytes());
+    out[4..8].copy_from_slice(&state[1].to_be_bytes());
+    out[8..12].copy_from_slice(&state[2].to_be_bytes());
+    out[12..16].copy_from_slice(&state[3].to_be_bytes());
+    out[16..20].copy_from_slice(&state[4].to_be_bytes());
+    out[20..24].copy_from_slice(&state[5].to_be_bytes());
+    out[24..28].copy_from_slice(&state[6].to_be_bytes());
+    out[28..32].copy_from_slice(&state[7].to_be_bytes());
+    Some(out)
+}

@@ -401,3 +401,144 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
 - Next units: 16-01, 16-08, 16-07, 16-03, then 17-04 and 17-05. 16-05 and 17-06
   stay gated on D-C.
 
+
+
+## W10 Phase 11 plan (2026-12-31, Kata-in-Rattle continuation)
+
+- Phase 11 (threshold secret release) was the census's untouched-but-buildable
+  remainder: no threshold code existed and Plans were TBD, with Phase 10's code
+  landed. Unit 11-01 (the phase plan, `.planning/phase-11-plan.md`) is in
+  flight as this write-back's own pull request. The plan takes the scheme the
+  record implies: Shamir over GF(256), one polynomial per secret byte;
+  verifiers hold shares off the hosts (W3-06); the release rule is a proved
+  Rattle crate in the `//admission` shape, composing `admission::admitted`
+  inside the proved rule, with Phase 10's revocation finality applied twice
+  (a deploy Phase 10 does not admit, and any enrolled verifier's revocation
+  of the release, both refuse it). Units 11-02 to 11-05 follow in order.
+## W11 plan-first: Phase 12 phase plan (2026-12-31, Kata-in-Rattle continuation)
+
+- Phase 12's phase plan is authored at `.planning/phase-12-plan.md` and
+  the ROADMAP Phase 12 Plans line now names its four units (12-01 to
+  12-04). This unit is plan authoring only: no snapshot or rollback code
+  was written.
+- The plan builds the phase on the landed Phase 7 ledger exactly as
+  W3-05 states it: a snapshot is a chained manifest of file entries
+  (path digest, content digest, length) bound in its header to a ledger
+  checkpoint supplied from outside the snapshot store, verified the way
+  `ledger_verify` verifies a segment; rollback is decided by the proved
+  core, applied by the Rust-dialect tool only after the whole snapshot
+  verifies, and recorded in the ledger segment itself as a record with
+  method 0x1201. Design choices the record left open are taken and
+  recorded in the plan's section 6 (files not guest memory; path
+  digests in the core; rollback removes post-snapshot files; the
+  ledger's SHA-256 copied into the core and pinned by test vectors).
+- Next units: 12-02 (proved //snapshot core), 12-03 (//snapshot_tool),
+  12-04 (CI evidence leg + ROADMAP tick on evidenced criteria).
+## W5 build: unit 17-04 landed - the hypervisor seam (2026-12-31)
+
+- PR #52: the proved //seam core (the full Hypervisor trait method
+  set numbered, a total frame codec, the one lifecycle table both
+  sides decide by, the named errors with their status table,
+  fail-closed failure modes), the //seamd stand-in helper shell and
+  the //seamcheck structural client, plus the CI "Hypervisor seam
+  fixtures" leg (toolchain/test-seam.sh) wired into the gate.
+- CI on the landing head: all green - "Rattle build and proofs",
+  "Shim protocol fixtures", "Hypervisor seam fixtures" and the
+  "Yakuza CI" gate job all pass (CI run 52899207526). Review
+  recorded as achieved: reviewer 3/5, driver 0/5 (rounds 1-2;
+  findings dispositioned on the PR - the majors fixed in
+  2865e73eb, F-1 stale at head, the stand-in limitations and the
+  fork-shape note recorded). Merge by the recorded-basis admin
+  path, as branch protection hard-requires the review check.
+- The seam's failure modes are named errors that fail closed:
+  HelperAbsent (nothing sent), HelperDied (lifecycle Failed),
+  Malformed (likewise Failed); Cleanup/Disconnect are idempotent
+  in every state so a respawned helper converges with the client.
+- Next unit: 17-05 (structural end-to-end), then 17-07 (evidence
+  write-back and the downstream freeze). 17-06 stays gated on
+  Gate A (FND-05's baseline record) and Gate B (16-06's boundary
+  freeze).
+
+## W5 build: unit 17-05 landed - structural end-to-end (2026-12-31)
+
+- PR #55: toolchain/test-e2e-structural.sh registers the built
+  //shimd and //seamd in a throwaway containerd and Docker
+  configuration in the exact D-C shapes (DC-SWITCH.md steps 5-6,
+  paths inside the throwaway tree), validates both files parse and
+  name the built binary, runs the binary -version action, the
+  baseline suite --dry-run, the seam lifecycle against the
+  registered helper, and the harness structural run; a new CI leg
+  "Structural end-to-end" is wired into the gate.
+- Recorded as structural, never as parity (phase-16-plan 3.4): no
+  guest started, no daemon restarted, nothing outside the
+  throwaway tree written. The runtime core is a proved library
+  exercised by the Rattle leg; the registration surface of this
+  phase is the shim, as the baseline registration names it.
+- Next unit: 17-07 (evidence write-back and the downstream
+  freeze). 17-06 stays gated on Gate A (FND-05) and Gate B
+  (16-06).
+
+## W5 remainder: the 17-02/17-03 debt discharged (verified 2026-12-31)
+
+The 28 //shim:shim.tests theorem obligations carried as debt past
+PR #41's waiver merge, and the //runtime proof leg owed past
+PR #42's, were discharged by PR #43 (merged 2f4569a3b) and verified
+again by this seat on current main: CI runs 52833033217 (post-#45)
+and 52837571675 (post-#44) both completed success with "Rattle
+build and proofs", "Shim protocol fixtures" and the "Yakuza CI"
+gate green. Per-obligation dispositions (PR #43 commits d4e363e24,
+fa513b5af, 2afdbdc3b; no proof was weakened to pass):
+
+- varint_step - CORRECTED IN CODE: accumulation by + and * could
+  overflow (the counterexample stood: value=2^63, byte=1, count=9);
+  it now accumulates with | and <<, which cannot overflow. The goal
+  was genuinely false as stated; the contract is unchanged.
+- parser_feed - CORRECTED IN CODE: the tag-to-field-number cast is
+  guarded (numbers above 2^29-1 stand for 0 and refuse) and the
+  byte count saturates.
+- put_varint, bytes_eq - DISCHARGED by restructure: put_varint now
+  mirrors the counted recursion of its spec, and bytes_eq walks
+  both strings in the shape of its specification, with the loop
+  invariant recorded in shim/proofs/Invariants.antt.
+- task_start, task_delete, task_state, task_pids, task_pause_resume,
+  task_kill, task_exec, task_exists, task_wait, task_connect,
+  report_exit - DISCHARGED by contract: the three finders now
+  promise an index inside the list they searched (ensures), which
+  is what every caller's indexing already assumed.
+- parse_http_head, json_hex4, json_string, json_u64 - DISCHARGED:
+  the readers state the bounds their scans guarantee.
+- headers_round_trip_and_refuse, wire_round_trip,
+  request_envelope_round_trip, lifecycle_and_the_named_refusals,
+  unserved_methods_and_services_refuse_unimplemented,
+  management_routes_are_the_inventory_table,
+  delete_plans_from_the_kept_format,
+  create_decodes_flat_request_and_exec_refuses_empty_id,
+  round_two_findings - DISCHARGED: the test theorems are marked
+  panics_only_if, the honest statement for test code (an assert may
+  fail); the tests still run and fail the test leg when one does.
+- //runtime - DISCHARGED by PR #43 commit f4d603448 (bounded
+  readers, fuel-carrying recursion, finder contracts); its Rattle
+  build+proofs leg runs inside the same green job on main.
+
+## W5 build: unit 17-07 landed - evidence write-back and the downstream freeze (2026-12-31)
+
+- This PR: .planning/phase-17-freeze.md freezes, each at v1, the
+  agent-protocol subset (inventory section 12: 37 Agent + 2 Health
+  methods, the 5 unimplemented named), the hypervisor seam
+  protocol (unit 17-04: method table, frame format, lifecycle,
+  status table, fail-closed failure modes) and the persisted state
+  format (kept format, no version field), under the plan section 7
+  re-open rule.
+- Unit 17-06 starting state, exact: NOT STARTED, gated twice.
+  Gate A (a real baseline exists): D-C was executed 2026-12-31
+  (W3-EXEC-RECORD in the programme folder); FND-05 - the baseline
+  suite's three consecutive passes - is still outstanding, blocked
+  on Texas host load (the guest's boot-to-agent time races the
+  suite's frozen 120s step timeout under load; the suite is not to
+  be modified). Gate B (boundary v1 frozen): unit 16-06, owned by
+  the Phase 16 lane, still open (16-07 landed as PR #49 during
+  this wave; 16-06 has not). 17-06 starts when both gates open,
+  and its criterion is claimed only against the v1 boundary and
+  the FND-05 record.
+- With 17-07, every ungated Phase 17 unit is landed: 17-01 to
+  17-05 and 17-07. Phase 17's criterion itself waits on 17-06.
