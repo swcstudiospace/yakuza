@@ -3554,6 +3554,17 @@ fn verify_holds(store: &Path, segment: &Path, at: &ledger::Checkpoint) -> Run<St
     ))
 }
 
+/// F-100: an empty path argument is a usage error, never a path:
+/// `resolved_path("")` is the cwd while fs operations on `""` fail
+/// with ENOENT, so `beside_lock_path("")` derives a lock beside the
+/// cwd and `preflight_segment("")` takes the missing-segment branch;
+/// a rollback with an empty segment would then apply every tree
+/// change before failing to record. `main` rejects these before
+/// dispatch, exiting 2 before anything is touched.
+fn any_empty_path(paths: &[&str]) -> bool {
+    paths.iter().any(|path| path.is_empty())
+}
+
 fn main() {
     // `args_os`, not `args`: a non-UTF8 argument is a usage error (2),
     // never a panic from `env::args`.
@@ -3569,6 +3580,10 @@ fn main() {
     let args: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match args.as_slice() {
         [_, "capture", tree, store, count, head] => {
+            if any_empty_path(&[tree, store]) {
+                eprintln!("usage: snapshot_tool capture <tree> <store> <count> <head, 64 hexadecimal digits>");
+                process::exit(2);
+            }
             let Some(at) = checkpoint(count, head) else {
                 eprintln!("usage: snapshot_tool capture <tree> <store> <count> <head, 64 hexadecimal digits>");
                 process::exit(2);
@@ -3579,6 +3594,12 @@ fn main() {
             }
         }
         [_, "verify", store, segment, count, head] => {
+            if any_empty_path(&[store, segment]) {
+                eprintln!(
+                    "usage: snapshot_tool verify <store> <segment-file> <count> <head, 64 hexadecimal digits>"
+                );
+                process::exit(2);
+            }
             let Some(at) = checkpoint(count, head) else {
                 eprintln!(
                     "usage: snapshot_tool verify <store> <segment-file> <count> <head, 64 hexadecimal digits>"
@@ -3591,6 +3612,10 @@ fn main() {
             }
         }
         [_, "rollback", tree, store, count, head, segment] => {
+            if any_empty_path(&[tree, store, segment]) {
+                eprintln!("usage: snapshot_tool rollback <tree> <store> <count> <head, 64 hexadecimal digits> <segment-file>");
+                process::exit(2);
+            }
             let Some(at) = checkpoint(count, head) else {
                 eprintln!("usage: snapshot_tool rollback <tree> <store> <count> <head, 64 hexadecimal digits> <segment-file>");
                 process::exit(2);
@@ -4884,6 +4909,21 @@ mod tests {
         fs::set_permissions(&segdir, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(result.is_ok());
         assert!(!segdir.join("segment.snapshot-lock").exists());
+    }
+
+    #[test]
+    fn an_empty_path_argument_is_rejected_before_dispatch() {
+        // F-100: every tree/store/segment position `main` guards, so
+        // no empty path reaches `resolved_path`/`beside_lock_path`.
+        assert!(any_empty_path(&["", "store"])); // capture <tree>
+        assert!(any_empty_path(&["tree", ""])); // capture <store>
+        assert!(any_empty_path(&["", "segment"])); // verify <store>
+        assert!(any_empty_path(&["store", ""])); // verify <segment-file>
+        assert!(any_empty_path(&["", "store", "segment"])); // rollback <tree>
+        assert!(any_empty_path(&["tree", "", "segment"])); // rollback <store>
+        assert!(any_empty_path(&["tree", "store", ""])); // rollback <segment-file>
+        assert!(!any_empty_path(&["tree", "store", "segment"]));
+        assert!(!any_empty_path(&[".", "store"]));
     }
 }
 
