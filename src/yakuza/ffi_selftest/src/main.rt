@@ -140,9 +140,10 @@ fn kernel_has_sched_core() -> Option<bool> {
     // continues to the next program, so a huge or crafted
     // config.gz cannot exhaust memory or hang this case and a
     // gzip-specific failure cannot prevent the zcat attempt; only
-    // a successful bounded read returns a result, and failing
-    // that both attempts fail closed (None). The config path is a
-    // fixed argv element, never interpolated into a shell string.
+    // a successful bounded read that yields a config returns
+    // early, and failing that both attempts fail closed (None).
+    // The config path is a fixed argv element, never
+    // interpolated into a shell string.
     const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
     for program in ["gzip", "zcat"] {
         let mut command = process::Command::new(program);
@@ -174,7 +175,10 @@ fn kernel_has_sched_core() -> Option<bool> {
         let _ = child.kill();
         let _ = child.wait();
         if read_ok && (bytes.len() as u64) <= MAX_CONFIG_BYTES {
-            return sched_core_config(&String::from_utf8_lossy(&bytes));
+            match sched_core_config(&String::from_utf8_lossy(&bytes)) {
+                Some(found) => return Some(found),
+                None => {}
+            }
         }
         continue;
     }
