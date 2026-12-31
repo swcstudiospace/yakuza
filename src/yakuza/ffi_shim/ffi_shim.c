@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/kvm.h>
 #include <sched.h>
 #include <signal.h>
@@ -139,6 +140,11 @@ static int null_streams(posix_spawn_file_actions_t *actions) {
 uint32_t yakuza_ffi_spawn(const uint8_t *path, size_t path_len,
                           const uint8_t *args, size_t args_len,
                           int32_t *out_pidfd) {
+  // NULL with len > 0 (reachable only through the C ABI) is EINVAL,
+  // as in wire_dup, rather than a dereference in build_argv.
+  if ((path_len > 0 && path == NULL) || (args_len > 0 && args == NULL)) {
+    return as_errno(EINVAL);
+  }
   char *path_copy = NULL;
   char **argv = build_argv(path, path_len, args, args_len, &path_copy);
   if (argv == NULL) {
@@ -311,6 +317,9 @@ fail: {
 uint32_t yakuza_ffi_confine_and_exec(const uint8_t *path, size_t path_len,
                                      const uint8_t *args, size_t args_len,
                                      uint32_t flags, int32_t *out_pidfd) {
+  if ((path_len > 0 && path == NULL) || (args_len > 0 && args == NULL)) {
+    return as_errno(EINVAL);
+  }
   char *path_copy = NULL;
   char **argv = build_argv(path, path_len, args, args_len, &path_copy);
   if (argv == NULL) {
@@ -414,16 +423,22 @@ uint32_t yakuza_ffi_pidfd_signal(int32_t pidfd, uint32_t signal) {
 // manager. These are not the confinement set of a container start
 // (that is confine_and_exec); they are named operations of their own,
 // under the same rules: strings cross in the layer's wire form (a
-// NUL-terminated byte string; an empty buffer where the C call takes
-// NULL), every failure is the raw errno, and nothing is retried.
+// NUL-terminated byte string; for mount data the ONLY empty form is
+// the empty buffer, which crosses as NULL, and a lone NUL is EINVAL
+// — see wire_dup), every failure is the raw errno, and nothing is
+// retried.
 //
 // Reads the wire length of one string argument: the index of its NUL,
-// or -1 when the buffer holds no NUL (the proved side checks the form
-// before the call; the shim refuses a malformed buffer rather than
-// reading past it).
+// or -1 when the buffer holds no NUL or holds bytes after that NUL
+// (the proved side checks the form before the call; the shim refuses
+// a malformed buffer rather than reading past it or silently
+// truncating trailing bytes).
 static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
   for (size_t i = 0; i < len; i++) {
     if (bytes[i] == '\0') {
+      if (i + 1 != len) {
+        return -1;
+      }
       *out = i;
       return 0;
     }
@@ -431,63 +446,134 @@ static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
   return -1;
 }
 
-// Copies one wire-form string into a NUL-terminated buffer. An empty
-// buffer yields NULL (the C call's "no string" case) when allow_empty
-// is set, and is EINVAL otherwise.
-static uint32_t wire_copy(const uint8_t *bytes, size_t len, int allow_empty,
-                          char *buf, size_t buf_len) {
+// Heap-copies one wire-form string into a NUL-terminated buffer sized
+// exactly to it; the caller owns and frees it (free(NULL) is a no-op).
+// No stack buffer, and a finite cap far above PATH_MAX (1 MiB of
+// wire bytes): within it an overlong string reaches the kernel,
+// which reports its own errno (e.g. ENAMETOOLONG for a path past
+// PATH_MAX) instead of a shim-invented EINVAL, so no
+// truncation-class failure is masked as a malformed-buffer error.
+// Past the cap the answer is ENAMETOOLONG without scanning or
+// copying the caller's claimed length, so a huge buffer cannot
+// force a huge allocation the kernel would have rejected cheaply.
+// EINVAL is reserved for the malformed wire form (no NUL, bytes after
+// the NUL, or a lone NUL where a string is required); allocation
+// failure is ENOMEM. `empty_mode` says what an empty buffer means:
+// 0 is EINVAL (a string is required), 1 yields NULL (the C call's "no
+// string" case, e.g. mount data), and 2 yields an allocated empty
+// string. Mode 2 is for mount source/fstype: the kernel's
+// copy_mount_string rejects NULL for a fresh mount, while "" is the
+// dummy source it accepts, so an empty buffer there must cross as ""
+// and never as NULL. Contract for empty mount data (mode 1): the
+// empty buffer is the ONLY empty wire form and crosses as NULL; a
+// lone NUL is EINVAL, so no "" data form is reachable and the two
+// spellings of "empty" cannot silently mean different things. (In
+// mode 2 both spellings give "" unconditionally, so they agree.)
+// A lone NUL is therefore EINVAL in modes 0 and 1, "" only in 2.
+static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
+                         char **out) {
+  *out = NULL;
+  // The C ABI can carry NULL with len > 0 (the Rust safe wrappers'
+  // &[u8] cannot): refuse it as EINVAL rather than dereferencing it
+  // in wire_len. NULL with len == 0 is the empty form and stays valid.
+  if (bytes == NULL && len > 0) {
+    return as_errno(EINVAL);
+  }
   if (len == 0) {
-    if (allow_empty) {
-      buf[0] = '\0';
+    if (empty_mode == 1) {
       return 0;
     }
-    return as_errno(EINVAL);
+    if (empty_mode == 0) {
+      return as_errno(EINVAL);
+    }
+    char *empty = malloc(1);
+    if (empty == NULL) {
+      return as_errno(ENOMEM);
+    }
+    empty[0] = '\0';
+    *out = empty;
+    return 0;
+  }
+  // Refuse past 1 MiB before scanning or copying: len <= cap keeps
+  // n + 1 overflow-free, and the cap sits far above PATH_MAX so no
+  // path the kernel could accept is refused here.
+  if (len > 1024u * 1024u) {
+    return as_errno(ENAMETOOLONG);
   }
   size_t n = 0;
-  if (wire_len(bytes, len, &n) != 0 || n + 1 > buf_len) {
+  if (wire_len(bytes, len, &n) != 0 || (n == 0 && empty_mode != 2)) {
     return as_errno(EINVAL);
   }
-  memcpy(buf, bytes, n);
-  buf[n] = '\0';
+  char *copy = malloc(n + 1);
+  if (copy == NULL) {
+    return as_errno(ENOMEM);
+  }
+  memcpy(copy, bytes, n);
+  copy[n] = '\0';
+  *out = copy;
   return 0;
 }
 
 // mount(2): attaches the filesystem `source` names (or, with an empty
 // source, the filesystem type alone) at `target`, with the caller's
-// MS_* flag word and the filesystem's own data bytes (an empty data
-// buffer is NULL; otherwise the data is the NUL-terminated string the
-// filesystem expects).
+// MS_* flag word and the filesystem's own data bytes (the empty data
+// buffer is the only empty form and is NULL; a lone NUL is EINVAL;
+// otherwise the data is the NUL-terminated string the filesystem
+// expects, terminator included). An empty source or
+// fstype crosses as "" —
+// never NULL, which the kernel rejects for a fresh mount. Empty
+// source/fstype are forwarded as "" unconditionally: the kernel's
+// do_mount precedence (MS_REMOUNT, then MS_BIND, then MS_MOVE, else
+// a fresh mount) decides whether either is parsed, so a shim-side
+// flag-word guard would diverge on combined flags (e.g.
+// MS_REMOUNT|MS_BIND takes the remount path and ignores source).
 uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
                           const uint8_t *target, size_t target_len,
                           const uint8_t *fstype, size_t fstype_len,
                           uint32_t flags, const uint8_t *data,
                           size_t data_len) {
-  char source_buf[4096];
-  char target_buf[4096];
-  char fstype_buf[256];
-  char data_buf[4096];
-  uint32_t err = wire_copy(source, source_len, 1, source_buf, sizeof(source_buf));
+  // MS_* flags are an int in the kernel syscall: a word above
+  // INT_MAX would truncate to a negative int in mount(2) rather
+  // than fail, so refuse it here as the sibling umount/setns do.
+  if (flags > (uint32_t)INT_MAX) {
+    return as_errno(EINVAL);
+  }
+  char *source_buf = NULL;
+  char *target_buf = NULL;
+  char *fstype_buf = NULL;
+  char *data_buf = NULL;
+  uint32_t err = wire_dup(source, source_len, 2, &source_buf);
   if (err != 0) {
     return err;
   }
-  err = wire_copy(target, target_len, 0, target_buf, sizeof(target_buf));
+  err = wire_dup(target, target_len, 0, &target_buf);
   if (err != 0) {
+    free(source_buf);
     return err;
   }
-  err = wire_copy(fstype, fstype_len, 1, fstype_buf, sizeof(fstype_buf));
+  err = wire_dup(fstype, fstype_len, 2, &fstype_buf);
   if (err != 0) {
+    free(source_buf);
+    free(target_buf);
     return err;
   }
-  err = wire_copy(data, data_len, 1, data_buf, sizeof(data_buf));
+  err = wire_dup(data, data_len, 1, &data_buf);
   if (err != 0) {
+    free(source_buf);
+    free(target_buf);
+    free(fstype_buf);
     return err;
   }
-  if (mount(source_len == 0 ? NULL : source_buf, target_buf,
-            fstype_len == 0 ? NULL : fstype_buf, (unsigned long)flags,
-            data_len == 0 ? NULL : data_buf) != 0) {
-    return current_errno();
+  uint32_t result = 0;
+  if (mount(source_buf, target_buf, fstype_buf, (unsigned long)flags,
+            data_buf) != 0) {
+    result = current_errno();
   }
-  return 0;
+  free(source_buf);
+  free(target_buf);
+  free(fstype_buf);
+  free(data_buf);
+  return result;
 }
 
 // umount2(2): detaches the mount at `target` with the caller's flag
@@ -495,15 +581,20 @@ uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
 // states them).
 uint32_t yakuza_ffi_umount(const uint8_t *target, size_t target_len,
                            uint32_t flags) {
-  char target_buf[4096];
-  uint32_t err = wire_copy(target, target_len, 0, target_buf, sizeof(target_buf));
+  if (flags > (uint32_t)INT_MAX) {
+    return as_errno(EINVAL);
+  }
+  char *target_buf = NULL;
+  uint32_t err = wire_dup(target, target_len, 0, &target_buf);
   if (err != 0) {
     return err;
   }
+  uint32_t result = 0;
   if (umount2(target_buf, (int)flags) != 0) {
-    return current_errno();
+    result = current_errno();
   }
-  return 0;
+  free(target_buf);
+  return result;
 }
 
 // setns(2): the calling process enters the namespace the descriptor
@@ -511,11 +602,46 @@ uint32_t yakuza_ffi_umount(const uint8_t *target, size_t target_len,
 // call allows). This is the enter half of the netns lifecycle;
 // entering is a one-way act on the caller's own process, which is
 // why it is a named operation and never folded into a spawn.
+// The descriptor is duplicated first (F_DUPFD_CLOEXEC): the
+// duplicate pins the same open file description, so a concurrent
+// close/reuse of the caller's number after the duplicate cannot
+// redirect setns to an unintended namespace (closing the check-
+// then-syscall TOCTOU a bare fcntl(F_GETFD) pre-check leaves). The
+// duplicate also preserves EBADF-before-EINVAL ordering for an
+// out-of-range nstype. Callers must still not close/reuse `fd`
+// concurrently with this call absent exclusive ownership up to the
+// duplicate. setns itself needs no new descriptor, so when the
+// duplicate fails only because the process is at its descriptor
+// limit (EMFILE/ENFILE) or out of memory (ENOMEM) the call falls
+// back to a direct syscall on `fd` rather than failing a valid
+// namespace entry the kernel could have performed; the failed
+// duplicate already proved `fd` open, so the nstype guard still
+// fires after that EBADF proof.
 uint32_t yakuza_ffi_setns(int32_t fd, uint32_t nstype) {
-  if (syscall(SYS_setns, fd, (int)nstype) != 0) {
-    return current_errno();
+  int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (dup_fd < 0) {
+    int dup_err = errno;
+    if (dup_err == EMFILE || dup_err == ENFILE || dup_err == ENOMEM) {
+      if (nstype > (uint32_t)INT_MAX) {
+        return as_errno(EINVAL);
+      }
+      if (syscall(SYS_setns, fd, (int)nstype) != 0) {
+        return current_errno();
+      }
+      return 0;
+    }
+    return as_errno(dup_err);
   }
-  return 0;
+  if (nstype > (uint32_t)INT_MAX) {
+    close(dup_fd);
+    return as_errno(EINVAL);
+  }
+  uint32_t result = 0;
+  if (syscall(SYS_setns, dup_fd, (int)nstype) != 0) {
+    result = current_errno();
+  }
+  close(dup_fd);
+  return result;
 }
 
 // The persist half of the netns lifecycle: bind-mounts the namespace
@@ -525,20 +651,24 @@ uint32_t yakuza_ffi_setns(int32_t fd, uint32_t nstype) {
 // manager's sandbox netns creation.
 uint32_t yakuza_ffi_netns_persist(const uint8_t *source, size_t source_len,
                                   const uint8_t *target, size_t target_len) {
-  char source_buf[4096];
-  char target_buf[4096];
-  uint32_t err = wire_copy(source, source_len, 0, source_buf, sizeof(source_buf));
+  char *source_buf = NULL;
+  char *target_buf = NULL;
+  uint32_t err = wire_dup(source, source_len, 0, &source_buf);
   if (err != 0) {
     return err;
   }
-  err = wire_copy(target, target_len, 0, target_buf, sizeof(target_buf));
+  err = wire_dup(target, target_len, 0, &target_buf);
   if (err != 0) {
+    free(source_buf);
     return err;
   }
+  uint32_t result = 0;
   if (mount(source_buf, target_buf, NULL, MS_BIND, NULL) != 0) {
-    return current_errno();
+    result = current_errno();
   }
-  return 0;
+  free(source_buf);
+  free(target_buf);
+  return result;
 }
 
 // Core scheduling (16-09, filed by 17-01 as delta D3): the shim
