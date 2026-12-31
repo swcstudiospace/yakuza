@@ -49,22 +49,33 @@ fn is_success(raw: u32) -> bool {
 
 /// Explicit capability probe for the real-mount case: CAP_SYS_ADMIN
 /// (bit 21) in this process's effective set, read from /proc/self/status.
-/// The mount skip is gated on this probe alone, so a privileged runner
-/// whose mount always fails (a broken shim passing wrong arguments)
-/// fails CI instead of being reported as an unprivileged refusal.
-fn has_cap_sys_admin() -> bool {
+/// Tri-state: only a parsed CapEff without bit 21 is Absent; a status
+/// file that cannot be read or parsed is Unknown, never Absent. The
+/// mount skip is gated on Absent alone, so a privileged runner whose
+/// mount always fails (a broken shim passing wrong arguments) — or
+/// whose probe cannot be read — fails CI instead of being reported
+/// as an unprivileged refusal.
+enum CapProbe {
+    Present,
+    Absent,
+    Unknown,
+}
+
+fn cap_sys_admin_probe() -> CapProbe {
     let text = match fs::read_to_string("/proc/self/status") {
         Ok(text) => text,
-        Err(_) => return false,
+        Err(_) => return CapProbe::Unknown,
     };
     for line in text.lines() {
         if let Some(hex) = line.strip_prefix("CapEff:") {
-            if let Ok(caps) = u64::from_str_radix(hex.trim(), 16) {
-                return caps & (1u64 << 21) != 0;
-            }
+            return match u64::from_str_radix(hex.trim(), 16) {
+                Ok(caps) if caps & (1u64 << 21) != 0 => CapProbe::Present,
+                Ok(_) => CapProbe::Absent,
+                Err(_) => CapProbe::Unknown,
+            };
         }
     }
-    false
+    CapProbe::Unknown
 }
 
 /// Spawns a program through the layer and returns its decoded exit.
@@ -373,10 +384,11 @@ fn run() -> u32 {
     // Mount and namespace operations (16-07, inventory delta D1). The
     // malformed and not-a-mount cases are deterministic everywhere.
     // A real mount needs CAP_SYS_ADMIN: where the explicit CapEff probe
-    // (has_cap_sys_admin) finds it, the tmpfs mount must succeed and
-    // unmount — a refusal there is a failure, not a skip; only where
-    // the probe finds no CAP_SYS_ADMIN is the refusal reported as a
-    // skip, and it must still decode to a named error.
+    // (cap_sys_admin_probe) finds it Present, the tmpfs mount must
+    // succeed and unmount — a refusal there is a failure, not a skip;
+    // only where the probe proves it Absent is the refusal reported
+    // as a skip (an Unknown probe fails too), and it must still
+    // decode to a named error.
     {
         let raw = ffi_shim::yakuza_ffi_mount(b"", b"no-nul-here", b"", 0, b"");
         cases.check(
@@ -413,11 +425,6 @@ fn run() -> u32 {
                 ffi::decode_errno(raw),
                 ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::Unknown(1)
             ),
-        );
-        let raw = ffi_shim::yakuza_ffi_mount(b"", b"/yakuza-no-such-mount\0", b"", 0, b"");
-        cases.check(
-            "mount with an empty fstype reaches the kernel rather than failing EINVAL on a NULL fstype",
-            !matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0garbage", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
         cases.check(
@@ -477,6 +484,53 @@ fn run() -> u32 {
         let _ = fs::create_dir_all(&dir);
         let mut target = dir.as_os_str().as_encoded_bytes().to_vec();
         target.push(0);
+        // An empty fstype crosses as "" (never NULL): against this
+        // existing target a privileged mount passes target resolution
+        // and fails the kernel's filesystem-type lookup with ENODEV,
+        // where a NULL fstype is refused before that lookup and a
+        // missing target would be ENOENT — so ENODEV alone proves the
+        // "" crossed. Unprivileged, capable() refuses EPERM first;
+        // that skips only on a probe that proves CAP_SYS_ADMIN absent.
+        let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 0, b"");
+        match ffi::decode_errno(raw) {
+            ffi::Errno::NoDevice => {
+                cases.check(
+                    "mount with an empty fstype reaches the kernel as an empty string, not a NULL fstype (ENODEV)",
+                    true,
+                );
+            }
+            ffi::Errno::Access | ffi::Errno::Unknown(1) => {
+                match cap_sys_admin_probe() {
+                    CapProbe::Present => {
+                        println!("# mount empty fstype returned raw errno {} despite CAP_SYS_ADMIN", raw);
+                        cases.check(
+                            "mount with an empty fstype reaches the kernel as an empty string, not a NULL fstype (ENODEV)",
+                            false,
+                        );
+                    }
+                    CapProbe::Absent => {
+                        cases.note(
+                            "mount with an empty fstype reaches the kernel as an empty string, not a NULL fstype (ENODEV)",
+                            "the CapEff probe proves no CAP_SYS_ADMIN, decoded losslessly",
+                        );
+                    }
+                    CapProbe::Unknown => {
+                        println!("# mount empty fstype returned raw errno {} and the CapEff probe is unknown", raw);
+                        cases.check(
+                            "mount with an empty fstype reaches the kernel as an empty string, not a NULL fstype (ENODEV)",
+                            false,
+                        );
+                    }
+                }
+            }
+            _other => {
+                println!("# mount with an empty fstype returned raw errno {}", raw);
+                cases.check(
+                    "mount with an empty fstype reaches the kernel as an empty string, not a NULL fstype (ENODEV)",
+                    false,
+                );
+            }
+        }
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", &target, b"tmpfs\0", 0, b"");
         match ffi::decode_errno(raw) {
             ffi::Errno::Success => {
@@ -489,14 +543,21 @@ fn run() -> u32 {
             // EACCES decodes as Access; EPERM (1) has no named case.
             // Any other Unknown errno is a failure below, not a refusal.
             ffi::Errno::Access | ffi::Errno::Unknown(1) => {
-                if has_cap_sys_admin() {
-                    println!("# mount tmpfs returned raw errno {} despite CAP_SYS_ADMIN", raw);
-                    cases.check("mount of tmpfs succeeds where the runner is privileged", false);
-                } else {
-                    cases.note(
-                        "mount of tmpfs succeeds where the runner is privileged",
-                        "the CapEff probe finds no CAP_SYS_ADMIN, decoded losslessly",
-                    );
+                match cap_sys_admin_probe() {
+                    CapProbe::Present => {
+                        println!("# mount tmpfs returned raw errno {} despite CAP_SYS_ADMIN", raw);
+                        cases.check("mount of tmpfs succeeds where the runner is privileged", false);
+                    }
+                    CapProbe::Absent => {
+                        cases.note(
+                            "mount of tmpfs succeeds where the runner is privileged",
+                            "the CapEff probe proves no CAP_SYS_ADMIN, decoded losslessly",
+                        );
+                    }
+                    CapProbe::Unknown => {
+                        println!("# mount tmpfs returned raw errno {} and the CapEff probe is unknown", raw);
+                        cases.check("mount of tmpfs succeeds where the runner is privileged", false);
+                    }
                 }
             }
             _other => {
@@ -521,14 +582,21 @@ fn run() -> u32 {
                 );
             }
             ffi::Errno::Access | ffi::Errno::Unknown(1) => {
-                if has_cap_sys_admin() {
-                    println!("# mount empty-source tmpfs returned raw errno {} despite CAP_SYS_ADMIN", raw);
-                    cases.check("mount of tmpfs with an empty source succeeds where the runner is privileged", false);
-                } else {
-                    cases.note(
-                        "mount of tmpfs with an empty source succeeds where the runner is privileged",
-                        "the CapEff probe finds no CAP_SYS_ADMIN, decoded losslessly",
-                    );
+                match cap_sys_admin_probe() {
+                    CapProbe::Present => {
+                        println!("# mount empty-source tmpfs returned raw errno {} despite CAP_SYS_ADMIN", raw);
+                        cases.check("mount of tmpfs with an empty source succeeds where the runner is privileged", false);
+                    }
+                    CapProbe::Absent => {
+                        cases.note(
+                            "mount of tmpfs with an empty source succeeds where the runner is privileged",
+                            "the CapEff probe proves no CAP_SYS_ADMIN, decoded losslessly",
+                        );
+                    }
+                    CapProbe::Unknown => {
+                        println!("# mount empty-source tmpfs returned raw errno {} and the CapEff probe is unknown", raw);
+                        cases.check("mount of tmpfs with an empty source succeeds where the runner is privileged", false);
+                    }
                 }
             }
             _other => {
