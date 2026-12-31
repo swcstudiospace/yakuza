@@ -465,14 +465,14 @@ fn walk_dir_chain_pinned(path: &Path, create: bool) -> Run<fs::File> {
                         let mut builder = fs::DirBuilder::new();
                         builder.mode(0o700);
                         builder.create(&parent_path).map_err(io_fail)?;
+                        // F-120: repair by the pinned parent path before
+                        // opening, as `ensure_dir_chain_tracked` does: a
+                        // umask such as 0777 creates mode 0000, and
+                        // `open_child` would fail EACCES before the
+                        // handle-based repair could ever run, leaving
+                        // the mode-000 directory to brick every retry.
+                        repair_created_dir_mode(&parent_path)?;
                         let child = open_child(stack.last().unwrap(), name).map_err(io_fail)?;
-                        if child.metadata().map_err(io_fail)?.permissions().mode() & 0o700
-                            != 0o700
-                        {
-                            child
-                                .set_permissions(fs::Permissions::from_mode(0o700))
-                                .map_err(io_fail)?;
-                        }
                         stack.push(child);
                     }
                     Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -743,13 +743,27 @@ fn sync_pinned_dir(parent: &fs::File) -> Result<(), String> {
     }
 }
 
+/// Prefix of an error returned after the tree mutation already
+/// happened but the parent sync failed (F-121): callers must record
+/// the mutation as applied before undoing, or undo would skip a
+/// change that really happened and could still claim the tree is
+/// as it was.
+const MUTATED_BUT_UNSYNCED: &str = "mutated-but-unsynced: ";
+
+fn is_mutated_but_unsynced(message: &str) -> bool {
+    message.starts_with(MUTATED_BUT_UNSYNCED)
+}
+
 /// Renames `staged` onto `tree/rel` through the pinned parent fd.
 fn rename_pinned(staged: &Path, tree: &Path, rel: &str) -> Result<(), String> {
     let (parent, base_name) = pinned_parent(tree, rel)?;
     fs::rename(staged, proc_fd_path(&parent).join(&base_name))
         .map_err(|error| format!("restoring {rel}: {error}"))?;
-    sync_pinned_dir(&parent)
-        .map_err(|error| format!("syncing the parent of {rel} after renaming onto it: {error}"))
+    sync_pinned_dir(&parent).map_err(|error| {
+        format!(
+            "{MUTATED_BUT_UNSYNCED}syncing the parent of {rel} after renaming onto it: {error}"
+        )
+    })
 }
 
 /// Removes `tree/rel` through its pinned parent fd, after verifying the
@@ -775,8 +789,13 @@ fn remove_file_pinned(tree: &Path, rel: &str, allow_missing: bool) -> Result<(),
     fs::remove_file(&target).map_err(|error| format!("removing {rel}: {error}"))?;
     // F-62: sync the pinned parent so the unlink is durable before a
     // later ledger record can claim the rollback happened.
-    sync_pinned_dir(&parent)
-        .map_err(|error| format!("syncing the parent of {rel} after removing it: {error}"))
+    // F-121: the unlink already happened, so a sync failure is
+    // reported as mutated-but-unsynced for the caller to record first.
+    sync_pinned_dir(&parent).map_err(|error| {
+        format!(
+            "{MUTATED_BUT_UNSYNCED}syncing the parent of {rel} after removing it: {error}"
+        )
+    })
 }
 
 /// Reads a regular file named under a pinned directory fd, bounded.
@@ -1142,11 +1161,14 @@ fn remove_empty_dir_tree(
         let (parent_fd, name) = pinned_parent(tree, &rel_string)?;
         fs::remove_dir(proc_fd_path(&parent_fd).join(&name))
             .map_err(|e| format!("{}: {e}", real.display()))?;
+        // F-121: record the rmdir before syncing, regardless of the
+        // sync outcome, so undo recreates a directory whose rmdir
+        // really happened even if its parent sync then fails.
+        removed_dirs.push(real.clone());
         // F-62: sync the pinned parent so each rmdir is durable before
         // a later ledger record can claim the rollback happened.
         sync_pinned_dir(&parent_fd)
             .map_err(|e| format!("syncing the parent of {} after removing it: {e}", real.display()))?;
-        removed_dirs.push(real.clone());
     }
     Ok(())
 }
@@ -2760,6 +2782,11 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             .map_err(fail_text)
             .and_then(|()| remove_file_pinned(tree, &record.rel, false));
         if let Err(message) = failure {
+            // F-121: a sync failure after a successful unlink still
+            // removed the file; record it so undo recreates it.
+            if is_mutated_but_unsynced(&message) {
+                removed.push((record.rel.clone(), record.bytes.clone()));
+            }
             // Undo below re-prunes and reports any left behind (F-113).
             let _ = prune_created_dirs(tree, &created_dirs, &HashSet::new());
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
@@ -2853,6 +2880,15 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             .and_then(|()| apply_existing_mode(&staged, tree, &record.rel))
             .and_then(|()| rename_pinned(&staged, tree, &record.rel));
         if let Err(message) = failure {
+            // F-121: a sync failure after a successful rename still
+            // restored the file; record it (with its prior bytes) so
+            // undo puts the prior back instead of skipping this apply.
+            if is_mutated_but_unsynced(&message) {
+                let prior = current_by_rel
+                    .get(record.rel.as_str())
+                    .map(|bytes| (*bytes).to_vec());
+                applied.push((record.rel.clone(), prior));
+            }
             let _ = fs::remove_file(&staged);
             for path in &staged_paths {
                 let _ = fs::remove_file(path);
@@ -2894,6 +2930,12 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             .map_err(fail_text)
             .and_then(|()| remove_file_pinned(tree, &record.rel, false));
         if let Err(message) = failure {
+            // F-121: a sync failure after a successful unlink still
+            // removed the file; record it so undo recreates it.
+            if is_mutated_but_unsynced(&message) {
+                removed.push((record.rel.clone(), record.bytes.clone()));
+                removed_set.insert(record.rel.clone());
+            }
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
                 Ok(()) => Outcome::Error(format!(
                     "{message}; earlier changes were rolled back, the tree is as it was"
@@ -3487,7 +3529,11 @@ mod tests {
     }
 
     #[test]
-    fn rollback_to_a_missing_segment_records() {
+    fn rollback_to_a_missing_segment_records_at_start_only() {
+        // F-119/F-73: a missing segment replays as empty bytes, on
+        // which only `ledger::start()` lies, so a checkpoint captured
+        // past the start is refused (tree untouched, no segment
+        // created); a store captured exactly at the start records.
         let (area, tree, store, at) = captured("missing-segment");
         let before = tree_state(&tree);
         area.write("tree/top.txt", b"changed\n");
@@ -3495,6 +3541,16 @@ mod tests {
         assert!(!segment_path.exists());
         assert!(matches!(
             rollback(&tree, &store, &at, &segment_path),
+            Outcome::Refused(_)
+        ));
+        assert!(!segment_path.exists());
+        assert_eq!(area.read("tree/top.txt"), b"changed\n");
+        area.write("tree/top.txt", b"top\n");
+        let store_at_start = area.0.join("store-at-start");
+        capture(&tree, &store_at_start, &ledger::start()).unwrap();
+        area.write("tree/top.txt", b"changed\n");
+        assert!(matches!(
+            rollback(&tree, &store_at_start, &ledger::start(), &segment_path),
             Outcome::Recorded(0)
         ));
         assert_eq!(tree_state(&tree), before);
