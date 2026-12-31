@@ -593,7 +593,8 @@ uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
 // its bytes past 16 are left untouched; fewer than 16 is EINVAL).
 // The kernel writes a single u64 cookie to the address buffer, so
 // the first 8 bytes are that cookie and the following 8 bytes are
-// always zero (unused; retained for the 16-byte wire layout).
+// zero padding today (unused; retained for the 16-byte wire layout;
+// callers must not rely on their contents).
 // A zero cookie means no cookie exists for that scope.
 uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
                                    size_t out_len) {

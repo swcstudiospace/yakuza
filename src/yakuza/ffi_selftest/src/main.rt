@@ -64,6 +64,87 @@ fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno
     }
 }
 
+fn read_text_file(path: &std::path::Path) -> Option<String> {
+    match fs::File::open(path) {
+        Ok(mut file) => {
+            let mut text = String::new();
+            match file.read_to_string(&mut text) {
+                Ok(_) => Some(text),
+                Err(_) => None,
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+/// The running kernel's CONFIG_SCHED_CORE setting as written in a
+/// kernel-config text, when that text states it.
+fn sched_core_config(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "CONFIG_SCHED_CORE=y" || line == "CONFIG_SCHED_CORE=m" {
+            return Some(true);
+        }
+        if line == "# CONFIG_SCHED_CORE is not set" {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// Whether the running kernel was built with core scheduling:
+/// `Some(true)`/`Some(false)` only from a kernel-config source
+/// (/proc/config, /boot/config-<release>, or the decompressed
+/// /proc/config.gz), `None` when no source states it. This is the
+/// independent evidence F-30 needs: an EINVAL from a PR_SCHED_CORE
+/// probe alone cannot distinguish a kernel built without
+/// CONFIG_SCHED_CORE from a shim argument bug, because both answer
+/// EINVAL to every such command.
+fn kernel_has_sched_core() -> Option<bool> {
+    match read_text_file(std::path::Path::new("/proc/config")) {
+        Some(text) => match sched_core_config(&text) {
+            Some(found) => return Some(found),
+            None => {}
+        },
+        None => {}
+    }
+    match read_text_file(std::path::Path::new("/proc/sys/kernel/osrelease")) {
+        Some(release) => {
+            let boot = format!("/boot/config-{}", release.trim());
+            match read_text_file(std::path::Path::new(&boot)) {
+                Some(text) => match sched_core_config(&text) {
+                    Some(found) => return Some(found),
+                    None => {}
+                },
+                None => {}
+            }
+        }
+        None => {}
+    }
+    // /proc/config.gz is gzip-compressed and std has no decoder here;
+    // decompress it through the shell the cases above already use,
+    // into a private temporary file, and remove that file again.
+    let tmp = std::env::temp_dir().join(format!("yakuza-sched-core-config-{}", process::id()));
+    let mut cmd = String::from("zcat /proc/config.gz > '");
+    cmd.push_str(&format!("{}", tmp.display()));
+    cmd.push_str("' 2>/dev/null || gzip -dc /proc/config.gz > '");
+    cmd.push_str(&format!("{}", tmp.display()));
+    cmd.push_str("'");
+    let mut args: Vec<u8> = b"-c\0".to_vec();
+    args.extend(cmd.as_bytes());
+    args.push(0);
+    args.push(0);
+    let mut found: Option<bool> = None;
+    if matches!(spawn_and_wait(b"/bin/sh\0", &args), Ok(ffi::ExitState::Exited(0))) {
+        match read_text_file(&tmp) {
+            Some(text) => found = sched_core_config(&text),
+            None => {}
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    found
+}
+
 /// Signalling through the handle: the live process is found, a bad
 /// signal and a bad descriptor are named errors, SIGKILL ends it, and
 /// the reaped process is gone.
@@ -474,7 +555,20 @@ fn run() -> u32 {
             (thread_raw, thread_cookie)
         });
         let raw = ffi_shim::yakuza_ffi_sched_core_create(1);
-        let _ = release.write_all(&[1u8]);
+        // The release write's result is checked, and the parked
+        // thread is joined (and its result checked) before any
+        // get(1) below runs: if the write failed, dropping `release`
+        // closes the pair so the parked read ends instead of
+        // blocking forever, and if the parked closure panicked its
+        // join reports Err here, before main's get(1) can race a
+        // thread that never read the cookie. The parked get itself
+        // is scope 1, PIDTYPE_TGID explicitly, above.
+        let released = release.write_all(&[1u8]).is_ok();
+        if !released {
+            drop(release);
+        }
+        let parked_result = parked.join();
+        let parked_panicked = parked_result.is_err();
         match ffi::decode_errno(raw) {
             ffi::Errno::Success => {
                 let mut cookie: Vec<u8> = vec![0; 16];
@@ -483,20 +577,27 @@ fn run() -> u32 {
                 // group, not on pid 1: the thread parked before
                 // creation (a different tid in the same group)
                 // reads the same cookie at scope 1 after creation.
-                // The kernel cookie is a single u64: bytes 0..8
-                // non-zero, bytes 8..16 always zero.
+                // Only the wire contract is asserted: the cookie
+                // reads back non-zero in its first 8 bytes (the
+                // kernel's current single-u64 cookie). Bytes 8..16
+                // are not asserted: the shim zero-pads them today,
+                // but their contents are not part of the wire
+                // contract, and a kernel writing a full 16-byte
+                // cookie must not fail this case spuriously.
+                // `parked_result` was already joined and checked
+                // above, before this thread's get(1) ran.
                 let expected = cookie.clone();
-                let on_caller = match parked.join() {
-                    Ok((thread_raw, thread_cookie)) => {
-                        is_success(thread_raw) && thread_cookie == expected
-                    }
-                    Err(_) => false,
-                };
+                let on_caller = released
+                    && match parked_result {
+                        Ok((thread_raw, thread_cookie)) => {
+                            is_success(thread_raw) && thread_cookie == expected
+                        }
+                        Err(_) => false,
+                    };
                 cases.check(
                     "a created cookie reads back non-zero",
                     is_success(raw)
                         && (0..8).any(|i| cookie[i] != 0)
-                        && (8..16).all(|i| cookie[i] == 0)
                         && on_caller,
                 );
                 let mut wide: Vec<u8> = vec![0xA5; 32];
@@ -517,50 +618,69 @@ fn run() -> u32 {
             // built without CONFIG_SCHED_CORE returns EINVAL for every
             // PR_SCHED_CORE command, but so does a genuine bug (e.g.
             // transposed prctl arguments) on a kernel built with it.
-            // Distinguish by probing get(1) and get(0), which both
-            // succeed on a core-scheduling kernel even before any
-            // cookie exists: only SKIP when every probe is refused
-            // as unavailable (a kernel built without CONFIG_SCHED_CORE
-            // returns EINVAL for every PR_SCHED_CORE command, before
-            // any argument is read), and FAIL when any probe succeeds
-            // but create did not, or a probe fails any other way — a
-            // lone unrelated EINVAL on get(1) therefore cannot mask a
-            // create bug, because get(0) still proves the kernel has
-            // core scheduling. The unadmitted-scope EINVAL checks
+            // Distinguish with independent evidence, not EINVAL
+            // probes alone: kernel_has_sched_core (/proc/config,
+            // /boot/config-<release>, /proc/config.gz) is
+            // authoritative when it states CONFIG_SCHED_CORE, and
+            // otherwise the known-good get(0) probe (successful on a
+            // core-scheduling kernel even before any cookie exists)
+            // decides; EINVAL from get(1)/get(0) is not treated as
+            // unavailable, so it cannot mask a create bug as SKIP.
+            // The unadmitted-scope EINVAL checks
             // above are shim-side and unaffected. The checks below
             // are registered as SKIP so the case count matches the
             // Success arm.
             ffi::Errno::NoSys | ffi::Errno::NotSupported => {
-                let _ = parked.join();
-                cases.note(
-                    "a created cookie reads back non-zero",
-                    "the runner's kernel refuses core scheduling, decoded losslessly",
-                );
-                cases.note(
-                    "sched_core get into a wider-than-16 buffer succeeds",
-                    "the runner's kernel refuses core scheduling, decoded losslessly",
-                );
-                cases.note(
-                    "share_from the caller's own process succeeds",
-                    "the runner's kernel refuses core scheduling, decoded losslessly",
-                );
+                // `parked_result` was joined and checked above: a
+                // panicked (or never-released) witness is a failure,
+                // not a kernel refusal, so it cannot SKIP.
+                if parked_panicked || !released {
+                    cases.check("a created cookie reads back non-zero", false);
+                    cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
+                    cases.check("share_from the caller's own process succeeds", false);
+                } else {
+                    cases.note(
+                        "a created cookie reads back non-zero",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                    cases.note(
+                        "sched_core get into a wider-than-16 buffer succeeds",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                    cases.note(
+                        "share_from the caller's own process succeeds",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                }
             }
             ffi::Errno::Invalid => {
-                let _ = parked.join();
                 let mut probe: Vec<u8> = vec![0; 16];
                 let probe_raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut probe);
                 let mut probe0: Vec<u8> = vec![0; 16];
                 let probe0_raw = ffi_shim::yakuza_ffi_sched_core_get(0, &mut probe0);
+                // EINVAL is deliberately not an "unavailable" answer
+                // here: a kernel without CONFIG_SCHED_CORE and a shim
+                // create/get argument bug both return it, so treating
+                // it as unavailable would mask the bug as a SKIP.
+                // Kernel-config evidence is authoritative when a
+                // source states it; with none, only ENOSYS/EOPNOTSUPP/
+                // ENODEV on both probes SKIPs, and a successful
+                // known-good get(0) probe (pid 0, calling thread)
+                // proves a core-scheduling kernel, so EINVAL on
+                // create FAILs. EINVAL probes with no config evidence
+                // therefore FAIL closed.
                 let unavailable = |raw: u32| {
                     matches!(
                         ffi::decode_errno(raw),
-                        ffi::Errno::NoSys
-                            | ffi::Errno::NotSupported
-                            | ffi::Errno::Invalid
-                            | ffi::Errno::NoDevice
+                        ffi::Errno::NoSys | ffi::Errno::NotSupported | ffi::Errno::NoDevice
                     )
                 };
-                if unavailable(probe_raw) && unavailable(probe0_raw) {
+                let kernel_without = match kernel_has_sched_core() {
+                    Some(false) => true,
+                    Some(true) => false,
+                    None => unavailable(probe_raw) && unavailable(probe0_raw),
+                };
+                if !parked_panicked && released && kernel_without {
                     cases.note(
                         "a created cookie reads back non-zero",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
@@ -584,7 +704,6 @@ fn run() -> u32 {
                 }
             }
             _other => {
-                let _ = parked.join();
                 println!("# sched_core create returned raw errno {}", raw);
                 cases.check("a created cookie reads back non-zero", false);
                 cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
