@@ -33,8 +33,7 @@ errno raw =
   (cond (eqb raw 34) Range
   (cond (eqb raw 38) NoSys
   (cond (eqb raw 95) NotSupported
-  (cond (leb 4096 raw) NoSys
-    (Unknown raw))))))))))))))))))))
+    (Unknown raw)))))))))))))))))))
 
 abbrev pub errno_ok : ℕ → Bool
 errno_ok raw = eqb raw 0

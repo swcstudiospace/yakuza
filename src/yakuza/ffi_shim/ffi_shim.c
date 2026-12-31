@@ -41,7 +41,11 @@ extern char **environ;
 uint32_t yakuza_ffi_version(void) { return 1; }
 
 // Every operation returns the raw errno value, which is a small
-// positive number on Linux; the contracts bound it by 4096.
+// positive number on Linux; the contracts bound it by 4096. This
+// C-side bound itself is lossy for a kernel value >= 4096 (a future
+// errno, or a corrupt one): it crosses as ENOSYS (38). The proved
+// decoder, by contrast, preserves any raw >= 4096 it ever receives
+// as Unknown(raw) rather than mirroring this mask.
 static uint32_t as_errno(int value) {
   if (value <= 0) {
     return 0;
@@ -717,8 +721,15 @@ uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
 }
 
 // Reads the caller's cookie for `scope` into the 16 fixed bytes the
-// proved side treats as opaque (two u64 halves, as the kernel writes
-// them). A zero cookie means no cookie exists for that scope.
+// proved side treats as opaque (the two unsigned longs the kernel
+// writes). A zero cookie means no cookie exists for that scope.
+// Lossy across widths, not lossless: on LP64 each unsigned long is
+// 8 bytes (16 copied); on ILP32 each is 4 bytes, so only 8 bytes
+// are copied and the tail is zero-padded — the cookie high bits a
+// 64-bit host produced are truncated, and an ILP32 representation
+// zero-extended asymmetrically versus LP64. Opaque bytes from
+// different widths (e.g. an LP64 daemon and an ILP32 sandbox) must
+// not be compared or shared as if they were the same cookie.
 uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
                                    size_t out_len) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {

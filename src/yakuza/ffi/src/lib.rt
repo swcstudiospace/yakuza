@@ -90,13 +90,14 @@ pub fn decode_errno(raw: u32) -> Errno
         Errno::NoSys
     } else if raw == 95 {
         Errno::NotSupported
-    } else if raw >= 4096 {
-        // Outside the shim contract (`ensures { result < 4096 }` on
-        // every binding; `as_errno` maps >= 4096 to ENOSYS): mirror
-        // that mask here rather than claim a lossless round-trip for
-        // a value the foreign side can never legally return.
-        Errno::NoSys
     } else {
+        // Every unnamed value is preserved, including >= 4096: the
+        // shim contract bounds legal returns (`ensures { result <
+        // 4096 }`, and C `as_errno` maps kernel values >= 4096 to
+        // ENOSYS before crossing), but this decoder does not mirror
+        // that mask. A raw >= 4096 reaching here (a future errno, or
+        // a contract-violating/corrupt value) is carried as
+        // `Unknown(raw)`, never silently collapsed to `NoSys`.
         Errno::Unknown(raw)
     }
 }
@@ -312,8 +313,9 @@ fn errno_decoding_is_lossless() {
     assert!(matches!(decode_errno(13), Errno::Access));
     assert!(matches!(decode_errno(19), Errno::NoDevice));
     assert!(matches!(decode_errno(38), Errno::NoSys));
-    // 4242 is outside the shim's < 4096 contract: masked to ENOSYS.
-    assert!(matches!(decode_errno(4242), Errno::NoSys));
+    // 4242 is outside the shim's < 4096 contract, but the number is
+    // still preserved losslessly, never collapsed to ENOSYS.
+    assert!(matches!(decode_errno(4242), Errno::Unknown(4242)));
     assert!(errno_is_ok(0));
     assert!(!errno_is_ok(22));
 }
@@ -405,13 +407,11 @@ fn errno_table_is_complete_and_lossless() {
         _ => panic!(),
     }
     // The < 4096 boundary itself: 4095 above is the last value the
-    // shim contract (`ensures { result < 4096 }`, `as_errno` masking
-    // >= 4096 to ENOSYS) can legally return losslessly. At and past
-    // it — up to `u32::MAX` — decode mirrors the C mask (NoSys)
-    // instead of claiming a lossless round-trip the foreign side
-    // can never produce.
-    assert!(matches!(decode_errno(4096), Errno::NoSys));
-    assert!(matches!(decode_errno(4294967295u32), Errno::NoSys));
+    // shim contract can legally return, but values at and past it —
+    // up to `u32::MAX` — are still preserved as `Unknown(raw)`, not
+    // mirrored to the C `as_errno` ENOSYS mask, so no number is lost.
+    assert!(matches!(decode_errno(4096), Errno::Unknown(4096)));
+    assert!(matches!(decode_errno(4294967295u32), Errno::Unknown(4294967295)));
 }
 
 #[test]

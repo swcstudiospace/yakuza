@@ -15,9 +15,12 @@
 //!   shim's own guarantee (`as_errno` passes values below 4096 through
 //!   unchanged — so shim-internal EINVAL 22 and ENOMEM 12 reach the
 //!   proved side with those raw values — and maps anything at or
-//!   above 4096 to ENOSYS 38), and the proved side
-//!   (`ffi::decode_errno`) decodes every value in that range
-//!   losslessly, named or `Unknown`. The selftest asserts the raw
+//!   above 4096 to ENOSYS 38 — a lossy bound at this C boundary for
+//!   a hypothetical kernel value >= 4096), and the proved side
+//!   (`ffi::decode_errno`) decodes every value it receives
+//!   losslessly, named or `Unknown(raw)`; it does not mirror the C
+//!   mask, so a raw >= 4096 reaching it is preserved, not collapsed
+//!   to `NoSys`. The selftest asserts the raw
 //!   22/12 encodings from these shim-internal paths.
 //! - An output parameter is written only on success (result 0). On an
 //!   error the caller's value is unchanged, so a caller can preset a
@@ -168,7 +171,13 @@ unsafe extern "C" {
     /// EINVAL as for create; a zero cookie
     /// means none exists): the shim asks the kernel into an aligned
     /// `unsigned long[2]`, copies `min(sizeof(cookie), 16)` bytes
-    /// and zero-pads any tail (the upper half on ILP32).
+    /// and zero-pads any tail (the upper half on ILP32). Lossy
+    /// across widths, not lossless: LP64 copies 16 bytes (two
+    /// 8-byte longs), ILP32 copies 8 (two 4-byte longs, high bits
+    /// of an LP64-created cookie truncated) zero-padded to 16, so
+    /// ILP32/LP64 representations differ asymmetrically — opaque
+    /// bytes from different widths (e.g. LP64 daemon vs ILP32
+    /// sandbox) must not be compared or shared as the same cookie.
     /// `out_cookie` must have room for exactly 16 bytes, and is
     /// unmodified unless the result is 0. A Rust `&mut [u8]` can
     /// never be NULL, so the C ABI's NULL-out_cookie EINVAL guard
