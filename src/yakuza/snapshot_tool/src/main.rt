@@ -2664,7 +2664,7 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
             // mode-`0000` racer lock via `O_PATH`), never a second one.
             let file = match open_existing_lock_readonly(path)? {
                 Some(file) => file,
-                None => return error(format!("{} vanished after creation", path.display())),
+                None => return Err(Fail::Error(format!("{} vanished after creation", path.display()))),
             };
             if !file.metadata().map_err(io_fail)?.is_file() {
                 let _ = &parent_fd;
