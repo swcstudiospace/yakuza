@@ -504,14 +504,21 @@ fn run() -> u32 {
                 let mut status: Vec<u8> = vec![0; 8];
                 let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
                 cases.check("ownership: wait before close succeeds", is_success(raw));
-                cases.check(
-                    "ownership: the first close closes",
-                    is_success(ffi_shim::yakuza_ffi_close(pidfd)),
-                );
-                cases.check(
-                    "ownership: a second close is EBADF, not a trap",
-                    matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(pidfd)), ffi::Errno::BadFd),
-                );
+                let first_close_ok = is_success(ffi_shim::yakuza_ffi_close(pidfd));
+                cases.check("ownership: the first close closes", first_close_ok);
+                if first_close_ok {
+                    cases.check(
+                        "ownership: a second close is EBADF, not a trap",
+                        matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_close(pidfd)), ffi::Errno::BadFd),
+                    );
+                } else {
+                    // The first close failed, so the pidfd is still
+                    // open: this cleanup path makes its one successful
+                    // close instead of probing a still-open descriptor
+                    // as a second close, or leaking it if that failed.
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.check("ownership: a second close is EBADF, not a trap", false);
+                }
             }
         }
         {
@@ -519,15 +526,23 @@ fn run() -> u32 {
             if pidfd >= 0 {
                 let mut status: Vec<u8> = vec![0; 8];
                 let _ = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
-                let _ = ffi_shim::yakuza_ffi_close(pidfd);
-                let mut status: Vec<u8> = vec![0; 8];
-                cases.check(
-                    "ownership: wait after close is EBADF",
-                    matches!(
-                        ffi::decode_errno(ffi_shim::yakuza_ffi_wait(pidfd, &mut status)),
-                        ffi::Errno::BadFd
-                    ),
-                );
+                if is_success(ffi_shim::yakuza_ffi_close(pidfd)) {
+                    let mut status: Vec<u8> = vec![0; 8];
+                    cases.check(
+                        "ownership: wait after close is EBADF",
+                        matches!(
+                            ffi::decode_errno(ffi_shim::yakuza_ffi_wait(pidfd, &mut status)),
+                            ffi::Errno::BadFd
+                        ),
+                    );
+                } else {
+                    // The setup close failed, so the pidfd is still
+                    // open: this cleanup path makes its one successful
+                    // close instead of probing a still-open descriptor
+                    // as closed, or leaking it for the process lifetime.
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.check("ownership: wait after close is EBADF", false);
+                }
             } else {
                 cases.check("ownership: wait after close is EBADF", false);
             }
@@ -537,14 +552,22 @@ fn run() -> u32 {
             if pidfd >= 0 {
                 let mut status: Vec<u8> = vec![0; 8];
                 let _ = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
-                let _ = ffi_shim::yakuza_ffi_close(pidfd);
-                cases.check(
-                    "ownership: signal after close is EBADF",
-                    matches!(
-                        ffi::decode_errno(ffi_shim::yakuza_ffi_pidfd_signal(pidfd, 0)),
-                        ffi::Errno::BadFd
-                    ),
-                );
+                if is_success(ffi_shim::yakuza_ffi_close(pidfd)) {
+                    cases.check(
+                        "ownership: signal after close is EBADF",
+                        matches!(
+                            ffi::decode_errno(ffi_shim::yakuza_ffi_pidfd_signal(pidfd, 0)),
+                            ffi::Errno::BadFd
+                        ),
+                    );
+                } else {
+                    // The setup close failed, so the pidfd is still
+                    // open: this cleanup path makes its one successful
+                    // close instead of probing a still-open descriptor
+                    // as closed, or leaking it for the process lifetime.
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.check("ownership: signal after close is EBADF", false);
+                }
             } else {
                 cases.check("ownership: signal after close is EBADF", false);
             }
