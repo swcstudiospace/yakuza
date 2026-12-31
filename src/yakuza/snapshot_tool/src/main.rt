@@ -5987,8 +5987,11 @@ mod tests {
         assert!(!lock_path.exists());
         // Absent lock: verify creates and holds it (F-164) rather
         // than proceeding lock-free before a rollback/capture has
-        // created it, so its reads are serialized.
-        fs::remove_file(&lock_path).unwrap();
+        // created it, so its reads are serialized. (The lock is
+        // already absent here -- the F-113 section above removed it
+        // and asserted exactly that; removing it again unwraps a
+        // NotFound and panics before F-164 is ever exercised.)
+        assert!(!lock_path.exists());
         assert!(verify_holds(&store, &segment_path, &at).is_ok());
         assert!(lock_path.exists());
     }
