@@ -414,8 +414,10 @@ uint32_t yakuza_ffi_pidfd_signal(int32_t pidfd, uint32_t signal) {
 // manager. These are not the confinement set of a container start
 // (that is confine_and_exec); they are named operations of their own,
 // under the same rules: strings cross in the layer's wire form (a
-// NUL-terminated byte string; an empty buffer where the C call takes
-// NULL), every failure is the raw errno, and nothing is retried.
+// NUL-terminated byte string; an empty buffer is NULL for mount
+// data but an allocated "" for mount source/fstype, which the
+// kernel requires non-NULL), every failure is the raw errno, and
+// nothing is retried.
 //
 // Reads the wire length of one string argument: the index of its NUL,
 // or -1 when the buffer holds no NUL or holds bytes after that NUL
@@ -443,22 +445,36 @@ static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
 // truncation-class failure is masked as a malformed-buffer error.
 // EINVAL is reserved for the malformed wire form (no NUL, bytes after
 // the NUL, or a lone NUL where a string is required); allocation
-// failure is ENOMEM. An empty buffer yields NULL (the C call's "no
-// string" case) when allow_empty is set, and is EINVAL otherwise. A
-// lone NUL (the empty string) is EINVAL in both cases: the empty
-// buffer is the canonical form for NULL/empty, so b"\0" must not
-// reach the C call as "".
-static uint32_t wire_dup(const uint8_t *bytes, size_t len, int allow_empty,
+// failure is ENOMEM. `empty_mode` says what an empty buffer means:
+// 0 is EINVAL (a string is required), 1 yields NULL (the C call's "no
+// string" case, e.g. mount data), and 2 yields an allocated empty
+// string. Mode 2 is for mount source/fstype: the kernel's
+// copy_mount_string rejects NULL for a fresh mount, while "" is the
+// dummy source it accepts, so an empty buffer there must cross as ""
+// and never as NULL. A lone NUL is EINVAL except in mode 2, where it
+// is the same empty string: the empty buffer is otherwise the
+// canonical form for NULL/empty, so b"\0" must not reach other C
+// calls as "".
+static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
                          char **out) {
   *out = NULL;
   if (len == 0) {
-    if (allow_empty) {
+    if (empty_mode == 1) {
       return 0;
     }
-    return as_errno(EINVAL);
+    if (empty_mode == 0) {
+      return as_errno(EINVAL);
+    }
+    char *empty = malloc(1);
+    if (empty == NULL) {
+      return as_errno(ENOMEM);
+    }
+    empty[0] = '\0';
+    *out = empty;
+    return 0;
   }
   size_t n = 0;
-  if (wire_len(bytes, len, &n) != 0 || n == 0) {
+  if (wire_len(bytes, len, &n) != 0 || (n == 0 && empty_mode != 2)) {
     return as_errno(EINVAL);
   }
   char *copy = malloc(n + 1);
@@ -475,7 +491,8 @@ static uint32_t wire_dup(const uint8_t *bytes, size_t len, int allow_empty,
 // source, the filesystem type alone) at `target`, with the caller's
 // MS_* flag word and the filesystem's own data bytes (an empty data
 // buffer is NULL; otherwise the data is the NUL-terminated string the
-// filesystem expects).
+// filesystem expects). An empty source or fstype crosses as "" —
+// never NULL, which the kernel rejects for a fresh mount.
 uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
                           const uint8_t *target, size_t target_len,
                           const uint8_t *fstype, size_t fstype_len,
@@ -485,7 +502,7 @@ uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
   char *target_buf = NULL;
   char *fstype_buf = NULL;
   char *data_buf = NULL;
-  uint32_t err = wire_dup(source, source_len, 1, &source_buf);
+  uint32_t err = wire_dup(source, source_len, 2, &source_buf);
   if (err != 0) {
     return err;
   }
@@ -494,7 +511,7 @@ uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
     free(source_buf);
     return err;
   }
-  err = wire_dup(fstype, fstype_len, 1, &fstype_buf);
+  err = wire_dup(fstype, fstype_len, 2, &fstype_buf);
   if (err != 0) {
     free(source_buf);
     free(target_buf);
