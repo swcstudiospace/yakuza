@@ -441,10 +441,12 @@ fn exit_and_kvm_structures_refuse_every_malformed_shape() {
     // Enumerated sweep: every kind byte x every core-bit value.
     for kind in 0..256u32 {
         for core in 0..256u32 {
-            let bytes = [kind as u8, core as u8, 0, 7, 0, 0, 0, 0];
+            // Bytes 2-3 are high,low per specs.exit; 65535 (255,255) is
+            // endian-symmetric, so this sweep cannot misencode the value.
+            let bytes = [kind as u8, core as u8, 255, 255, 0, 0, 0, 0];
             let valid = (kind == 1 && core == 0) || (kind == 2 && core <= 1);
-            assert!(matches!(parse_exit(&bytes), ExitState::Exited(7)) == (kind == 1 && core == 0));
-            assert!(matches!(parse_exit(&bytes), ExitState::Signalled(7)) == (kind == 2 && core <= 1));
+            assert!(matches!(parse_exit(&bytes), ExitState::Exited(65535)) == (kind == 1 && core == 0));
+            assert!(matches!(parse_exit(&bytes), ExitState::Signalled(65535)) == (kind == 2 && core <= 1));
             assert!(matches!(parse_exit(&bytes), ExitState::ExitInvalid) == !valid);
             assert!(exit_core_dumped(&bytes) == (kind == 2 && core == 1));
         }
