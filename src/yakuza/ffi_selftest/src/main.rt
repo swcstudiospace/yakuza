@@ -881,8 +881,7 @@ fn run() -> u32 {
                     "a created cookie reads back non-zero",
                     is_success(raw)
                         && (0..8).any(|i| cookie[i] != 0)
-                        && on_caller,
-                , no_cookie);
+                        && on_caller, no_cookie);
                 let mut wide: Vec<u8> = vec![0xA5; 32];
                 let raw_wide = ffi_shim::yakuza_ffi_sched_core_get(1, &mut wide);
                 // Only the documented contract: first 8 bytes are
