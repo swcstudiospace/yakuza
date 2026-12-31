@@ -24,7 +24,6 @@ seamcheck="$(realpath -- "${3:?usage: toolchain/test-e2e-structural.sh /path/to/
 [[ -x "${seamd}" ]] || { echo "${seamd} is not an executable" >&2; exit 1; }
 [[ -x "${seamcheck}" ]] || { echo "${seamcheck} is not an executable" >&2; exit 1; }
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
-repo_root="$PWD"
 
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
