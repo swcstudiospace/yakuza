@@ -990,16 +990,14 @@ fn open_root_dir(path: &Path) -> Run<fs::File> {
             .iter()
             .any(|component| matches!(component, Component::ParentDir))
         {
-            let Component::Normal(final_name) = components[index].clone() else {
-                unreachable!()
-            };
+            let final_name = components[index].as_os_str();
             let mut parent_path = PathBuf::from("/");
             for component in &components[..index] {
                 parent_path.push(component.as_os_str());
             }
             let resolved_parent = resolved_path(&parent_path)?;
             let parent = open_dir_pinned_absolute(&resolved_parent)?;
-            return open_child(&parent, final_name.as_os_str()).map_err(|error| {
+            return open_child(&parent, final_name).map_err(|error| {
                 if matches!(error.raw_os_error(), Some(20) | Some(40)) {
                     Fail::Refused(format!("{} is not a real directory", path.display()))
                 } else {
