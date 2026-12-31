@@ -2117,7 +2117,10 @@ fn run() -> u32 {
             // a successful mmap, nor record which step failed.
             let map_raw = ffi_shim::yakuza_ffi_mmap_anon(4096, 3, &mut probe_addr);
             let map_ok = is_success(map_raw);
-            let mapped = map_ok && probe_addr != 0;
+            // A successful mmap is a live mapping even at address 0:
+            // it must be unmapped below (the non-zero requirement is
+            // only for using it as the mprotect probe), or it leaks.
+            let mapped = map_ok;
             let saved_addr = probe_addr;
             let unmap_raw = if mapped {
                 ffi_shim::yakuza_ffi_munmap(probe_addr, 4096)
@@ -2132,7 +2135,7 @@ fn run() -> u32 {
             // `saved_addr`). Nothing unmaps again. If the one munmap
             // failed, the mapping is left for process exit rather
             // than risking a second munmap.
-            let mprotect_raw = if unmapped {
+            let mprotect_raw = if unmapped && saved_addr != 0 {
                 ffi_shim::yakuza_ffi_mprotect(saved_addr, 4096, 1)
             } else {
                 0
@@ -2159,7 +2162,7 @@ fn run() -> u32 {
             cases.check("mprotect setup: munmap errno is success by name", !mapped || unmap_ok);
             cases.check("mprotect setup: probe mapping is mapped", mapped);
             cases.check("mprotect setup: probe mapping is unmapped", !mapped || unmapped);
-            if unmapped {
+            if unmapped && saved_addr != 0 {
                 cases.check(
                     "mprotect of a just-unmapped range is ENOMEM by name",
                     matches!(ffi::decode_errno(mprotect_raw), ffi::Errno::NoMemory),
