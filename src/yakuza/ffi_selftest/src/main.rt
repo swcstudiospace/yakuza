@@ -67,9 +67,9 @@ fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno
 fn read_text_file(path: &std::path::Path) -> Option<String> {
     match fs::File::open(path) {
         Ok(mut file) => {
-            let mut text = String::new();
-            match file.read_to_string(&mut text) {
-                Ok(_) => Some(text),
+            let mut bytes: Vec<u8> = Vec::new();
+            match file.read_to_end(&mut bytes) {
+                Ok(_) => Some(String::from_utf8_lossy(&bytes).into_owned()),
                 Err(_) => None,
             }
         }
@@ -576,7 +576,14 @@ fn run() -> u32 {
             ),
         );
         // Spawn and park the witness thread *before* creating the
-        // cookie. This proves only that the cookie is on the
+        // cookie. Spawn alone does not synchronise the sibling
+        // reaching its read, so the witness first writes a ready
+        // byte back on the same pair, and main reads that byte
+        // before calling create: only then is the sibling known
+        // to be parked (about to block in its release read)
+        // pre-creation, rather than merely spawned and free to
+        // read the already-buffered release byte after create
+        // returns. This proves only that the cookie is on the
         // caller's thread group (not pid 1), not TGID-vs-PID scope
         // handling: a core cookie is stored on the thread-group
         // leader and shared by the whole group, and
@@ -590,12 +597,15 @@ fn run() -> u32 {
         let (mut release, parked_rx) = UnixStream::pair().expect("a socket pair to park the witness thread");
         let parked = std::thread::spawn(move || {
             let mut parked_rx = parked_rx;
+            let _ = parked_rx.write_all(&[1u8]);
             let mut byte: Vec<u8> = vec![0; 1];
             let _ = parked_rx.read(&mut byte);
             let mut thread_cookie: Vec<u8> = vec![0; 16];
             let thread_raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut thread_cookie);
             (thread_raw, thread_cookie)
         });
+        let mut ready_byte: Vec<u8> = vec![0; 1];
+        let parked_ready = matches!(release.read(&mut ready_byte), Ok(1)) && ready_byte[0] == 1;
         let raw = ffi_shim::yakuza_ffi_sched_core_create(1);
         // The release write's result is checked, and the parked
         // thread is joined (and its result checked) before any
@@ -630,7 +640,8 @@ fn run() -> u32 {
                 // `parked_result` was already joined and checked
                 // above, before this thread's get(1) ran.
                 let expected = cookie.clone();
-                let on_caller = released
+                let on_caller = parked_ready
+                    && released
                     && match parked_result {
                         Ok((thread_raw, thread_cookie)) => {
                             is_success(thread_raw) && thread_cookie == expected
@@ -684,10 +695,10 @@ fn run() -> u32 {
                 // `parked_result` was joined and checked above: a
                 // panicked (or never-released) witness is a failure,
                 // not a kernel refusal, so it cannot SKIP.
-                if parked_panicked || !released {
+                if parked_panicked || !parked_ready || !released {
                     cases.check("a created cookie reads back non-zero", false);
                     cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
-                    cases.check("share_from the caller's own process succeeds", false);
+                    cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
                 } else {
                     cases.note(
                         "a created cookie reads back non-zero",
@@ -698,7 +709,7 @@ fn run() -> u32 {
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
                     cases.note(
-                        "share_from the caller's own process succeeds",
+                        "share_from the caller's own process with an active cookie is EBUSY",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
                 }
@@ -730,7 +741,7 @@ fn run() -> u32 {
                     Some(true) => false,
                     None => unavailable(probe_raw) && unavailable(probe0_raw),
                 };
-                if !parked_panicked && released && kernel_without {
+                if !parked_panicked && parked_ready && released && kernel_without {
                     cases.note(
                         "a created cookie reads back non-zero",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
@@ -740,7 +751,7 @@ fn run() -> u32 {
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
                     cases.note(
-                        "share_from the caller's own process succeeds",
+                        "share_from the caller's own process with an active cookie is EBUSY",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
                 } else {
@@ -750,14 +761,14 @@ fn run() -> u32 {
                     );
                     cases.check("a created cookie reads back non-zero", false);
                     cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
-                    cases.check("share_from the caller's own process succeeds", false);
+                    cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
                 }
             }
             _other => {
                 println!("# sched_core create returned raw errno {}", raw);
                 cases.check("a created cookie reads back non-zero", false);
                 cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
-                cases.check("share_from the caller's own process succeeds", false);
+                cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
             }
         }
     }
