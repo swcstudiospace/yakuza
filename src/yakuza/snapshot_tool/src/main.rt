@@ -66,7 +66,8 @@ const TOTAL_BOUND: u64 = if cfg!(test) { 1024 } else { 1 << 28 };
 /// per-directory state survives a recursion level (`MAX_DEPTH` bounds
 /// the nesting), so counting them would refuse trees whose manifest
 /// fits the bound (F-97).
-const MAX_ENTRIES: u64 = (TOTAL_BOUND - snapshot::HEADER as u64) / snapshot::ENTRY as u64;
+const MAX_ENTRIES: u64 =
+    TOTAL_BOUND.saturating_sub(snapshot::HEADER as u64) / snapshot::ENTRY as u64;
 
 /// No walk may descend below this depth, bounding recursion and path
 /// memory independently of the byte and entry bounds.
@@ -255,16 +256,37 @@ fn resolved_path(path: &Path) -> Run<PathBuf> {
                 // keeping its lexical name would collapse a following
                 // `..` or child off the link instead of its target's
                 // parent as the kernel will once the target exists (F-84).
-                if let Ok(metadata) = fs::symlink_metadata(&current) {
-                    if metadata.file_type().is_symlink() && fs::canonicalize(&current).is_err() {
+                // An existing component that cannot be canonicalized
+                // (permission, a dangling link, ...) must not silently
+                // keep its lexical name: disjointness could then miss
+                // an overlap the kernel resolves differently (F-35,
+                // F-84). Only a genuinely missing component (NotFound)
+                // is kept lexical, to be created later.
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() && fs::canonicalize(&current).is_err() {
+                            return refused(format!(
+                                "{} contains a dangling symlink component; cannot resolve it safely",
+                                path.display()
+                            ));
+                        }
+                        match fs::canonicalize(&current) {
+                            Ok(canonical) => current = canonical,
+                            Err(_) => {
+                                return refused(format!(
+                                    "{} contains a component that exists but cannot be canonicalized; cannot resolve it safely",
+                                    path.display()
+                                ));
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(_) => {
                         return refused(format!(
-                            "{} contains a dangling symlink component; cannot resolve it safely",
+                            "{} contains a component that cannot be resolved safely",
                             path.display()
                         ));
                     }
-                }
-                if let Ok(canonical) = fs::canonicalize(&current) {
-                    current = canonical;
                 }
             }
             _ => {}
@@ -432,42 +454,62 @@ fn ensure_dir_chain_tracked(base: &Path, dir: &Path, created: &mut Vec<PathBuf>)
 /// An empty real directory left behind, or a symlink/non-directory swapped
 /// in at the created path, is reported so undo cannot claim the tree is
 /// exactly as it was (F-113).
-fn prune_created_dirs(created: &[PathBuf], restored_files: &HashSet<PathBuf>) -> Vec<String> {
+fn prune_created_dirs(
+    tree: &Path,
+    created: &[PathBuf],
+    restored_files: &HashSet<PathBuf>,
+) -> Vec<String> {
     let mut failures = Vec::new();
     for dir in created.iter().rev() {
-        match fs::remove_dir(dir) {
+        // Pinned (F-31): remove through the pinned parent fd, never by
+        // the tree's path name, so an ancestor swapped for a symlink
+        // after creation cannot redirect the rmdir outside the tree.
+        let Ok(rel_path) = dir.strip_prefix(tree) else {
+            failures.push(format!("{} is not under {}; not pruned", dir.display(), tree.display()));
+            continue;
+        };
+        let rel_string = rel_path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_string.is_empty() {
+            failures.push(format!("{} was not removed", dir.display()));
+            continue;
+        }
+        let (parent_fd, name) = match pinned_parent(tree, &rel_string) {
+            Ok(v) => v,
+            Err(message) => {
+                failures.push(message);
+                continue;
+            }
+        };
+        let target = proc_fd_path(&parent_fd).join(&name);
+        match fs::remove_dir(&target) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => match fs::symlink_metadata(dir) {
-                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                    match fs::read_dir(dir) {
-                        Ok(mut entries) if entries.next().is_none() => {
-                            failures.push(format!(
-                                "created directory {} was not removed: {error}",
-                                dir.display()
-                            ));
-                        }
+            Err(error) => {
+                // Inspect through the pinned parent: open the child
+                // O_NOFOLLOW so a swapped-in symlink is not followed
+                // by the emptiness check either.
+                match open_child(&parent_fd, std::ffi::OsStr::new(&name)) {
+                    Ok(child) => match fs::read_dir(proc_fd_path(&child)) {
+                        Ok(mut entries) if entries.next().is_none() => failures
+                            .push(format!("created directory {} was not removed: {error}", dir.display())),
                         Ok(_) => {}
                         Err(read_error) => failures.push(format!(
                             "created directory {} was not removed: {read_error}",
                             dir.display()
                         )),
-                    }
+                    },
+                    Err(_) => match fs::symlink_metadata(&target) {
+                        Ok(m) if m.is_file() && !m.file_type().is_symlink() && restored_files.contains(dir) => {}
+                        Ok(_) => failures.push(format!("{} left behind by pruning is not a real directory", dir.display())),
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => failures.push(format!("created directory {} was not removed: {e}", dir.display())),
+                    },
                 }
-                Ok(metadata)
-                    if metadata.is_file()
-                        && !metadata.file_type().is_symlink()
-                        && restored_files.contains(dir) => {}
-                Ok(_) => failures.push(format!(
-                    "{} left behind by pruning is not a real directory",
-                    dir.display()
-                )),
-                Err(metadata_error) if metadata_error.kind() == ErrorKind::NotFound => {}
-                Err(metadata_error) => failures.push(format!(
-                    "created directory {} was not removed: {metadata_error}",
-                    dir.display()
-                )),
-            },
+            }
         }
     }
     failures
@@ -504,6 +546,44 @@ fn open_child(parent: &fs::File, name: &std::ffi::OsStr) -> io::Result<fs::File>
         .read(true)
         .custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
         .open(proc_fd_path(parent).join(name))
+}
+
+/// Opens an absolute (already resolved) directory fd-by-fd from `/`.
+fn open_dir_pinned_absolute(path: &Path) -> Run<fs::File> {
+    use std::path::Component;
+    let mut current = open_root_dir(Path::new("/"))?;
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            current = open_child(&current, name).map_err(|error| {
+                if matches!(error.raw_os_error(), Some(20) | Some(40)) {
+                    Fail::Refused(format!("{} is not a real directory", path.display()))
+                } else {
+                    io_fail(error)
+                }
+            })?;
+        }
+    }
+    Ok(current)
+}
+
+/// Parent and tree name a staging directory is created beside.
+fn staging_parent_and_name(tree: &Path) -> Result<(PathBuf, String), String> {
+    let resolved;
+    let effective: &Path = if tree.file_name().is_some() {
+        tree
+    } else {
+        resolved = resolved_path(tree).map_err(fail_text)?;
+        &resolved
+    };
+    let (Some(parent), Some(name)) = (effective.parent(), effective.file_name()) else {
+        return Err(format!("staging beside {}: tree has no parent directory", tree.display()));
+    };
+    Ok((parent.to_path_buf(), name.to_string_lossy().into_owned()))
+}
+
+fn staging_example(tree: &Path) -> Result<PathBuf, String> {
+    let (parent, name) = staging_parent_and_name(tree)?;
+    Ok(parent.join(format!(".{name}.snapshot-staging-0-0")))
 }
 
 /// Opens the pinned parent directory of `tree/rel` plus its basename.
@@ -799,7 +879,13 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_set: &HashSet<String>)
             Err(error) => return Err(io_fail(error)),
         }
     }
-    if blocked || remove_set.contains(rel) {
+    // Blocked by a removed regular file: the target is unreachable
+    // (ENOTDIR) and the pinned creation + revalidation at apply time
+    // verify each fresh component (F-32). A target that is itself a
+    // remove is NOT skipped: it must still be a regular file, or a
+    // directory holding only removes, never a swapped-in symlink or
+    // kept-file holder.
+    if blocked {
         return Ok(());
     }
     let target = tree.join(rel);
@@ -895,12 +981,47 @@ fn remove_empty_dir_tree(
 /// that name — applying it could rename over another restore's staged
 /// file — so staged bytes live outside the recorded namespace entirely.
 struct StagingArea {
+    #[allow(dead_code)]
     dir: PathBuf,
+    parent: fs::File,
+    handle: fs::File,
+    name: String,
+}
+
+impl StagingArea {
+    fn staged_path(&self, slot: &str) -> PathBuf {
+        proc_fd_path(&self.handle).join(slot)
+    }
+}
+
+fn remove_contents_pinned(dir: &fs::File) {
+    if let Ok(entries) = fs::read_dir(proc_fd_path(dir)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let path = proc_fd_path(dir).join(&name);
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() && !ft.is_symlink() => {
+                    if let Ok(child) = open_child(dir, &name) {
+                        remove_contents_pinned(&child);
+                    }
+                    let _ = fs::remove_dir(&path);
+                }
+                _ => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for StagingArea {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        // Pinned cleanup (F-33): empty via the staging dir fd and
+        // rmdir via the parent fd, never remove_dir_all by path, so a
+        // name swapped for a symlink in the parent cannot redirect
+        // deletion outside the staging directory.
+        remove_contents_pinned(&self.handle);
+        let _ = fs::remove_dir(proc_fd_path(&self.parent).join(&self.name));
     }
 }
 
@@ -931,19 +1052,23 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
     if !parent.as_os_str().is_empty() {
         check_real_dir(parent).map_err(fail_text)?;
     }
+    // Pinned parent fd (F-33): creation and cleanup go through it.
+    let resolved_parent = resolved_path(parent).map_err(fail_text)?;
+    let parent_fd = open_dir_pinned_absolute(&resolved_parent).map_err(fail_text)?;
     for _ in 0..64 {
         let attempt = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = parent.join(format!(
+        let staging_name = format!(
             ".{}.snapshot-staging-{}-{attempt}",
             name.to_string_lossy(),
             process::id()
-        ));
+        );
+        let dir = parent.join(&staging_name);
         // Exclusive creation (fails if anything, link included, is there)
         // with owner-only permissions, so no other user can predict,
         // pre-plant, or observe the staged bytes.
         let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
-        match builder.create(&dir) {
+        match builder.create(proc_fd_path(&parent_fd).join(&staging_name)) {
             Ok(()) => {
                 // Open the just-created directory without following a
                 // link at its path and tighten it through the handle
@@ -953,11 +1078,11 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
                 let mut dir_file = match fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
-                    .open(&dir)
+                    .open(proc_fd_path(&parent_fd).join(&staging_name))
                 {
                     Ok(file) => file,
                     Err(error) => {
-                        let _ = fs::remove_dir(&dir);
+                        let _ = fs::remove_dir(proc_fd_path(&parent_fd).join(&staging_name));
                         return Err(format!("staging beside {}: {error}", tree.display()));
                     }
                 };
@@ -975,14 +1100,14 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
                         .mode();
                     if mode & 0o077 != 0 {
                         drop(dir_file);
-                        let _ = fs::remove_dir(&dir);
+                        let _ = fs::remove_dir(proc_fd_path(&parent_fd).join(&staging_name));
                         return Err(format!(
                             "staging beside {}: cannot restrict permissions to 0700",
                             tree.display()
                         ));
                     }
                 }
-                return Ok(StagingArea { dir });
+                return Ok(StagingArea { dir, parent: parent_fd, handle: dir_file, name: staging_name });
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(format!("staging beside {}: {error}", tree.display())),
@@ -1027,7 +1152,7 @@ fn restore_bytes_to(tree: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> 
     }
     revalidate_target(tree, &target, true).map_err(fail_text)?;
     let area = staging_area(tree)?;
-    let staged = area.dir.join("staged");
+    let staged = area.staged_path("staged");
     write_new(&staged, bytes).map_err(fail_text)?;
     if let Err(fail) = revalidate_target(tree, &target, true) {
         return Err(fail_text(fail));
@@ -1389,6 +1514,22 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
 /// `display()`, which would put the lock inside the store (failing
 /// ENOENT before the store exists) instead of beside it (F-131).
 fn beside_lock_path(path: &Path) -> PathBuf {
+    // A `..` must come off the *resolved* preceding component, as the
+    // kernel resolves it, not lexically off a possibly-symlinked name
+    // (F-29): resolve first when any `..` is present.
+    let has_parent_dir = path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if has_parent_dir {
+        if let Ok(resolved) = resolved_path(path) {
+            return match (resolved.parent(), resolved.file_name()) {
+                (Some(parent), Some(name)) => {
+                    parent.join(format!("{}.snapshot-lock", name.to_string_lossy()))
+                }
+                _ => PathBuf::from(format!("{}.snapshot-lock", resolved.display())),
+            };
+        }
+    }
     let mut normalized = PathBuf::new();
     for component in path.components() {
         normalized.push(component.as_os_str());
@@ -1467,7 +1608,20 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     // Refuse a non-empty mirror (leftovers of a previous partial capture):
     // mirroring over it would keep the stale files, and the resulting
     // store would never load (mirror/manifest mismatch).
-    if fs::read_dir(&mirror).map_err(io_fail)?.next().is_some() {
+    // Pinned emptiness check (F-36): never read_dir by path, which
+    // would follow a mirror swapped for a symlink after ensuring it.
+    let mirror_empty = {
+        let (mirror_parent, mirror_name) = pinned_parent(store, "files").map_err(Fail::Error)?;
+        let mirror_dir = open_child(&mirror_parent, std::ffi::OsStr::new(&mirror_name)).map_err(|error| {
+            if matches!(error.raw_os_error(), Some(20) | Some(40)) {
+                Fail::Refused(format!("{} is not a real directory", mirror.display()))
+            } else {
+                io_fail(error)
+            }
+        })?;
+        fs::read_dir(proc_fd_path(&mirror_dir)).map_err(io_fail)?.next().is_none()
+    };
+    if !mirror_empty {
         return refused(format!(
             "{} is not empty; refusing to capture into a non-empty mirror",
             mirror.display()
@@ -1598,8 +1752,14 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 .custom_flags(O_NOFOLLOW | O_NONBLOCK)
                 .open(segment)
                 .map_err(io_fail)?;
-            if !file.metadata().map_err(io_fail)?.is_file() {
+            let segment_meta = file.metadata().map_err(io_fail)?;
+            if !segment_meta.is_file() {
                 return refused(format!("{} is not a regular file", segment.display()));
+            }
+            // F-37: refuse an oversized segment from fstat before
+            // allocating up to the bound reading it.
+            if segment_meta.len() > TOTAL_BOUND {
+                return refused("the segment exceeds the aggregate size bound".into());
             }
             file.seek(SeekFrom::Start(0)).map_err(io_fail)?;
             let mut bytes = Vec::new();
@@ -1657,8 +1817,16 @@ fn tail_is_record_prefix(file: &mut fs::File, end_len: u64, record: &[u8]) -> bo
         return false;
     }
     let tail_len = (len_now - end_len) as usize;
+    // A full-length tail is never truncatable (F-34): our record is
+    // deterministic given the predecessor, so a concurrent
+    // non-locking writer chaining to the same end produces identical
+    // bytes that this check cannot distinguish from ours. Only a
+    // proper prefix (a partial write of ours) may be truncated.
     if tail_len == 0 {
         return true;
+    }
+    if tail_len >= record.len() {
+        return false;
     }
     if file.seek(SeekFrom::Start(end_len)).is_err() {
         return false;
@@ -1856,7 +2024,7 @@ fn undo_applied(
     // a directory created where a blocking file was removed stands empty
     // at that file's path, and restoring the file would refuse it as not
     // a regular file. `remove_dir` leaves any non-empty directory.
-    failures.extend(prune_created_dirs(created_dirs, &restored_files));
+    failures.extend(prune_created_dirs(tree, created_dirs, &restored_files));
     // Recreate directories removed to empty a restore target only now,
     // after the applied undo/prune: an applied file still standing where
     // a removed directory belonged would fail the recreation (ENOTDIR).
@@ -1883,7 +2051,7 @@ fn undo_applied(
         // now empty; ones holding restored files are kept (not failures).
         // A created directory left empty, or swapped for a symlink, is a
         // failure: undo must not report the tree exactly as it was (F-113).
-        let prune_failures = prune_created_dirs(created_dirs, &restored_files);
+        let prune_failures = prune_created_dirs(tree, created_dirs, &restored_files);
         if prune_failures.is_empty() {
             Ok(())
         } else {
@@ -1893,7 +2061,7 @@ fn undo_applied(
         // F-77: do not leave the directory tree undo itself created
         // behind a failed undo; `remove_dir` keeps any that now hold
         // restored files.
-        failures.extend(prune_created_dirs(&undo_created, &HashSet::new()));
+        failures.extend(prune_created_dirs(tree, &undo_created, &HashSet::new()));
         Err(failures.join("; "))
     }
 }
@@ -1926,6 +2094,10 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         (tree, "tree", store_lock.as_path(), "store lock"),
         (tree, "tree", segment_lock.as_path(), "segment lock"),
         (store, "store", segment_lock.as_path(), "segment lock"),
+        (segment, "segment", store_lock.as_path(), "store lock"),
+        (segment_lock.as_path(), "segment lock", store_lock.as_path(), "store lock"),
+        (segment, "segment", segment_lock.as_path(), "segment lock"),
+        (store, "store", store_lock.as_path(), "store lock"),
     ] {
         if let Err(fail) = check_disjoint(first, first_name, second, second_name) {
             return outcome_of(fail);
@@ -2042,6 +2214,27 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             return outcome_of(fail);
         }
     }
+    // F-30: the staging directory beside the tree must be disjoint
+    // from store/segment/locks too (an example name shares its
+    // parent and prefix with every real staging name).
+    match staging_example(tree) {
+        Ok(example) => {
+            for (second, second_name) in [
+                (store, "store"),
+                (segment, "segment"),
+                (store_lock.as_path(), "store lock"),
+                (segment_lock.as_path(), "segment lock"),
+            ] {
+                if let Err(fail) = check_disjoint(&example, "staging area", second, second_name) {
+                    return outcome_of(fail);
+                }
+            }
+            if let Err(fail) = check_disjoint(tree, "tree", &example, "staging area") {
+                return outcome_of(fail);
+            }
+        }
+        Err(message) => return Outcome::Error(message),
+    }
     // Stage outside the tree (see `StagingArea`).
     let staging = match staging_area(tree) {
         Ok(area) => area,
@@ -2049,7 +2242,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     };
     let mut staged_paths: Vec<PathBuf> = Vec::new();
     for slot in 0..restores.len() {
-        staged_paths.push(staging.dir.join(slot.to_string()));
+        staged_paths.push(staging.staged_path(&slot.to_string()));
     }
     let mut applied: Vec<(String, Option<Vec<u8>>)> = Vec::new();
     let mut removed: Vec<(String, Vec<u8>)> = Vec::new();
@@ -2066,7 +2259,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             .and_then(|()| remove_file_pinned(tree, &record.rel, false));
         if let Err(message) = failure {
             // Undo below re-prunes and reports any left behind (F-113).
-            let _ = prune_created_dirs(&created_dirs, &HashSet::new());
+            let _ = prune_created_dirs(tree, &created_dirs, &HashSet::new());
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
                 Ok(()) => Outcome::Error(format!(
                     "{message}; earlier changes were rolled back, the tree is as it was"
@@ -2119,7 +2312,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
                 let _ = fs::remove_file(path);
             }
             if removed.is_empty() && removed_dirs.is_empty() {
-                let prune_failures = prune_created_dirs(&created_dirs, &HashSet::new());
+                let prune_failures = prune_created_dirs(tree, &created_dirs, &HashSet::new());
                 return Outcome::Error(if prune_failures.is_empty() {
                     message
                 } else {
@@ -2839,7 +3032,10 @@ mod tests {
         let concurrent_path = area.write("concurrent", &concurrent_bytes);
         let mut file = open(&concurrent_path);
         assert!(!tail_is_record_prefix(&mut file, base.len() as u64, &ours));
-        assert!(tail_is_record_prefix(&mut file, base.len() as u64, &other));
+        // F-34: a full-length tail is never truncatable, even when it
+        // is exactly the record asked about (indistinguishable from a
+        // concurrent identical writer's).
+        assert!(!tail_is_record_prefix(&mut file, base.len() as u64, &other));
     }
 
     #[test]
