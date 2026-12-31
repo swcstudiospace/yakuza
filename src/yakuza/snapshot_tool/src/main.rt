@@ -32,6 +32,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 use std::{env, fs, process};
 
 /// Linux `O_NOFOLLOW`: a symlink at the path is an error, never followed.
@@ -3076,6 +3078,30 @@ fn open_lock_file_for_verify(path: &Path) -> Run<Option<fs::File>> {
     }
 }
 
+/// F-124: how long `verify` waits for a rollback/capture lock before
+/// refusing, instead of blocking forever on a hung holder.
+const VERIFY_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bounded `try_lock` wait for verify's locks (F-124): poll until
+/// `timeout`, then refuse promptly like rollback/capture's `try_lock` paths.
+fn lock_for_verify(file: &fs::File, holder: &str, timeout: Duration) -> Run<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return refused(format!(
+                        "another {holder} holds the lock; verify timed out waiting for it"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(io_fail(error)),
+        }
+    }
+}
+
 fn acquire_blocking_segment_lock(segment: &Path) -> Run<SegmentLock> {
     check_parent_chain(segment)?;
     let path = beside_lock_path(segment)?;
@@ -3086,9 +3112,10 @@ fn acquire_blocking_segment_lock(segment: &Path) -> Run<SegmentLock> {
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
-    // F-113: block until any rollback/capture holding the lock releases
-    // it, so verify serializes its reads instead of spuriously refusing.
-    file.lock().map_err(io_fail)?;
+    // F-113/F-124: wait (bounded) until any rollback holding the lock
+    // releases it, so verify serializes its reads instead of spuriously
+    // refusing, but refuse rather than hang forever on a hung holder.
+    lock_for_verify(&file, "rollback", VERIFY_LOCK_TIMEOUT)?;
     Ok(SegmentLock { file: Some(file) })
 }
 
@@ -3109,8 +3136,8 @@ fn acquire_blocking_capture_lock(store: &Path) -> Run<SegmentLock> {
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
-    // F-113: block (see `acquire_blocking_segment_lock`).
-    file.lock().map_err(io_fail)?;
+    // F-113/F-124: bounded wait (see `acquire_blocking_segment_lock`).
+    lock_for_verify(&file, "capture", VERIFY_LOCK_TIMEOUT)?;
     Ok(SegmentLock { file: Some(file) })
 }
 
@@ -3568,8 +3595,11 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
                     }
                 },
                 Err(truncate_error) => {
+                    // F-123: the proper-prefix tail remains in the segment
+                    // and makes it non-replaying, so report may-be-present.
+                    may_be_present = true;
                     return Err(format!(
-                        "appending the rollback record: {error}; truncating the segment back failed: {truncate_error}"
+                        "appending the rollback record: {error}; truncating the segment back failed: {truncate_error}; a partial record prefix may remain in the segment"
                     ));
                 }
             }
@@ -3596,8 +3626,11 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
                     }
                 },
                 Err(truncate_error) => {
+                    // F-123: the proper-prefix tail remains in the segment
+                    // and makes it non-replaying, so report may-be-present.
+                    may_be_present = true;
                     return Err(format!(
-                        "appending the rollback record: {error}; truncating the segment back failed: {truncate_error}"
+                        "appending the rollback record: {error}; truncating the segment back failed: {truncate_error}; a partial record prefix may remain in the segment"
                     ));
                 }
             }
@@ -3679,7 +3712,12 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
                         format!("{message}; the segment was truncated back but the truncation could not be synced: {error}")
                     }
                 },
-                Err(error) => format!("{message}; truncating the segment back failed: {error}"),
+                Err(error) => {
+                    // F-123: the proper-prefix tail remains in the segment
+                    // and makes it non-replaying, so report may-be-present.
+                    may_be_present = true;
+                    format!("{message}; truncating the segment back failed: {error}; a partial record prefix may remain in the segment")
+                }
             });
         }
         may_be_present = true;
@@ -4165,9 +4203,19 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             );
         }
     }
+    // F-125: build staged paths only from a present staging area; a
+    // missing one with pending restores is an error before any mutation,
+    // never a panic.
     let mut staged_paths: Vec<PathBuf> = Vec::new();
-    for slot in 0..restores.len() {
-        staged_paths.push(staging.staged_path(&slot.to_string()));
+    if let Some(staging_area) = &staging {
+        for slot in 0..restores.len() {
+            staged_paths.push(staging_area.staged_path(&slot.to_string()));
+        }
+    } else if !restores.is_empty() {
+        return Outcome::Error(
+            "the staging area is missing although restores are pending; nothing was restored"
+                .to_string(),
+        );
     }
     let mut applied: Vec<(String, Option<Vec<u8>>)> = Vec::new();
     let mut removed: Vec<(String, Vec<u8>)> = Vec::new();
@@ -4268,16 +4316,21 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         let record = &loaded.records[index];
         let target = tree.join(&record.rel);
         let staged = &staged_paths[slot];
-        // F-116: restores is non-empty here, so staging was created.
-        let staging = staging.as_ref().unwrap();
-        let failure = match target.parent() {
-            Some(parent) => ensure_dir_chain_tracked(tree, parent, &mut created_dirs)
-                .and_then(|()| write_new(staged, &record.bytes))
-                .map_err(fail_text)
-                .and_then(|()| sync_pinned_dir(&staging.handle)),
-            None => write_new(staged, &record.bytes)
-                .map_err(fail_text)
-                .and_then(|()| sync_pinned_dir(&staging.handle)),
+        // F-125: no `unwrap` — a missing staging area takes the same
+        // staged-cleanup/undo failure path as a staging write failure.
+        let failure = match staging.as_ref() {
+            None => Err(
+                "the staging area is missing although restores are pending".to_string(),
+            ),
+            Some(staging) => match target.parent() {
+                Some(parent) => ensure_dir_chain_tracked(tree, parent, &mut created_dirs)
+                    .and_then(|()| write_new(staged, &record.bytes))
+                    .map_err(fail_text)
+                    .and_then(|()| sync_pinned_dir(&staging.handle)),
+                None => write_new(staged, &record.bytes)
+                    .map_err(fail_text)
+                    .and_then(|()| sync_pinned_dir(&staging.handle)),
+            },
         };
         if let Err(message) = failure {
             for path in &staged_paths {
@@ -6143,6 +6196,23 @@ mod tests {
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
         ensure_dir_path(&area.0.join("a/b/../store")).unwrap();
         assert!(area.0.join("a/store").is_dir());
+    }
+
+    #[test]
+    fn verify_lock_wait_is_bounded() {
+        // F-124: a held lock must make verify's bounded wait refuse
+        // promptly, never block forever.
+        let area = Scratch::new("verify-lock-timeout");
+        let lock_path = area.0.join("segment.snapshot-lock");
+        let held = open_lock_file(&lock_path).unwrap();
+        held.lock().unwrap();
+        let contender = open_lock_file(&lock_path).unwrap();
+        let started = Instant::now();
+        assert!(matches!(
+            lock_for_verify(&contender, "rollback", Duration::from_millis(50)),
+            Err(Fail::Refused(_))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
