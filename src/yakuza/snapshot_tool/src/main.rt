@@ -3093,8 +3093,8 @@ enum Outcome {
 /// itself is never unlinked, so two processes can never lock two
 /// different inodes at the same path.
 struct SegmentLock {
-    // `None` only for verify's read-only fallback (F-113): no lock file
-    // existed and none could be created in the read-only directory.
+    // Always `Some` for lock holders; verify fails closed (F-137)
+    // rather than holding no lock when it cannot create one.
     file: Option<fs::File>,
 }
 
@@ -3140,14 +3140,14 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
 /// rollback/capture interleave and produce a verdict against a torn,
 /// changing store). A lock path planted as a symlink, non-regular
 /// file or loose mode is refused, never followed/locked.
-/// Verify's lock open (F-113): a pre-existing lock opens as before; a
-/// missing lock is created through the pinned parent, but when creation
-/// fails could-not-check in a read-only directory, verify falls back to
-/// proceeding lock-free (its reads still happen) instead of exit 2.
-fn open_lock_file_for_verify(path: &Path) -> Run<Option<fs::File>> {
+/// Verify's lock open (F-134/F-137, fail-closed): a pre-existing lock
+/// opens as before; a missing lock is created through the pinned
+/// parent, and when creation fails in a read-only directory verify
+/// refuses rather than proceeding lock-free or exit 2.
+fn open_lock_file_for_verify(path: &Path) -> Run<fs::File> {
     // F-127: verify opens existing locks without ever chmodding them.
     match open_lock_file_inner(path, false) {
-        Ok(file) => Ok(Some(file)),
+        Ok(file) => Ok(file),
         Err(fail @ Fail::Refused(_)) => Err(fail),
         Err(fail) => {
             let parent_path = path
@@ -3204,9 +3204,7 @@ fn acquire_blocking_segment_lock(segment: &Path) -> Run<SegmentLock> {
     check_parent_chain(segment)?;
     let path = beside_lock_path(segment)?;
     check_parent_chain(&path)?;
-    let Some(file) = open_lock_file_for_verify(&path)? else {
-        return Ok(SegmentLock { file: None });
-    };
+    let file = open_lock_file_for_verify(&path)?;
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
@@ -3228,9 +3226,7 @@ fn acquire_blocking_segment_lock(segment: &Path) -> Run<SegmentLock> {
 fn acquire_blocking_capture_lock(store: &Path) -> Run<SegmentLock> {
     let path = beside_lock_path(store)?;
     check_parent_chain(&path)?;
-    let Some(file) = open_lock_file_for_verify(&path)? else {
-        return Ok(SegmentLock { file: None });
-    };
+    let file = open_lock_file_for_verify(&path)?;
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
@@ -3733,32 +3729,15 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
                 }
             }
         }
-        // F-153: `write_all` succeeded, so a full-length tail equal to
-        // our record is already in the segment and replays (in the
-        // single-writer case it is ours); `tail_is_record_prefix`
-        // rejects full tails, so this must not claim definitively
-        // not recorded. Report it may be present, left as found, as
-        // the verify-failure path below does.
+        // F-153/F-139: `write_all` succeeded and the bytes were not
+        // truncated back, so our record may be present even when a
+        // concurrent writer appended after it (making the length/tail
+        // differ from ours alone). Any such sync failure is
+        // may-be-present, left as found.
         let len_now = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let full_tail_is_ours = len_now
-            == sapp.end_len.saturating_add(sapp.record.len() as u64)
-            && file.seek(SeekFrom::Start(sapp.end_len)).is_ok()
-            && {
-                let mut tail = Vec::new();
-                (&*file)
-                    .take(sapp.record.len() as u64)
-                    .read_to_end(&mut tail)
-                    .is_ok()
-                    && tail.as_slice() == &sapp.record[..]
-            };
-        if full_tail_is_ours {
-            may_be_present = true;
-            return Err(format!(
-                "appending the rollback record: {error}; the record may be present in the segment and was left as found ({len_now} bytes)"
-            ));
-        }
+        may_be_present = true;
         return Err(format!(
-            "appending the rollback record: {error}; the segment was left as found ({len_now} bytes)"
+            "appending the rollback record: {error}; the record may be present in the segment and was left as found ({len_now} bytes)"
         ));
     }
     let verified = (|| -> Result<(), String> {
@@ -5594,8 +5573,9 @@ mod tests {
 
     #[test]
     fn a_missing_segment_is_not_created_through_a_swapped_parent() {
-        // F-130: parent swapped for a symlink after preflight; append
-        // must refuse and create nothing outside the intended parent.
+        // F-130/F-138: parent swapped for a symlink after preflight;
+        // append creates in the preflight-pinned parent (the renamed
+        // original), never through the swapped symlink/outside.
         let area = Scratch::new("segment-swapped-parent");
         let segdir = area.0.join("segdir");
         fs::create_dir(&segdir).unwrap();
@@ -5605,7 +5585,8 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         fs::rename(&segdir, area.0.join("segdir-real")).unwrap();
         symlink(&outside, &segdir).unwrap();
-        assert!(append_segment_record(&segment_path, &mut sapp).is_err());
+        append_segment_record(&segment_path, &mut sapp).unwrap();
+        assert!(area.0.join("segdir-real").join("segment").is_file());
         assert!(!outside.join("segment").exists());
     }
 
@@ -6441,15 +6422,15 @@ mod tests {
         fs::set_permissions(&segdir, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(result.is_ok());
         assert!(lock_path.exists());
-        // F-113: absent lock in a read-only directory: verify falls
-        // back to proceeding lock-free instead of failing exit 2, and
-        // creates no lock file.
+        // F-134/F-137 (fail-closed): absent lock in a read-only
+        // directory: verify refuses rather than reading unlocked,
+        // and creates no lock file.
         fs::set_permissions(&segdir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_file(&lock_path).unwrap();
         fs::set_permissions(&segdir, fs::Permissions::from_mode(0o500)).unwrap();
         let result = verify_holds(&store, &segment_path, &at);
         fs::set_permissions(&segdir, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(result.is_ok());
+        assert!(matches!(result, Err(Fail::Refused(_))));
         assert!(!lock_path.exists());
         // Absent lock: verify creates and holds it (F-164) rather
         // than proceeding lock-free before a rollback/capture has
