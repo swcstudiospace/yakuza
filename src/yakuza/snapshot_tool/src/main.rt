@@ -353,7 +353,9 @@ fn resolved_path(path: &Path) -> Run<PathBuf> {
                 match fs::symlink_metadata(&current) {
                     Ok(metadata) => {
                         prev_was_symlink = metadata.file_type().is_symlink();
-                        if metadata.file_type().is_symlink() && fs::canonicalize(&current).is_err() {
+                        if metadata.file_type().is_symlink()
+                            && matches!(fs::canonicalize(&current), Err(error) if error.kind() == ErrorKind::NotFound)
+                        {
                             return refused(format!(
                                 "{} contains a dangling symlink component; cannot resolve it safely",
                                 path.display()
@@ -956,7 +958,10 @@ fn read_pinned_file(parent: &fs::File, name: &std::ffi::OsStr, max: u64) -> Run<
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&path)
         .map_err(|error| {
-            if error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(40) {
+            if error.kind() == ErrorKind::NotFound
+                || error.raw_os_error() == Some(40)
+                || error.raw_os_error() == Some(6)
+            {
                 Fail::Refused(format!("{} is not a regular file", path.display()))
             } else {
                 io_fail(error)
@@ -1426,6 +1431,7 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
                 let created_stat = match fs::symlink_metadata(&created_path) {
                     Ok(stat) => stat,
                     Err(error) => {
+                        let _ = fs::remove_dir(&created_path);
                         return Err(format!("staging beside {}: {error}", tree.display()));
                     }
                 };
@@ -1437,9 +1443,14 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
                 }
                 if created_stat.permissions().mode() & 0o700 != 0o700 {
                     // F-155: handle-based repair, never chmod by path.
-                    repair_created_dir_mode(&created_path).map_err(|fail| {
-                        format!("staging beside {}: {}", tree.display(), fail_text(fail))
-                    })?;
+                    if let Err(fail) = repair_created_dir_mode(&created_path) {
+                        let _ = fs::remove_dir(&created_path);
+                        return Err(format!(
+                            "staging beside {}: {}",
+                            tree.display(),
+                            fail_text(fail)
+                        ));
+                    }
                 }
                 // Open the just-created directory without following a
                 // link at its path and tighten it through the handle
