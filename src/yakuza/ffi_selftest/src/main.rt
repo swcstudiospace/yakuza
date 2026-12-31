@@ -521,6 +521,7 @@ fn run() -> u32 {
                 ffi::decode_errno(raw),
                 ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::NotDir
             ) || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
         // The positive case: bind-mount this process's own namespace
         // file onto an existing temporary file, verify the mount
         // landed on the target (swapping the shim's source and
