@@ -48,6 +48,13 @@ const O_DIRECTORY: i32 = 0o200000;
 /// so a mode-`0000` directory can still be chmodded through its handle.
 const O_PATH: i32 = 0o10000000;
 
+/// Linux `NAME_MAX`: the most bytes in one path component on the
+/// filesystems this tool targets. A sibling name derived by suffixing
+/// a near-limit basename would exceed it and fail `ENAMETOOLONG` on
+/// every attempt; derived names check against it and fall back to a
+/// short fixed name (F-125).
+const NAME_MAX: usize = 255;
+
 /// The ledger method code of a rollback record (plan §3.3). The verdict method space is
 /// the agent protocol's method positions (see `toolchain/check-methods.sh`), which are
 /// small numbers; `0x1201` is in none of them, and a tree-wide grep for `0x1201` at unit
@@ -500,6 +507,13 @@ fn ensure_real_dir(path: &Path) -> Run<()> {
             // through the new directory, or a `0o000` directory would
             // brick every retry behind `EACCES` until a manual chmod.
             repair_created_dir_mode(path)?;
+            // F-123: sync the parent so the new directory entry is
+            // durable before anything beneath it can be relied on.
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    sync_dir(parent)?;
+                }
+            }
             check_real_dir(path)
         }
         Err(error) => Err(io_fail(error)),
@@ -552,6 +566,16 @@ fn walk_dir_chain_pinned(path: &Path, create: bool) -> Run<fs::File> {
                         // handle-based repair could ever run, leaving
                         // the mode-000 directory to brick every retry.
                         repair_created_dir_mode(&parent_path)?;
+                        // F-123: sync the pinned parent after the
+                        // mkdir, so the new directory entry is durable
+                        // before the child is used (and before any
+                        // synced manifest/record describing contents
+                        // beneath it can outlive it on power loss).
+                        stack
+                            .last()
+                            .unwrap()
+                            .sync_all()
+                            .map_err(io_fail)?;
                         let child = open_child(stack.last().unwrap(), name).map_err(io_fail)?;
                         stack.push(child);
                     }
@@ -645,6 +669,14 @@ fn ensure_dir_chain_tracked(base: &Path, dir: &Path, created: &mut Vec<PathBuf>)
                 // be able to prune exactly this directory.
                 created.push(cur_path.clone());
                 repair_created_dir_mode(&proc_fd_path(&current).join(name))?;
+                // F-123: sync the pinned parent after the mkdir, so a
+                // rollback-created directory entry is durable before a
+                // file restored inside it (whose own parent sync covers
+                // only this child, not the entry naming it) and the
+                // synced ledger record can outlive it on power loss.
+                // The directory is already recorded in `created`, so a
+                // sync failure still leaves undo able to prune it.
+                current.sync_all().map_err(io_fail)?;
                 current = open_child(&current, name).map_err(io_fail)?;
             }
             Err(error) if error.raw_os_error() == Some(20) || error.raw_os_error() == Some(40) => {
@@ -1407,11 +1439,20 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
     let parent_fd = open_dir_pinned_absolute(&resolved_parent).map_err(fail_text)?;
     for _ in 0..64 {
         let attempt = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let staging_name = format!(
+        let derived_name = format!(
             ".{}.snapshot-staging-{}-{attempt}",
             name.to_string_lossy(),
             process::id()
         );
+        // F-125: a near-`NAME_MAX` tree basename would push the derived
+        // staging name past the limit and fail `ENAMETOOLONG` on every
+        // attempt; fall back to a short fixed name (still unique per
+        // process and attempt) in that case.
+        let staging_name = if derived_name.len() > NAME_MAX {
+            format!(".snapshot-staging-{}-{attempt}", process::id())
+        } else {
+            derived_name
+        };
         let dir = parent.join(&staging_name);
         // Exclusive creation (fails if anything, link included, is there)
         // with owner-only permissions, so no other user can predict,
@@ -2009,6 +2050,14 @@ fn beside_lock_path(path: &Path) -> Run<PathBuf> {
     // in invalid bytes would otherwise collapse to one U+FFFD lock
     // name and stop serialising the same segment/store.
     fn lock_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+        // F-125: a near-`NAME_MAX` basename would push the suffixed
+        // lock name past the limit and fail `ENAMETOOLONG` on every
+        // attempt; fall back to the short fixed suffix alone.
+        // Distinct overlong basenames in one directory then share a
+        // lock, which only over-serialises them, never under-.
+        if name.len() + ".snapshot-lock".len() > NAME_MAX {
+            return std::ffi::OsString::from(".snapshot-lock");
+        }
         let mut lock = name.to_os_string();
         lock.push(".snapshot-lock");
         lock
@@ -3482,9 +3531,25 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     // Record last, through the preflighted handle, and verify it landed.
     match append_segment_record(segment, &mut sapp) {
         Ok(()) => Outcome::Recorded(sapp.end.count.saturating_add(1)),
-        Err(message) => Outcome::NotRecorded(format!(
-            "{message}; the tree was restored but the rollback was not recorded"
-        )),
+        Err(message) => {
+            // F-124: some failures leave a possibly-present record in
+            // the segment (the F-153 full-tail sync failure, a
+            // verify failure left as found, and the owned-segment
+            // parent sync that runs only after the record verified).
+            // Claiming definitively "not recorded" for those would
+            // invite a duplicate rollback record on retry, so
+            // propagate the may-be-present distinction instead.
+            let may_be_present = message.contains("the record may be present")
+                || message.contains("the segment changed concurrently and was left as found")
+                || message
+                    .starts_with("syncing the segment's parent directory after creating it");
+            let suffix = if may_be_present {
+                "the tree was restored but the rollback record may be present in the segment"
+            } else {
+                "the tree was restored but the rollback was not recorded"
+            };
+            Outcome::NotRecorded(format!("{message}; {suffix}"))
+        }
     }
 }
 
@@ -4678,6 +4743,29 @@ mod tests {
         assert!(area.0.join("store.snapshot-lock").exists());
         assert!(!area.0.join("store/.snapshot-lock").exists());
         drop(held);
+    }
+
+    #[test]
+    fn overlong_basenames_fall_back_to_short_sibling_names() {
+        // F-125: a valid near-`NAME_MAX` basename must not make the
+        // derived lock/staging sibling name exceed the limit (which
+        // would fail `ENAMETOOLONG` on every attempt); both fall back
+        // to a short fixed name, while a name that exactly fits keeps
+        // its derived form.
+        let area = Scratch::new("overlong-names");
+        let exact = area.0.join("b".repeat(241));
+        assert_eq!(
+            beside_lock_path(&exact).unwrap().file_name().unwrap(),
+            format!("{}.snapshot-lock", "b".repeat(241))
+        );
+        let long_path = area.0.join("a".repeat(250));
+        let lock = beside_lock_path(&long_path).unwrap();
+        assert_eq!(lock.file_name().unwrap(), ".snapshot-lock");
+        assert!(lock.file_name().unwrap().len() <= NAME_MAX);
+        fs::create_dir(&long_path).unwrap();
+        let staging = staging_area(&long_path).unwrap();
+        assert!(staging.name.len() <= NAME_MAX);
+        drop(staging);
     }
 
     #[test]
