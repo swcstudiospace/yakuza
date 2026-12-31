@@ -272,6 +272,12 @@ In order, and each step refuses the whole rollback on failure:
    exists to prevent. Re-running the rollback then restores nothing
    (every entry Keeps) and appends its record.
 
+Missing-segment asymmetry (F-141): `verify` treats a missing segment
+as could-not-check (exit 2) even for a snapshot bound to `ledger::start()`,
+whereas `rollback` treats a missing segment as the empty chain and
+succeeds only at start. Verify's exit 2 here means only that no segment
+could be read to check against, not that the snapshot is invalid.
+
 The segment is the sandbox's own ledger file (the verdict ledger of
 Phase 5/7, whose method space this extends by one code). Method codes
 already in use are the verdict methods; `0x1201` is chosen in a range no
