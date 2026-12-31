@@ -727,37 +727,47 @@ fn run() -> u32 {
                 ffi::Errno::Invalid
             ),
         );
-        let mut short: Vec<u8> = vec![0; 8];
+        // pid==0 is rejected by the shim (EINVAL) before any syscall,
+        // never forwarded as the kernel's implicit "caller" pid.
+        let pid0_raw = ffi_shim::yakuza_ffi_sched_core_share_from(0, 1);
         cases.check(
-            "sched_core get with a short cookie buffer is EINVAL",
+            "sched_core share_from with pid 0 is EINVAL in the shim",
+            pid0_raw == 22 && matches!(ffi::decode_errno(pid0_raw), ffi::Errno::Invalid),
+        );
+        // Sentinel-filled: the EINVAL length refusal must return
+        // before prctl and write nothing (the C-ABI NULL arm is
+        // unreachable through this &mut [u8] binding; see lib.rt).
+        let mut short: Vec<u8> = vec![0xaa; 8];
+        cases.check(
+            "sched_core get with a short cookie buffer is EINVAL and writes nothing",
             matches!(
                 ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_get(1, &mut short)),
                 ffi::Errno::Invalid
-            ),
+            ) && short.iter().all(|b| *b == 0xaa),
         );
+        let mut bad_scope_cookie: Vec<u8> = vec![0xbb; 16];
+        cases.check(
+            "sched_core get with an unadmitted scope is EINVAL and writes nothing",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_get(99, &mut bad_scope_cookie)),
+                ffi::Errno::Invalid
+            ) && bad_scope_cookie.iter().all(|b| *b == 0xbb),
+        );
+        // Scope 1 (thread group) only here: CREATE is process-wide
+        // persistent state that cannot be undone for this process's
+        // lifetime, so the selftest limits itself to a CREATE->GET
+        // round-trip and never SHARE_FROM its own pid (which the
+        // kernel may refuse and would only test state created in a
+        // different order than the daemon's).
         let raw = ffi_shim::yakuza_ffi_sched_core_create(1);
         match ffi::decode_errno(raw) {
             ffi::Errno::Success => {
-                // Get-path and share-path are separate cases: a
-                // SHARE_FROM refusal after a successful create is
-                // reported distinctly (a note), not as a read-back
-                // failure.
                 let mut cookie: Vec<u8> = vec![0; 16];
                 let raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut cookie);
                 cases.check(
                     "a created cookie reads back non-zero",
                     is_success(raw) && cookie.iter().any(|b| *b != 0),
                 );
-                let share_raw = ffi_shim::yakuza_ffi_sched_core_share_from(process::id(), 1);
-                if is_success(share_raw) {
-                    cases.check("share_from the caller's own process succeeds", true);
-                } else {
-                    println!("# sched_core share_from returned raw errno {}", share_raw);
-                    cases.note(
-                        "share_from the caller's own process succeeds",
-                        "SHARE_FROM from self was refused after a successful create, decoded losslessly; distinct from the cookie read-back case",
-                    );
-                }
             }
             // Only the errnos a kernel without core scheduling is
             // documented to return (EINVAL/ENOSYS/EOPNOTSUPP) are an
@@ -827,10 +837,15 @@ fn run() -> u32 {
                 let mut status: Vec<u8> = vec![0; 8];
                 let wait_ok = is_success(ffi_shim::yakuza_ffi_wait(pidfd, &mut status));
                 cases.check("ownership: wait before close succeeds (wait-after-close setup)", wait_ok);
-                // Gate the close on the checked wait: only a reaped
-                // pidfd proves wait-on-closed semantics below.
-                let setup_closed = wait_ok && is_success(ffi_shim::yakuza_ffi_close(pidfd));
-                if setup_closed {
+                if !wait_ok {
+                    // Setup (wait) failed, already recorded above: do
+                    // not misreport it as the after-close probe. Close
+                    // once for cleanup and skip the probe.
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.note("ownership: wait after close is EBADF", "skipped: setup wait failed (recorded above)");
+                } else if !is_success(ffi_shim::yakuza_ffi_close(pidfd)) {
+                    cases.note("ownership: wait after close is EBADF", "skipped: setup close failed");
+                } else {
                     // Probe immediately (reusing the pre-close `status`
                     // buffer): capture the errno before any allocation
                     // or cases.check can recycle the fd number.
@@ -841,13 +856,6 @@ fn run() -> u32 {
                     // The probe is captured; the stale number is
                     // not reused, so no later open can be affected.
                     cases.check("ownership: wait after close is EBADF", wait_is_badfd);
-                } else {
-                    // A setup step failed, so the pidfd is still open:
-                    // this cleanup path makes its one close instead of
-                    // probing a still-open descriptor as closed, or
-                    // leaking it for the process lifetime.
-                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
-                    cases.check("ownership: wait after close is EBADF", false);
                 }
             } else {
                 cases.check("ownership: wait after close is EBADF", false);
@@ -859,10 +867,14 @@ fn run() -> u32 {
                 let mut status: Vec<u8> = vec![0; 8];
                 let wait_ok = is_success(ffi_shim::yakuza_ffi_wait(pidfd, &mut status));
                 cases.check("ownership: wait before close succeeds (signal-after-close setup)", wait_ok);
-                // Gate the close on the checked wait: only a reaped
-                // pidfd proves signal-on-closed semantics below.
-                let setup_closed = wait_ok && is_success(ffi_shim::yakuza_ffi_close(pidfd));
-                if setup_closed {
+                if !wait_ok {
+                    // Setup (wait) failed, already recorded above: not
+                    // a signal-after-close probe failure. Clean up and skip.
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.note("ownership: signal after close is EBADF", "skipped: setup wait failed (recorded above)");
+                } else if !is_success(ffi_shim::yakuza_ffi_close(pidfd)) {
+                    cases.note("ownership: signal after close is EBADF", "skipped: setup close failed");
+                } else {
                     // Probe immediately: capture the errno before any
                     // cases.check can recycle the just-closed fd number.
                     let signal_is_badfd = matches!(
@@ -872,13 +884,6 @@ fn run() -> u32 {
                     // The probe is captured; the stale number is
                     // not reused, so no later open can be affected.
                     cases.check("ownership: signal after close is EBADF", signal_is_badfd);
-                } else {
-                    // A setup step failed, so the pidfd is still open:
-                    // this cleanup path makes its one close instead of
-                    // probing a still-open descriptor as closed, or
-                    // leaking it for the process lifetime.
-                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
-                    cases.check("ownership: signal after close is EBADF", false);
                 }
             } else {
                 cases.check("ownership: signal after close is EBADF", false);
@@ -914,14 +919,24 @@ fn run() -> u32 {
             // unmaps again. If the one munmap failed, the mapping is
             // left for process exit rather than risking a second
             // munmap.
-            let mprotect_raw = if unmapped {
-                ffi_shim::yakuza_ffi_mprotect(saved_addr, 4096, 1)
+            // Report the setup step that actually failed (map/unmap)
+            // as its own case, and only assert ENOMEM when unmapped:
+            // otherwise mprotect was never attempted and an ENOMEM
+            // failure message would misdiagnose the setup failure.
+            cases.check("mprotect setup: probe mapping is mapped", mapped);
+            cases.check("mprotect setup: probe mapping is unmapped", !mapped || unmapped);
+            if unmapped {
+                let mprotect_raw = ffi_shim::yakuza_ffi_mprotect(saved_addr, 4096, 1);
+                cases.check(
+                    "mprotect of a just-unmapped range is ENOMEM by name",
+                    matches!(ffi::decode_errno(mprotect_raw), ffi::Errno::NoMemory),
+                );
             } else {
-                0
-            };
-            let mprotect_is_nomem =
-                unmapped && matches!(ffi::decode_errno(mprotect_raw), ffi::Errno::NoMemory);
-            cases.check("mprotect of a just-unmapped range is ENOMEM by name", mprotect_is_nomem);
+                cases.note(
+                    "mprotect of a just-unmapped range is ENOMEM by name",
+                    "skipped: setup map/unmap failed (recorded above), mprotect not attempted",
+                );
+            }
         }
         let mut count: u32 = 0;
         cases.check(

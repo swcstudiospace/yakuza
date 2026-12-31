@@ -148,15 +148,27 @@ unsafe extern "C" {
         ensures { result < 4096 };
 
     /// Adopts the core-scheduling cookie of the process `pid` for
-    /// the caller's `scope` (16-09; PR_SCHED_CORE_SHARE_FROM).
+    /// the caller's `scope` (16-09; PR_SCHED_CORE_SHARE_FROM). `pid`
+    /// must be an explicit non-zero process id: 0 is rejected EINVAL
+    /// by the shim rather than forwarded, where the kernel would
+    /// read it as the caller's own process/thread for `scope` — so
+    /// `share_from(0, scope)` never silently means sharing from
+    /// the caller, and a caller must name its own id explicitly
+    /// if that is what it intends.
     #[total]
     pub safe fn yakuza_ffi_sched_core_share_from(pid: u32, scope: u32) -> u32
         ensures { result < 4096 };
 
     /// Reads the caller's core-scheduling cookie for `scope` into
     /// the 16 opaque bytes of `out_cookie` (16-09; a zero cookie
-    /// means none exists). `out_cookie` must have room for exactly
-    /// 16 bytes.
+    /// means none exists): the shim asks the kernel into an aligned
+    /// `unsigned long[2]`, copies `min(sizeof(cookie), 16)` bytes
+    /// and zero-pads any tail (the upper half on ILP32).
+    /// `out_cookie` must have room for exactly 16 bytes, and is
+    /// unmodified unless the result is 0. A Rust `&mut [u8]` can
+    /// never be NULL, so the C ABI's NULL-out_cookie EINVAL guard
+    /// is defence for C callers only, unreachable through this
+    /// binding; the reachable length refusal is what callers test.
     #[total]
     pub safe fn yakuza_ffi_sched_core_get(scope: u32, out_cookie: &mut [u8]) -> u32
         ensures { result < 4096 };

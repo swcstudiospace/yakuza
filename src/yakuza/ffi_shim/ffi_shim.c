@@ -697,9 +697,12 @@ uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
 
 // Shares the caller's cookie FROM the process `pid` (the C call's
 // PR_SCHED_CORE_SHARE_FROM): the daemon adopts the cookie of the
-// process that created it.
+// process that created it. `pid` must be an explicit non-zero process
+// id: the kernel gives pid==0 its own meaning (the caller's
+// process/thread for its scope), so the shim rejects it EINVAL rather
+// than silently sharing from the caller under another spelling.
 uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
-  if (scope >= SCHED_CORE_SCOPE_LIMIT) {
+  if (pid == 0 || scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
   }
   if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_SHARE_FROM, (unsigned long)pid,
@@ -720,17 +723,20 @@ uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
   if (out_len != 16 || out_cookie == NULL) {
     return as_errno(EINVAL);
   }
-  // Fixed 16-byte buffer, not unsigned long[2]: on ILP32 an
-  // unsigned long is 4 bytes, so copying 16 bytes from that array
-  // would read past it. The kernel writes its two unsigned longs
-  // at this address; the zero-fill keeps any unwritten tail zero
-  // rather than leaking stack bytes into the caller's cookie.
-  uint8_t cookie[16] = {0};
+  // Properly aligned unsigned long[2] (zero-initialised): the kernel
+  // writes two unsigned longs at this address, so a uint8_t array's
+  // address would be under-aligned on strict-alignment targets.
+  // Copy only min(sizeof(cookie), 16) bytes and zero-pad any tail
+  // (on ILP32 unsigned long is 4 bytes, so sizeof(cookie) is 8 and
+  // the upper 8 bytes stay zero rather than leaking stack bytes).
+  unsigned long cookie[2] = {0, 0};
   if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, 0, (unsigned long)scope,
             (unsigned long)cookie) != 0) {
     return current_errno();
   }
-  memcpy(out_cookie, cookie, sizeof(cookie));
+  size_t copied = sizeof(cookie) < 16 ? sizeof(cookie) : 16;
+  memcpy(out_cookie, cookie, copied);
+  memset(out_cookie + copied, 0, 16 - copied);
   return 0;
 }
 
