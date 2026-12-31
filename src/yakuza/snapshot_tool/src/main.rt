@@ -1,0 +1,770 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The snapshot tool: `snapshot_tool capture|verify|rollback ...`.
+//!
+//! The file system around the proved `snapshot` core, in the established shape of
+//! `ledger_verify`: this file is in the Rust dialect, checked for memory safety with no
+//! contract, so only its tests say what it does. Every decision that matters — whether a
+//! manifest holds against a ledger checkpoint, and what a rollback must do with each
+//! file — comes from the core.
+//!
+//! A snapshot store is a `manifest` file (the core's 48-byte header and its chained
+//! entries) beside a `files/` mirror of the captured tree. The mirror is how a rollback
+//! knows the paths — the manifest holds only path digests — and it is not trusted:
+//! loading a store rebuilds the item list from the mirror and requires it to equal the
+//! manifest's item list byte for byte before anything is believed.
+//!
+//! Exit discipline, as `ledger_verify`'s: 0 is success, 1 is a refusal (the snapshot
+//! does not hold, the tree or store is not one this tool may touch, or a rollback was
+//! restored but could not be recorded — the output says which), 2 is could-not-check
+//! (bad arguments or an I/O error before any decision).
+
+#![dialect(Rust)]
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::{env, fs, process};
+
+/// Linux `O_NOFOLLOW`: a symlink at the path is an error, never followed.
+const O_NOFOLLOW: i32 = 0o400000;
+
+/// The ledger method code of a rollback record (plan §3.3). The verdict method space is
+/// the agent protocol's method positions (see `toolchain/check-methods.sh`), which are
+/// small numbers; `0x1201` is in none of them, and a tree-wide grep for `0x1201` at unit
+/// 12-03 found no other use.
+pub const ROLLBACK_METHOD: u16 = 0x1201;
+
+/// The verdict a rollback record carries: performed.
+const ROLLBACK_VERDICT: u8 = 1;
+
+/// No single recorded file may exceed this: a recorded state is read whole.
+const FILE_BOUND: u64 = 1 << 31;
+
+/// How a run can fail before or at a decision.
+#[derive(Debug)]
+enum Fail {
+    /// The snapshot, tree or store is not one this tool may act on.
+    Refused(String),
+    /// The run could not check: bad input or an I/O error.
+    Error(String),
+}
+
+type Run<T> = Result<T, Fail>;
+
+fn refused<T>(message: impl Into<String>) -> Run<T> {
+    Err(Fail::Refused(message.into()))
+}
+
+fn error<T>(message: impl Into<String>) -> Run<T> {
+    Err(Fail::Error(message.into()))
+}
+
+fn io_fail(error: io::Error) -> Fail {
+    Fail::Error(error.to_string())
+}
+
+/// One recorded file: its relative path (`/`-separated), its bytes and its core item.
+struct Recorded {
+    rel: String,
+    bytes: Vec<u8>,
+    item: [u8; snapshot::ITEM],
+}
+
+impl Recorded {
+    fn path_digest(&self) -> [u8; 32] {
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&self.item[0..32]);
+        digest
+    }
+}
+
+/// The checkpoint written as a decimal count and 64 hexadecimal digits, read strictly
+/// (the `ledger_verify` reader, unchanged).
+fn checkpoint(count: &str, head: &str) -> Option<ledger::Checkpoint> {
+    if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let count = count.parse().ok()?;
+    let digits = head.as_bytes();
+    if digits.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let high = char::from(digits[2 * index]).to_digit(16)?;
+        let low = char::from(digits[2 * index + 1]).to_digit(16)?;
+        *byte = (high * 16 + low) as u8;
+    }
+    Some(ledger::Checkpoint { count, head: bytes })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Opens a path without following a link at it and refuses anything but a regular file.
+fn open_regular(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// Reads a whole regular file, refusing a link at its path.
+fn read_regular(path: &Path) -> Run<Vec<u8>> {
+    let mut file = open_regular(path).map_err(io_fail)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_fail)?;
+    Ok(bytes)
+}
+
+/// Writes bytes to a new file, refusing to replace anything or follow a link.
+fn write_new(path: &Path, bytes: &[u8]) -> Run<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(io_fail)?;
+    file.write_all(bytes).map_err(io_fail)
+}
+
+/// Whether a directory entry's name is one this tool may record: non-empty UTF-8, and
+/// never `.` or `..` (a name from `read_dir` contains no `/` by construction).
+fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".."
+}
+
+/// Collects the regular files under `dir` into `out`, with paths relative to the walk's
+/// root. A symlink or a non-regular, non-directory entry anywhere in the tree is a
+/// refusal, never followed and never skipped.
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) -> Run<()> {
+    let entries = fs::read_dir(dir).map_err(io_fail)?;
+    for entry in entries {
+        let entry = entry.map_err(io_fail)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return refused(format!("a name under {} is not UTF-8", dir.display()));
+        };
+        if !name_ok(name) {
+            return refused(format!("the name {name:?} may not be recorded"));
+        }
+        let rel = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        let kind = fs::symlink_metadata(&path).map_err(io_fail)?.file_type();
+        if kind.is_symlink() {
+            return refused(format!("{rel} is a symlink"));
+        }
+        if kind.is_dir() {
+            walk(&path, &rel, out)?;
+        } else if kind.is_file() {
+            let bytes = read_regular(&path)?;
+            if bytes.len() as u64 > FILE_BOUND {
+                return refused(format!("{rel} exceeds the recorded-file size bound"));
+            }
+            out.push((rel, bytes));
+        } else {
+            return refused(format!("{rel} is not a regular file"));
+        }
+    }
+    Ok(())
+}
+
+/// Walks a tree that must be a real directory (not a link) and returns its files sorted
+/// byte-wise by relative path.
+fn tree_files(root: &Path) -> Run<Vec<(String, Vec<u8>)>> {
+    let kind = fs::symlink_metadata(root).map_err(io_fail)?.file_type();
+    if kind.is_symlink() || !kind.is_dir() {
+        return refused(format!("{} is not a directory", root.display()));
+    }
+    let mut files = Vec::new();
+    walk(root, "", &mut files)?;
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    Ok(files)
+}
+
+/// Builds the recorded list for a walked tree: items sorted by path digest, as the
+/// core's decision functions require. Two paths with one digest are a refusal.
+fn recorded(files: Vec<(String, Vec<u8>)>) -> Run<Vec<Recorded>> {
+    let mut out: Vec<Recorded> = files
+        .into_iter()
+        .map(|(rel, bytes)| {
+            let mut item = [0u8; snapshot::ITEM];
+            item[0..32].copy_from_slice(&snapshot::digest(rel.as_bytes()));
+            item[32..64].copy_from_slice(&snapshot::digest(&bytes));
+            item[64..72].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+            Recorded { rel, bytes, item }
+        })
+        .collect();
+    out.sort_by(|a, b| a.item[0..32].cmp(&b.item[0..32]));
+    for pair in out.windows(2) {
+        if pair[0].path_digest() == pair[1].path_digest() {
+            return refused("two paths in the tree have the same digest");
+        }
+    }
+    Ok(out)
+}
+
+/// The item list of a recorded list, back to back.
+fn items(records: &[Recorded]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(records.len() * snapshot::ITEM);
+    for record in records {
+        out.extend_from_slice(&record.item);
+    }
+    out
+}
+
+/// The manifest for a recorded list bound to `at`: header and chained entries.
+fn manifest(at: &ledger::Checkpoint, records: &[Recorded]) -> Run<Vec<u8>> {
+    let header = snapshot::header(at, records.len() as u64);
+    let mut root = snapshot::begin(&header);
+    let mut out = Vec::with_capacity(snapshot::HEADER + records.len() * snapshot::ENTRY);
+    out.extend_from_slice(&header);
+    for record in records {
+        let path = record.path_digest();
+        let mut content = [0u8; 32];
+        content.copy_from_slice(&record.item[32..64]);
+        let entry = match snapshot::write(&root, path, content, record.bytes.len() as u64) {
+            Some(entry) => entry,
+            None => return error("the snapshot has too many entries to number"),
+        };
+        out.extend_from_slice(&entry);
+        root = match snapshot::advance(&root, &entry) {
+            Some(next) => next,
+            None => return error("a written entry does not follow its root"),
+        };
+    }
+    Ok(out)
+}
+
+/// A store that has been loaded and believed: its root and its recorded files.
+struct Loaded {
+    root: snapshot::Root,
+    records: Vec<Recorded>,
+}
+
+/// Loads a store and believes nothing until the core and the mirror agree: the manifest
+/// must replay from the supplied checkpoint, and the item list rebuilt from the
+/// `files/` mirror must equal the manifest's item list byte for byte.
+fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
+    let bytes = read_regular(&store.join("manifest"))?;
+    if bytes.len() < snapshot::HEADER || (bytes.len() - snapshot::HEADER) % snapshot::ENTRY != 0 {
+        return refused("the manifest is truncated or has trailing bytes");
+    }
+    let mut header = [0u8; snapshot::HEADER];
+    header.copy_from_slice(&bytes[..snapshot::HEADER]);
+    let entries = &bytes[snapshot::HEADER..];
+    let Some(root) = snapshot::replay(at, &header, entries) else {
+        return refused("the manifest does not hold against the supplied checkpoint");
+    };
+    let mut manifest_items = Vec::with_capacity(entries.len() / snapshot::ENTRY * snapshot::ITEM);
+    for chunk in entries.chunks_exact(snapshot::ENTRY) {
+        let Ok(entry) = <[u8; snapshot::ENTRY]>::try_from(chunk) else {
+            return refused("the manifest ends inside an entry");
+        };
+        manifest_items.extend_from_slice(&snapshot::item(&entry));
+    }
+    let mirror = store.join("files");
+    let files = if fs::symlink_metadata(&mirror).is_ok() {
+        tree_files(&mirror)?
+    } else if root.count == 0 {
+        Vec::new()
+    } else {
+        return error(format!(
+            "the store has no files/ mirror at {}",
+            mirror.display()
+        ));
+    };
+    let records = recorded(files)?;
+    if items(&records) != manifest_items {
+        return refused("the files/ mirror does not match the manifest");
+    }
+    Ok(Loaded { root, records })
+}
+
+/// `capture`: walk the tree, mirror it into the store, and write the manifest last, so
+/// a store without a manifest is never mistaken for a snapshot.
+fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
+    if fs::symlink_metadata(store.join("manifest")).is_ok() {
+        return refused("the store already holds a snapshot");
+    }
+    let records = recorded(tree_files(tree)?)?;
+    let manifest = manifest(at, &records)?;
+    let mirror = store.join("files");
+    fs::create_dir_all(&mirror).map_err(io_fail)?;
+    for record in &records {
+        let path = mirror.join(&record.rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(io_fail)?;
+        }
+        write_new(&path, &record.bytes)?;
+    }
+    let staged = store.join("manifest.staged");
+    write_new(&staged, &manifest)?;
+    fs::rename(&staged, store.join("manifest")).map_err(io_fail)?;
+    Ok(format!(
+        "captured: {} files bound to checkpoint {} {}",
+        records.len(),
+        at.count,
+        hex(&at.head)
+    ))
+}
+
+/// What a rollback did, or why it did not.
+enum Outcome {
+    /// Files restored and the rollback record appended: the record's number.
+    Recorded(u64),
+    /// Files restored, but the segment would not take the record.
+    NotRecorded(String),
+    /// Nothing was touched.
+    Refused(String),
+    /// The run could not check.
+    Error(String),
+}
+
+/// `rollback`: verify the snapshot, decide in the core, apply the decision whole, then
+/// append the rollback record to the segment — in that order, per plan §3.3.
+fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) -> Outcome {
+    let loaded = match load(store, at) {
+        Ok(loaded) => loaded,
+        Err(Fail::Refused(message)) => return Outcome::Refused(message),
+        Err(Fail::Error(message)) => return Outcome::Error(message),
+    };
+    let current = match tree_files(tree).and_then(recorded) {
+        Ok(current) => current,
+        Err(Fail::Refused(message)) => return Outcome::Refused(message),
+        Err(Fail::Error(message)) => return Outcome::Error(message),
+    };
+    let manifest_items = items(&loaded.records);
+    let current_items = items(&current);
+    // Decide everything before touching anything: a refusal here leaves the tree as it was.
+    let mut restores: Vec<usize> = Vec::new();
+    for index in 0..loaded.records.len() {
+        match snapshot::decide_recorded(&manifest_items, &current_items, index) {
+            Some(snapshot::Act::Restore) => restores.push(index),
+            Some(_) => {}
+            None => return Outcome::Refused("the core refused the recorded list".into()),
+        }
+    }
+    let mut removes: Vec<usize> = Vec::new();
+    for index in 0..current.len() {
+        match snapshot::decide_current(&manifest_items, &current_items, index) {
+            Some(snapshot::Act::Remove) => removes.push(index),
+            Some(_) => {}
+            None => return Outcome::Refused("the core refused the current list".into()),
+        }
+    }
+    // Apply: a restore writes a temporary file in the target's own directory and renames
+    // it over the target, so a crash never leaves half-written bytes at a recorded path.
+    for index in restores {
+        let record = &loaded.records[index];
+        let target = tree.join(&record.rel);
+        if let Some(parent) = target.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                return Outcome::Error(format!("restoring {}: {error}", record.rel));
+            }
+        }
+        let staged = PathBuf::from(format!("{}.snapshot-staged", target.display()));
+        if fs::symlink_metadata(&staged).is_ok() {
+            return Outcome::Refused(format!("{} is in the way of a restore", staged.display()));
+        }
+        if let Err(error) = write_new(&staged, &record.bytes) {
+            return match error {
+                Fail::Refused(message) | Fail::Error(message) => Outcome::Error(message),
+            };
+        }
+        if let Err(error) = fs::rename(&staged, &target) {
+            let _ = fs::remove_file(&staged);
+            return Outcome::Error(format!("restoring {}: {error}", record.rel));
+        }
+    }
+    for index in removes {
+        let record = &current[index];
+        if let Err(error) = fs::remove_file(tree.join(&record.rel)) {
+            return Outcome::Error(format!("removing {}: {error}", record.rel));
+        }
+    }
+    // Record: the segment must replay cleanly from the start, and the record is built
+    // by the ledger core at its end. A failure here is reported plainly, never hidden.
+    let segment_bytes = match fs::symlink_metadata(segment) {
+        Ok(_) => match read_regular(segment) {
+            Ok(bytes) => bytes,
+            Err(Fail::Refused(message)) | Err(Fail::Error(message)) => {
+                return Outcome::NotRecorded(message)
+            }
+        },
+        Err(_) => Vec::new(),
+    };
+    let Some(end) = ledger::replay(ledger::start(), &segment_bytes) else {
+        return Outcome::NotRecorded("the segment does not replay".into());
+    };
+    let Some(record) = ledger::write(&end, ROLLBACK_METHOD, ROLLBACK_VERDICT) else {
+        return Outcome::NotRecorded("the segment has no room for another record".into());
+    };
+    let appended = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(segment)
+        .and_then(|mut file| file.write_all(&record));
+    match appended {
+        Ok(()) => Outcome::Recorded(end.count),
+        Err(error) => Outcome::NotRecorded(format!("appending the rollback record: {error}")),
+    }
+}
+
+fn fail_out(fail: Fail) -> ! {
+    match fail {
+        Fail::Refused(message) => {
+            println!("refused: {message}");
+            process::exit(1);
+        }
+        Fail::Error(message) => {
+            eprintln!("snapshot_tool: {message}");
+            process::exit(2);
+        }
+    }
+}
+
+fn main() {
+    let arguments: Vec<String> = env::args().collect();
+    let args: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [_, "capture", tree, store, count, head] => {
+            let Some(at) = checkpoint(count, head) else {
+                eprintln!("usage: snapshot_tool capture <tree> <store> <count> <head, 64 hexadecimal digits>");
+                process::exit(2);
+            };
+            match capture(Path::new(tree), Path::new(store), &at) {
+                Ok(message) => println!("{message}"),
+                Err(fail) => fail_out(fail),
+            }
+        }
+        [_, "verify", store, count, head] => {
+            let Some(at) = checkpoint(count, head) else {
+                eprintln!(
+                    "usage: snapshot_tool verify <store> <count> <head, 64 hexadecimal digits>"
+                );
+                process::exit(2);
+            };
+            match load(Path::new(store), &at) {
+                Ok(loaded) => println!(
+                    "holds: {} files bound to checkpoint {} {}",
+                    loaded.root.count,
+                    at.count,
+                    hex(&at.head)
+                ),
+                Err(fail) => fail_out(fail),
+            }
+        }
+        [_, "rollback", tree, store, count, head, segment] => {
+            let Some(at) = checkpoint(count, head) else {
+                eprintln!("usage: snapshot_tool rollback <tree> <store> <count> <head, 64 hexadecimal digits> <segment-file>");
+                process::exit(2);
+            };
+            match rollback(Path::new(tree), Path::new(store), &at, Path::new(segment)) {
+                Outcome::Recorded(number) => {
+                    println!("recorded: the rollback is record {number} in the segment")
+                }
+                Outcome::NotRecorded(reason) => {
+                    println!("restored, not recorded: {reason}");
+                    process::exit(1);
+                }
+                Outcome::Refused(message) => {
+                    println!("refused: {message}");
+                    process::exit(1);
+                }
+                Outcome::Error(message) => {
+                    eprintln!("snapshot_tool: {message}");
+                    process::exit(2);
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: snapshot_tool capture <tree> <store> <count> <head> | verify <store> <count> <head> | rollback <tree> <store> <count> <head> <segment-file>");
+            process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let directory = env::temp_dir().join(format!("snapshot-tool-{}-{name}", process::id()));
+            let _ = fs::remove_dir_all(&directory);
+            fs::create_dir(&directory).unwrap();
+            Scratch(directory)
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            path
+        }
+
+        fn read(&self, rel: &str) -> Vec<u8> {
+            fs::read(self.0.join(rel)).unwrap()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A ledger segment of two records, and the checkpoint it ends at.
+    fn segment() -> (Vec<u8>, ledger::Checkpoint) {
+        let mut bytes = Vec::new();
+        let mut at = ledger::start();
+        for method in [7u16, 9] {
+            let record = ledger::write(&at, method, 1).unwrap();
+            bytes.extend_from_slice(&record);
+            at = ledger::advance(&at, &record).unwrap();
+        }
+        (bytes, at)
+    }
+
+    /// A captured tree in a scratch area: (area, tree, store, checkpoint).
+    fn captured(name: &str) -> (Scratch, PathBuf, PathBuf, ledger::Checkpoint) {
+        let area = Scratch::new(name);
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        area.write("tree/top.txt", b"top\n");
+        area.write("tree/nested/deep.txt", b"deep\n");
+        area.write("tree/empty", b"");
+        let (_, at) = segment();
+        let store = area.0.join("store");
+        capture(&tree, &store, &at).unwrap();
+        (area, tree, store, at)
+    }
+
+    fn tree_state(tree: &Path) -> Vec<(String, Vec<u8>)> {
+        tree_files(tree).unwrap()
+    }
+
+    #[test]
+    fn digests_match_another_implementation() {
+        // FIPS 180-4 examples and Python hashlib outputs.
+        for (input, expected) in [
+            (
+                &b""[..],
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                &b"abc"[..],
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                &b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"[..],
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                &b"hello snapshot\n"[..],
+                "210fae46b12afab416ca164b0a4903ac47a4a0d49f850a93123da4548ce66725",
+            ),
+        ] {
+            assert_eq!(hex(&snapshot::digest(input)), expected);
+        }
+        let million = vec![b'a'; 1_000_000];
+        assert_eq!(
+            hex(&snapshot::digest(&million)),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn capture_then_verify_holds() {
+        let (_area, _tree, store, at) = captured("holds");
+        let loaded = load(&store, &at).unwrap();
+        assert_eq!(loaded.root.count, 3);
+        assert_eq!(loaded.records.len(), 3);
+    }
+
+    #[test]
+    fn rollback_restores_and_records() {
+        let (area, tree, store, at) = captured("rollback");
+        let before = tree_state(&tree);
+        // Mutate every way the plan names: modify, delete, add.
+        area.write("tree/top.txt", b"changed\n");
+        fs::remove_file(tree.join("nested/deep.txt")).unwrap();
+        area.write("tree/added.txt", b"new\n");
+        let segment_path = area.write("segment", &segment().0);
+        match rollback(&tree, &store, &at, &segment_path) {
+            Outcome::Recorded(number) => assert_eq!(number, 2),
+            other => panic!("rollback did not record: {other:?}"),
+        }
+        assert_eq!(tree_state(&tree), before);
+        // The segment replays to one more record, and the last is the rollback's.
+        let bytes = fs::read(&segment_path).unwrap();
+        let end = ledger::replay(ledger::start(), &bytes).unwrap();
+        assert_eq!(end.count, 3);
+        let last = &bytes[bytes.len() - ledger::RECORD..];
+        assert_eq!(&last[40..42], &ROLLBACK_METHOD.to_be_bytes());
+        assert_eq!(last[42], ROLLBACK_VERDICT);
+        assert!(ledger::holds(ledger::start(), &bytes, &end));
+        // Re-running restores nothing and records again.
+        match rollback(&tree, &store, &at, &segment_path) {
+            Outcome::Recorded(number) => assert_eq!(number, 3),
+            other => panic!("second rollback did not record: {other:?}"),
+        }
+        assert_eq!(tree_state(&tree), before);
+    }
+
+    #[test]
+    fn a_changed_mirror_byte_is_refused_and_the_tree_untouched() {
+        let (area, tree, store, at) = captured("mirror-tamper");
+        let before = tree_state(&tree);
+        area.write("store/files/top.txt", b"tampered\n");
+        assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
+        let segment_path = area.write("segment", &segment().0);
+        assert!(matches!(
+            rollback(&tree, &store, &at, &segment_path),
+            Outcome::Refused(_)
+        ));
+        assert_eq!(tree_state(&tree), before);
+    }
+
+    #[test]
+    fn a_changed_manifest_byte_is_refused() {
+        let (area, _tree, store, at) = captured("manifest-tamper");
+        let mut bytes = area.read("store/manifest");
+        bytes[snapshot::HEADER + 40] ^= 1;
+        fs::write(store.join("manifest"), &bytes).unwrap();
+        assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
+    }
+
+    #[test]
+    fn another_checkpoint_is_refused() {
+        let (_area, _tree, store, at) = captured("wrong-checkpoint");
+        // A longer, honestly extended ledger ends somewhere else.
+        let mut longer = at;
+        longer = ledger::advance(&longer, &ledger::write(&longer, 3, 1).unwrap()).unwrap();
+        assert!(matches!(load(&store, &longer), Err(Fail::Refused(_))));
+        let mut other_head = at;
+        other_head.head[0] ^= 1;
+        assert!(matches!(load(&store, &other_head), Err(Fail::Refused(_))));
+        let mut other_count = at;
+        other_count.count += 1;
+        assert!(matches!(load(&store, &other_count), Err(Fail::Refused(_))));
+    }
+
+    #[test]
+    fn a_cut_or_extended_manifest_is_refused() {
+        let (area, _tree, store, at) = captured("manifest-shape");
+        let bytes = area.read("store/manifest");
+        fs::write(store.join("manifest"), &bytes[..bytes.len() - 1]).unwrap();
+        assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
+        let mut longer = bytes.clone();
+        longer.push(0);
+        fs::write(store.join("manifest"), &longer).unwrap();
+        assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
+    }
+
+    #[test]
+    fn a_symlink_is_refused_never_followed() {
+        let area = Scratch::new("symlink");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        area.write("tree/real.txt", b"real\n");
+        symlink("real.txt", tree.join("link.txt")).unwrap();
+        let (_, at) = segment();
+        assert!(matches!(
+            capture(&tree, &area.0.join("store"), &at),
+            Err(Fail::Refused(_))
+        ));
+        // And in a store's mirror.
+        let (_area2, _tree2, store2, at2) = captured("mirror-symlink");
+        let victim = store2.join("files/top.txt");
+        fs::remove_file(&victim).unwrap();
+        symlink("../manifest", &victim).unwrap();
+        assert!(matches!(load(&store2, &at2), Err(Fail::Refused(_))));
+    }
+
+    #[test]
+    fn a_segment_that_does_not_replay_is_restored_not_recorded() {
+        let (area, tree, store, at) = captured("bad-segment");
+        area.write("tree/top.txt", b"changed\n");
+        let mut bytes = segment().0;
+        bytes[10] ^= 1;
+        let segment_path = area.write("segment", &bytes);
+        match rollback(&tree, &store, &at, &segment_path) {
+            Outcome::NotRecorded(_) => {}
+            other => panic!("expected restored-not-recorded, got {other:?}"),
+        }
+        assert_eq!(area.read("tree/top.txt"), b"top\n");
+        assert_eq!(fs::read(&segment_path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn rollback_to_an_empty_snapshot_removes_everything() {
+        let area = Scratch::new("empty");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let (_, at) = segment();
+        let store = area.0.join("store");
+        capture(&tree, &store, &at).unwrap();
+        area.write("tree/later.txt", b"later\n");
+        area.write("tree/nested/more.txt", b"more\n");
+        let segment_path = area.write("segment", &segment().0);
+        assert!(matches!(
+            rollback(&tree, &store, &at, &segment_path),
+            Outcome::Recorded(2)
+        ));
+        assert!(tree_state(&tree).is_empty());
+    }
+
+    #[test]
+    fn the_core_refuses_duplicate_or_unsorted_items() {
+        let mut item = [0u8; snapshot::ITEM];
+        item[0] = 1;
+        let mut other = [0u8; snapshot::ITEM];
+        other[0] = 2;
+        let mut duplicate = item.to_vec();
+        duplicate.extend_from_slice(&item);
+        assert!(snapshot::decide_recorded(&duplicate, &[], 0).is_none());
+        assert!(snapshot::decide_current(&[], &duplicate, 0).is_none());
+        let mut unsorted = other.to_vec();
+        unsorted.extend_from_slice(&item);
+        assert!(snapshot::decide_recorded(&unsorted, &[], 0).is_none());
+        let mut sorted = item.to_vec();
+        sorted.extend_from_slice(&other);
+        assert_eq!(
+            snapshot::decide_recorded(&sorted, &[], 1),
+            Some(snapshot::Act::Restore)
+        );
+        assert_eq!(
+            snapshot::decide_current(&sorted, &sorted, 0),
+            Some(snapshot::Act::Keep)
+        );
+    }
+}
+
+impl std::fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Outcome::Recorded(number) => write!(f, "Recorded({number})"),
+            Outcome::NotRecorded(reason) => write!(f, "NotRecorded({reason})"),
+            Outcome::Refused(message) => write!(f, "Refused({message})"),
+            Outcome::Error(message) => write!(f, "Error({message})"),
+        }
+    }
+}
