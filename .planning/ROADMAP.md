@@ -171,7 +171,21 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Requirements**: [W3-04]
 **Success Criteria** (what must be TRUE):
   1. t minus 1 verifiers cannot release or reconstruct a secret
-**Plans**: TBD
+**Plans**: 5 (`.planning/phase-11-plan.md`)
+- [x] 11-01: This plan: the scheme (Shamir over GF(256), one polynomial per secret byte), the
+  custody rule (verifiers hold shares off the hosts, W3-06), and the revocation rule (Phase 10's
+  finality applied twice: a deploy Phase 10 does not admit, and any enrolled verifier's
+  revocation of the release, both refuse it)
+- [ ] 11-02: The release rule as a proved Rattle crate (`//threshold`): distinct enrolled
+  approvers counted, t of them required, either revocation refusing, composed with
+  `admission::admitted` inside the proved crate
+- [ ] 11-03: The sharing arithmetic in the same crate (split and combine over GF(256));
+  implemented and tested in the ledger SHA-256 precedent, not proved
+- [ ] 11-04: The offline release tool (`//threshold_verify`) and the criterion tests: release
+  at t, refusal at t-1, t-1 shares constructively shown to determine nothing, a forged share
+  refused past the threshold, both revocations refusing at t
+- [ ] 11-05: Evidence write-back: this phase's criterion ticked only on 11-04's CI record, and
+  the threat model's A5 claim named as evidenced
 
 #### Phase 12: Snapshot and rollback
 **Goal**: A sandbox returns to a recorded state
@@ -179,7 +193,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Requirements**: [W3-05]
 **Success Criteria** (what must be TRUE):
   1. Rollback restores files to the checkpoint and the ledger records the rollback
-**Plans**: TBD
+**Plans**: 12-01 (phase plan, .planning/phase-12-plan.md), 12-02 (proved snapshot core), 12-03 (snapshot tool), 12-04 (CI evidence leg + write-back)
 
 ### 📋 v4.0 Trusted execution (deferred, decision D2)
 
@@ -216,7 +230,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Success Criteria** (what must be TRUE):
   1. Process start, mmap and KVM ioctls work from Rattle and are tested
 **Plans**: 6 (`.planning/phase-16-plan.md`)
-- [ ] 16-01: The FFI inventory made exhaustive from the tree — every foreign call the shim, runtime,
+- [x] 16-01: The FFI inventory made exhaustive from the tree — every foreign call the shim, runtime,
   agent and Dragonball call sites need, classified native or FFI with its contract sketched — as the
   FFI-LIST data file the CI list check reads. Docs and list only
 - [x] 16-02: FFI scaffolding: the `ffi` crates in the security-core shape (proved marshalling core,
@@ -229,6 +243,14 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 - [ ] 16-05: Parity execution, behind the in-phase gate (a real baseline exists: FND-04 evidenced,
   FND-05 three consecutive passes recorded): process start, mmap and KVM ioctls from Rattle through
   the layer, and the baseline suite run against the FFI-layer environment, recorded per area
+- [ ] 16-07: Mount and namespace operations for resource management (filed by 17-01,
+  inventory §14 D1): mount/umount and the netns create/persist/enter pair as named
+  layer operations under the §2 rules
+- [ ] 16-08: Signal a process by pidfd (filed by 17-01, inventory §14 D2):
+  `pidfd_send_signal` as one named operation — signal number in, lossless error out
+- [ ] 16-09: Core-scheduling prctl (filed by 17-01, inventory §14 D3): PR_SCHED_CORE
+  create / share-from / get as named operations, the pinned native prctl subset
+  covering name/dumpable/no-new-privs only
 - [ ] 16-06: Evidence write-back and the downstream freeze: boundary version v1 frozen with its
   FFI-LIST hash; a boundary change re-opens parity for every consumer (Phases 17-20)
 
