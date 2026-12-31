@@ -92,8 +92,13 @@ unsafe extern "C" {
     /// must name a path. Empty `source`/`fstype`
     /// are forwarded as "" unconditionally and the kernel's
     /// do_mount precedence (MS_REMOUNT, then MS_BIND, then MS_MOVE,
-    /// else fresh) returns its own errno; no shim flag-word guard.
-    /// `flags` is otherwise the caller's MS_* word, uninterpreted.
+    /// else fresh) returns its own errno; no shim flag-word guard on
+    /// that precedence. `flags` is otherwise the caller's MS_* word,
+    /// uninterpreted, except that a value exceeding `INT_MAX` is
+    /// EINVAL rather than truncated through the kernel's `int`
+    /// (as for umount/setns). At the C ABI, a NULL byte pointer with
+    /// len > 0 is likewise EINVAL for every string argument here
+    /// (the Rust `&[u8]` wrappers cannot express it).
     /// Strings are heap-copied at their exact wire length with no
     /// fixed cap, so an overlong path reaches the kernel and returns
     /// its raw errno (e.g. ENAMETOOLONG) rather than a shim EINVAL;

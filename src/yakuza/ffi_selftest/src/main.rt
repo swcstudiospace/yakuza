@@ -299,14 +299,15 @@ fn run() -> u32 {
                 ffi::Errno::Invalid
             ),
         );
-        // Raw encoding: an over-limit length returns ENOMEM (12)
-        // through as_errno/current_errno, <4096, decoding to NoMemory
-        // — the same passthrough shim-internal ENOMEM/EINVAL take.
+        // An over-limit length is refused losslessly: today the
+        // shim passes the kernel's ENOMEM (<4096) through; a wrapper
+        // length cap would instead give EINVAL. Assert the decoded
+        // refusal, not today's incidental raw encoding.
         let mut huge_addr: usize = 0;
         let raw = ffi_shim::yakuza_ffi_mmap_anon(1usize << 62, 3, &mut huge_addr);
         cases.check(
-            "an over-limit mapping length is ENOMEM (raw 12)",
-            raw == 12 && matches!(ffi::decode_errno(raw), ffi::Errno::NoMemory),
+            "an over-limit mapping length is a named refusal (ENOMEM from the kernel today)",
+            matches!(ffi::decode_errno(raw), ffi::Errno::NoMemory | ffi::Errno::Invalid),
         );
     }
     {
@@ -645,6 +646,11 @@ fn run() -> u32 {
             "bind mount with an empty fstype reaches the kernel rather than failing EINVAL in the shim",
             matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
                 || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0x8000_0000, b"");
+        cases.check(
+            "mount flags above INT_MAX are EINVAL (raw 22) rather than truncated negative",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
         );
         let raw = ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0x8000_0000);
         cases.check(

@@ -140,6 +140,11 @@ static int null_streams(posix_spawn_file_actions_t *actions) {
 uint32_t yakuza_ffi_spawn(const uint8_t *path, size_t path_len,
                           const uint8_t *args, size_t args_len,
                           int32_t *out_pidfd) {
+  // NULL with len > 0 (reachable only through the C ABI) is EINVAL,
+  // as in wire_dup, rather than a dereference in build_argv.
+  if ((path_len > 0 && path == NULL) || (args_len > 0 && args == NULL)) {
+    return as_errno(EINVAL);
+  }
   char *path_copy = NULL;
   char **argv = build_argv(path, path_len, args, args_len, &path_copy);
   if (argv == NULL) {
@@ -312,6 +317,9 @@ fail: {
 uint32_t yakuza_ffi_confine_and_exec(const uint8_t *path, size_t path_len,
                                      const uint8_t *args, size_t args_len,
                                      uint32_t flags, int32_t *out_pidfd) {
+  if ((path_len > 0 && path == NULL) || (args_len > 0 && args == NULL)) {
+    return as_errno(EINVAL);
+  }
   char *path_copy = NULL;
   char **argv = build_argv(path, path_len, args, args_len, &path_copy);
   if (argv == NULL) {
@@ -461,6 +469,12 @@ static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
 static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
                          char **out) {
   *out = NULL;
+  // The C ABI can carry NULL with len > 0 (the Rust safe wrappers'
+  // &[u8] cannot): refuse it as EINVAL rather than dereferencing it
+  // in wire_len. NULL with len == 0 is the empty form and stays valid.
+  if (bytes == NULL && len > 0) {
+    return as_errno(EINVAL);
+  }
   if (len == 0) {
     if (empty_mode == 1) {
       return 0;
@@ -511,6 +525,12 @@ uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
                           const uint8_t *fstype, size_t fstype_len,
                           uint32_t flags, const uint8_t *data,
                           size_t data_len) {
+  // MS_* flags are an int in the kernel syscall: a word above
+  // INT_MAX would truncate to a negative int in mount(2) rather
+  // than fail, so refuse it here as the sibling umount/setns do.
+  if (flags > (uint32_t)INT_MAX) {
+    return as_errno(EINVAL);
+  }
   char *source_buf = NULL;
   char *target_buf = NULL;
   char *fstype_buf = NULL;
