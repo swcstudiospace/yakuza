@@ -905,12 +905,12 @@ fn write_new(path: &Path, bytes: &[u8]) -> Run<()> {
     // `.mode(0o600)` is masked by the umask (0o777 -> 0000); verify the
     // created mode via fstat and tighten it, as `staging_area` does for
     // directories, so owner-only does not depend on the caller's umask (F-69).
-    if file.metadata().map_err(io_fail)?.permissions().mode() & 0o077 != 0
-        || file.metadata().map_err(io_fail)?.permissions().mode() & 0o600 != 0o600
-    {
+    let mode = file.metadata().map_err(io_fail)?.permissions().mode();
+    if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(io_fail)?;
-        if file.metadata().map_err(io_fail)?.permissions().mode() & 0o077 != 0 {
+        let mode = file.metadata().map_err(io_fail)?.permissions().mode();
+        if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
             return error(format!("{}: cannot restrict permissions to 0600", path.display()));
         }
     }
@@ -2367,7 +2367,7 @@ mod tests {
         let area = Scratch::new("write-new-mode");
         let path = area.0.join("file");
         write_new(&path, b"x\n").unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(matches!(write_new(&path, b"y\n"), Err(Fail::Refused(_))));
     }
 
