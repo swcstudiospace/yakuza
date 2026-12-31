@@ -282,9 +282,13 @@ fn read_regular_bounded(path: &Path, max: u64) -> Run<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Reads a whole regular file, refusing a link at its path.
+/// Reads a whole regular file, refusing a link at its path. Bounded by
+/// `WALK_BOUND` (F-128), not the aggregate `TOTAL_BOUND`: a whole-file
+/// read held alongside another walk's records must stay within the
+/// aggregate budget, and `WALK_BOUND = TOTAL_BOUND / 2` is the per-walk
+/// share of a pair held simultaneously.
 fn read_regular(path: &Path) -> Run<Vec<u8>> {
-    read_regular_bounded(path, TOTAL_BOUND)
+    read_regular_bounded(path, WALK_BOUND)
 }
 
 /// The absolute form of `path` with existing components canonicalized
@@ -2419,7 +2423,11 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
     let store_dir = open_root_dir(store)?;
     // Missing manifest classified as Refused by the read itself (F-110);
     // no second stat here, which could misclassify after a swap.
-    let bytes = read_pinned_file(&store_dir, std::ffi::OsStr::new("manifest"), TOTAL_BOUND)?;
+    // F-128: cap the manifest at `WALK_BOUND`, not `TOTAL_BOUND`. `load`
+    // holds the manifest bytes and the mirror records at once (compared
+    // per-entry below, with no derived item-list copy), so manifest +
+    // mirror must fit the aggregate: each at most `TOTAL_BOUND / 2`.
+    let bytes = read_pinned_file(&store_dir, std::ffi::OsStr::new("manifest"), WALK_BOUND)?;
     if bytes.len() < snapshot::HEADER || (bytes.len() - snapshot::HEADER) % snapshot::ENTRY != 0 {
         return refused("the manifest is truncated or has trailing bytes");
     }
@@ -2432,17 +2440,12 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
     if root.count != (entries.len() / snapshot::ENTRY) as u64 {
         return refused("the manifest root count does not match its entries");
     }
-    let mut manifest_items = Vec::with_capacity(entries.len() / snapshot::ENTRY * snapshot::ITEM);
-    for chunk in entries.chunks_exact(snapshot::ENTRY) {
-        let Ok(entry) = <[u8; snapshot::ENTRY]>::try_from(chunk) else {
-            return refused("the manifest ends inside an entry");
-        };
-        manifest_items.extend_from_slice(&snapshot::item(&entry));
-    }
-    // F-119: the manifest bytes are no longer needed once the items are
-    // built; drop them before the mirror records are held, so `load`
-    // does not retain manifest + items + records at once.
-    drop(bytes);
+    // F-128: no derived manifest item list is built. The manifest bytes
+    // (capped at `WALK_BOUND` above) stay live across the mirror walk
+    // (also capped at `WALK_BOUND`) and are compared per entry below,
+    // so the two allocations held simultaneously in `load` sum to at
+    // most `TOTAL_BOUND` instead of manifest + items copy + records +
+    // a second items copy.
     // F-98: walk the mirror under the pinned store fd, never by the
     // store's lexical path.
     let mirror = proc_fd_path(&store_dir).join("files");
@@ -2460,9 +2463,20 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
         Err(error) => return Err(io_fail(error)),
     };
     let records = recorded(files)?;
-    if items(&records) != manifest_items {
+    let matches = records.len() == entries.len() / snapshot::ENTRY
+        && entries
+            .chunks_exact(snapshot::ENTRY)
+            .zip(&records)
+            .all(|(chunk, record)| {
+                matches!(
+                    <[u8; snapshot::ENTRY]>::try_from(chunk),
+                    Ok(entry) if snapshot::item(&entry) == record.item
+                )
+            });
+    if !matches {
         return refused("the files/ mirror does not match the manifest");
     }
+    drop(bytes);
     Ok(Loaded { root, records })
 }
 
@@ -2568,7 +2582,7 @@ fn tighten_created_file_mode(file: &fs::File, path: &Path) -> Run<()> {
 /// to be that handle's inode, then the file is reopened read-only. An
 /// unrepairable loose lock (e.g. another user's) is a refusal, not exit 2.
 /// `Ok(None)` means the lock vanished (raced deletion); caller may create.
-fn open_existing_lock_readonly(path: &Path) -> Run<Option<fs::File>> {
+fn open_existing_lock_readonly(path: &Path, repair: bool) -> Run<Option<fs::File>> {
     match fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -2580,7 +2594,17 @@ fn open_existing_lock_readonly(path: &Path) -> Run<Option<fs::File>> {
             return refused(format!("{} is not a regular file", path.display()));
         }
         Err(error) if error.raw_os_error() == Some(13) => {
-            // EACCES: fall through to the O_PATH repair below.
+            // EACCES: fall through to the O_PATH repair below, unless
+            // `repair` is false (F-127, verify): the existing lock is
+            // shared state owned by no run, so verify must never chmod
+            // it (widening e.g. mode `0400` to `0600`) before the
+            // segment/store are even checked.
+            if !repair {
+                return refused(format!(
+                    "{}: cannot open the existing lock read-only",
+                    path.display()
+                ));
+            }
             let _ = error;
         }
         Err(error) => return Err(io_fail(error)),
@@ -2651,6 +2675,10 @@ fn open_existing_lock_readonly(path: &Path) -> Run<Option<fs::File>> {
 /// must not fail `EACCES`), write-access only when creating it
 /// (owner-only, F-96). A symlink or non-regular file there is refused.
 fn open_lock_file(path: &Path) -> Run<fs::File> {
+    open_lock_file_inner(path, true)
+}
+
+fn open_lock_file_inner(path: &Path, repair_existing: bool) -> Run<fs::File> {
     // F-144: pin the parent directory first and do every check/open/
     // create below through `/proc/self/fd/<pinned-parent>/<name>`, so
     // a parent component swapped for a symlink after the caller's
@@ -2679,7 +2707,7 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
     if existing {
         // F-131: `open_existing_lock_readonly` repairs a mode-`0000`
         // lock via `O_PATH` instead of failing `EACCES` forever.
-        match open_existing_lock_readonly(path) {
+        match open_existing_lock_readonly(path, repair_existing) {
             Ok(Some(file)) => {
                 // F-126: check the opened handle's type before any
                 // chmod through it, as the racer-created branch below
@@ -2688,6 +2716,21 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
                 // must be refused, never tightened to `0600` first.
                 if !file.metadata().map_err(io_fail)?.is_file() {
                     return refused(format!("{} is not a regular file", path.display()));
+                }
+                // F-127 (verify): never chmod an existing shared lock.
+                // A loose (group/world) lock is refused as-is; any
+                // other readable mode (e.g. `0400`) locks read-only
+                // without widening it, so a second verify waits in
+                // `lock_for_verify` instead of mutating the lock path.
+                if !repair_existing {
+                    let mode = file.metadata().map_err(io_fail)?.permissions().mode();
+                    if mode & 0o077 != 0 {
+                        return refused(format!(
+                            "{} is a loose lock file; refusing to lock it",
+                            path.display()
+                        ));
+                    }
+                    return Ok(file);
                 }
                 // F-119: an existing lock file may have been planted
                 // permissively (e.g. mode `0666` by another user);
@@ -2745,13 +2788,24 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
             // A racer created it through the pinned parent first:
             // open that same inode read-only (F-131: repairing a
             // mode-`0000` racer lock via `O_PATH`), never a second one.
-            let file = match open_existing_lock_readonly(path)? {
+            let file = match open_existing_lock_readonly(path, repair_existing)? {
                 Some(file) => file,
                 None => return Err(Fail::Error(format!("{} vanished after creation", path.display()))),
             };
             if !file.metadata().map_err(io_fail)?.is_file() {
                 let _ = &parent_fd;
                 return refused(format!("{} is not a regular file", path.display()));
+            }
+            // F-127 (verify): as above, never chmod a racer's lock.
+            if !repair_existing {
+                let mode = file.metadata().map_err(io_fail)?.permissions().mode();
+                if mode & 0o077 != 0 {
+                    return refused(format!(
+                        "{} is a loose lock file; refusing to lock it",
+                        path.display()
+                    ));
+                }
+                return Ok(file);
             }
             // F-155: as in the existing-file branch above, a loose
             // racer-created lock that cannot be tightened to `0600`
@@ -2881,6 +2935,22 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
         Err(error) => return Err(io_fail(error)),
     }
     let _held = acquire_capture_lock(store)?;
+    // F-129: re-walk under the lock and capture only fresh records.
+    // The pre-lock walk above is a probe (it creates nothing); bytes
+    // or digests from it were validated without the lock, so a tree
+    // mutated between that walk and lock acquisition must neither be
+    // written stale nor silently change the captured set.
+    let fresh = recorded(tree_files(tree)?)?;
+    if fresh.is_empty() {
+        return refused("the tree is empty; there is nothing to capture".to_string());
+    }
+    if items(&fresh) != items(&records) {
+        return refused(
+            "the tree changed while acquiring the capture lock; nothing was captured"
+                .to_string(),
+        );
+    }
+    records = fresh;
     // Ensure (creating if missing) and verify the store itself as a real
     // directory before probing store/manifest through it (F-135):
     // probing first would resolve the manifest path through a symlinked
@@ -3054,7 +3124,8 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
 /// fails could-not-check in a read-only directory, verify falls back to
 /// proceeding lock-free (its reads still happen) instead of exit 2.
 fn open_lock_file_for_verify(path: &Path) -> Run<Option<fs::File>> {
-    match open_lock_file(path) {
+    // F-127: verify opens existing locks without ever chmodding them.
+    match open_lock_file_inner(path, false) {
         Ok(file) => Ok(Some(file)),
         Err(fail @ Fail::Refused(_)) => Err(fail),
         Err(fail) => {
@@ -4647,6 +4718,10 @@ fn verify_holds(store: &Path, segment: &Path, at: &ledger::Checkpoint) -> Run<St
     if !checkpoint_on_segment(&bytes, at) {
         return refused("the supplied checkpoint is not on the segment");
     }
+    // F-128: the segment bytes are spent; drop them before `load`
+    // holds manifest + mirror, keeping verify's simultaneous working
+    // set within the aggregate bound.
+    drop(bytes);
     // F-149: the segment was read once through this handle, so `bytes`
     // is one snapshot; a concurrent append after that read cannot
     // invalidate a prefix checkpoint, and `load` checks only the
@@ -6258,6 +6333,49 @@ mod tests {
         let store = area.0.join("newparent").join("store");
         assert!(matches!(capture(&tree, &store, &at), Err(Fail::Refused(_))));
         assert!(!area.0.join("newparent").exists());
+    }
+
+    #[test]
+    fn verify_never_chmods_an_existing_lock_and_load_caps_the_manifest() {
+        // F-127: verify must not tighten/widen a shared existing lock:
+        // a mode-`0400` segment lock stays `0400` after a successful
+        // verify, and a loose lock is refused with its mode unchanged.
+        // F-128: `load` caps the manifest at `WALK_BOUND`, so a
+        // manifest over that bound is refused even though it is under
+        // `TOTAL_BOUND`.
+        use std::os::unix::fs::PermissionsExt as _;
+        let (area, _tree, store, at) = captured("verify-no-chmod-lock");
+        let segment_path = area.write("segment", &segment().0);
+        let segment_lock = beside_lock_path(&segment_path).unwrap();
+        let capture_lock = beside_lock_path(&store).unwrap();
+        drop(acquire_segment_lock(&segment_path).unwrap());
+        drop(acquire_capture_lock(&store).unwrap());
+        for lock in [&segment_lock, &capture_lock] {
+            fs::set_permissions(lock, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        assert!(verify_holds(&store, &segment_path, &at).is_ok());
+        for lock in [&segment_lock, &capture_lock] {
+            assert_eq!(
+                fs::metadata(lock).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+        }
+        fs::set_permissions(&segment_lock, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            verify_holds(&store, &segment_path, &at),
+            Err(Fail::Refused(_))
+        ));
+        assert_eq!(
+            fs::metadata(&segment_lock).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        fs::set_permissions(&segment_lock, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            store.join("manifest"),
+            vec![0u8; (WALK_BOUND + 1) as usize],
+        )
+        .unwrap();
+        assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
     }
 
     #[test]
