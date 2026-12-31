@@ -207,8 +207,9 @@ order, and both capture and load/rollback rebuild items in it so the
 byte-for-byte mirror comparison (§3.1 below) holds. It refuses if two
 paths digest-collide in the sorted
 list or any single file exceeds the size bound (the aggregate bound below,
-   2^24 bytes in production, sized for the several whole copies a load
-   and a rollback hold at once — F-159; a recorded
+   2^24 bytes in production, with the per-walk bound at half of it so the
+   two trees a rollback holds at once stay within the aggregate budget —
+   F-159/F-166; a recorded
 state is read whole, as `ledger_verify` reads its segment; the bound is
 named here so the refusal is a rule, not a surprise). Both bounds are
 also enforced in the proved core (§2.3: per-file bound in `digest`,
@@ -300,7 +301,8 @@ or a leg of unit 12-04's script:
    refuses at preflight (§3.3 step 2, as amended at 12-03), before
    touching the tree, and exits 1; it does not append. A segment
    changed after preflight is likewise not appended over.
-10. Capture over an empty tree → no snapshot the core will hold:
+10. Capture over an empty tree → refused before creating any store
+    (F-167), and no snapshot the core will hold:
     `replay`/`holds` refuse a zero-entry manifest and
     `decide_current`/`decide_recorded` return `None` on an empty manifest
     list, so no file is removed and the tree is untouched. An

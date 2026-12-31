@@ -57,23 +57,35 @@ pub const ROLLBACK_METHOD: u16 = 0x1201;
 /// The verdict a rollback record carries: performed.
 const ROLLBACK_VERDICT: u8 = 1;
 
-/// No single recorded file may exceed this: a recorded state is read whole.
-/// In production this is the aggregate bound itself (F-159): the core's
-/// 2^31 digest bound is never the operative limit here, because a file
-/// that large held whole would exhaust memory before any digest ran.
-const FILE_BOUND: u64 = if cfg!(test) { 1 << 31 } else { 1 << 24 };
+/// No tree (capture source, store mirror, or current tree in a
+/// rollback) may exceed this in aggregate file bytes (F-166): half of
+/// `TOTAL_BOUND`, so the two trees `rollback` holds at once (the loaded
+/// store records and the current tree, plus both item lists) stay
+/// within the aggregate budget instead of each walk independently
+/// passing at `TOTAL_BOUND` and forcing several bound-sized copies to
+/// be held simultaneously. In tests the bound drops proportionally so
+/// the refusal can be exercised with small files.
+const WALK_BOUND: u64 = TOTAL_BOUND / 2;
 
-/// No tree, store mirror, manifest or segment loaded whole may exceed this in
-/// aggregate: per-file bounds alone still let many large files OOM the tool.
-/// The production value is sized for the copies actually held, not for one
-/// copy (F-159): `load` can hold manifest bytes + manifest items + mirror
-/// bytes + the rebuilt item list, and `rollback` then holds the loaded
-/// records beside the current tree and both item lists — up to roughly
-/// four bound-sized copies plus per-entry overhead (itself bounded via
-/// `MAX_ENTRIES`/`MAX_DIRS`, derived from this bound). At 2^24 that peak
-/// is ~64 MiB plus overhead, instead of 2^28 copies aborting a small CI
-/// runner by allocation failure after the clean refusal was bypassed.
-/// In tests the bound drops so the refusal can be exercised with small files.
+/// No single recorded file may exceed this: a recorded state is read whole.
+/// In production this equals the per-walk bound, not the aggregate
+/// `TOTAL_BOUND` (F-166/F-159): a single file held whole at the full
+/// aggregate bound would then be copied into the manifest items, the
+/// mirror records and the current-tree records alongside the other
+/// copies `load`/`rollback` hold, defeating the sizing rationale. The
+/// core's 2^31 digest bound is never the operative limit here, because
+/// a file that large held whole would exhaust memory before any digest ran.
+const FILE_BOUND: u64 = if cfg!(test) { 1 << 31 } else { WALK_BOUND };
+
+/// No manifest or segment loaded whole may exceed this, and the
+/// combined working set of a rollback is sized against it: per-file
+/// bounds alone still let many large files OOM the tool. `walk`
+/// applies the tighter `WALK_BOUND` above (F-166) so a store mirror
+/// and a current tree near the bound cannot both be held, with the
+/// manifest bytes and item lists `load` also retains, past the
+/// aggregate budget; per-entry overhead is bounded via
+/// `MAX_ENTRIES`/`MAX_DIRS`. In tests the bound drops so the refusal
+/// can be exercised with small files.
 const TOTAL_BOUND: u64 = if cfg!(test) { 1024 } else { 1 << 24 };
 
 /// No walk may record more files than a manifest of that many entries
@@ -1496,11 +1508,14 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
     ))
 }
 
-/// Applies an existing regular target's permission bits to the staged
-/// file about to be renamed over it, so a restore does not silently
-/// downgrade the target to the staged file's `0600` (losing the
-/// executable bit or group read). A missing target has no mode to copy —
-/// snapshot items store none — and keeps `0600`.
+/// Applies an existing regular target's owner permission bits to the
+/// staged file about to be renamed over it, so a restore does not
+/// silently downgrade the target to the staged file's `0600` (losing
+/// the owner's executable bit). Only owner bits are copied (F-169):
+/// group/world bits of a possibly attacker-planted pre-existing target
+/// must never widen access to the verified recorded bytes beyond the
+/// owner, since snapshot items store no mode to copy them from. A
+/// missing target has no mode to copy and keeps `0600`.
 fn apply_existing_mode(staged: &Path, tree: &Path, rel: &str) -> Result<(), String> {
     // F-114: read the mode through the pinned parent chain, never by
     // the target path (whose parent components a swap could redirect
@@ -1510,14 +1525,14 @@ fn apply_existing_mode(staged: &Path, tree: &Path, rel: &str) -> Result<(), Stri
     let pinned = proc_fd_path(&parent).join(&base_name);
     match fs::symlink_metadata(&pinned) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-            // Mask to 0o777 dropping setuid/setgid/sticky (F-118), then
-            // strip group/world-writable (0o022): restoring onto an
-            // attacker-planted world-writable target must not preserve
-            // world-writable mode on the restored recorded bytes, which
-            // would weaken the 0o600 staging guarantee (F-75). Owner
-            // bits and read/execute bits (e.g. the executable bit) are
-            // preserved: 0o666 -> 0o644, 0o777 -> 0o755.
-            let mode = metadata.permissions().mode() & 0o777 & !0o022;
+            // Keep owner bits only (F-169, extending F-75/F-118):
+            // drop setuid/setgid/sticky, group/world-writable and also
+            // group/world read/execute, so restoring onto an
+            // attacker-planted target (e.g. 0o777 or 0o666) never makes
+            // the restored recorded bytes accessible beyond the owner,
+            // weakening the 0o600 staging guarantee. The owner's
+            // executable bit survives: 0o666 -> 0o600, 0o777 -> 0o700.
+            let mode = metadata.permissions().mode() & 0o700;
             // chmod through a pinned handle, never by the staged path
             // (F-92): `O_NOFOLLOW` refuses a symlink swapped in at the
             // staged name, and `set_permissions` on the handle cannot
@@ -1802,13 +1817,13 @@ fn walk(
             if metadata.len() > FILE_BOUND {
                 return refused(format!("{rel} exceeds the recorded-file size bound"));
             }
-            if metadata.len() > TOTAL_BOUND.saturating_sub(*total) {
+            if metadata.len() > WALK_BOUND.saturating_sub(*total) {
                 return refused("the tree exceeds the aggregate size bound".to_string());
             }
-            let remaining = TOTAL_BOUND.saturating_sub(*total).min(FILE_BOUND);
+            let remaining = WALK_BOUND.saturating_sub(*total).min(FILE_BOUND);
             let bytes = read_pinned_file(dir, &entry.file_name(), remaining)?;
             *total = total.saturating_add(bytes.len() as u64);
-            if *total > TOTAL_BOUND {
+            if *total > WALK_BOUND {
                 return refused("the tree exceeds the aggregate size bound".to_string());
             }
             out.push((rel, bytes));
@@ -2104,6 +2119,13 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     // behind. The manifest/mirror checks repeat under the lock below,
     // which is what serializes against a concurrent capture.
     let records = recorded(tree_files(tree)?)?;
+    // F-167: refuse an empty tree before creating the store or its
+    // lock. `load` unconditionally refuses a zero-entry manifest (the
+    // core's `replay` never holds one), so succeeding here would leave
+    // a permanently unusable store occupying the store path.
+    if records.is_empty() {
+        return refused("the tree is empty; there is nothing to capture".to_string());
+    }
     let manifest = manifest(at, &records)?;
     match fs::symlink_metadata(store) {
         Ok(metadata) => {
@@ -2869,10 +2891,24 @@ fn undo_applied(
     }
     if failures.is_empty() {
         // Prune exactly the directories this rollback created that are
-        // now empty; ones holding restored files are kept (not failures).
-        // A created directory left empty, or swapped for a symlink, is a
-        // failure: undo must not report the tree exactly as it was (F-113).
-        let prune_failures = prune_created_dirs(tree, created_dirs, &restored_files);
+        // now empty. F-170: a created directory still holding restored
+        // files is a leftover failure, not success, unless it is part
+        // of the restored prior state — a restored file standing at the
+        // created directory's own path (F-128), or under a directory
+        // the rollback removed and undo recreated (pre-existing). Any
+        // other restored entry under a genuinely created directory
+        // means created structure persists, so undo must not report
+        // the tree exactly as it was.
+        let prior_state_files: HashSet<PathBuf> = restored_files
+            .iter()
+            .filter(|path| {
+                created_dirs.iter().any(|dir| *path == dir)
+                    || removed_dirs.iter().any(|dir| path.starts_with(dir))
+                    || undo_created.iter().any(|dir| path.starts_with(dir))
+            })
+            .cloned()
+            .collect();
+        let prune_failures = prune_created_dirs(tree, created_dirs, &prior_state_files);
         if prune_failures.is_empty() {
             Ok(())
         } else {
@@ -2952,21 +2988,56 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     };
     let manifest_items = items(&loaded.records);
     let current_items = items(&current);
-    // Decide everything before touching anything: a refusal here leaves the tree as it was.
-    let mut restores: Vec<usize> = Vec::new();
-    for index in 0..loaded.records.len() {
-        match snapshot::decide_recorded(&manifest_items, &current_items, index) {
-            Some(snapshot::Act::Restore) => restores.push(index),
-            Some(_) => {}
-            None => return Outcome::Refused("the core refused the recorded list".to_string()),
-        }
+    // Decide everything before touching anything: a refusal here
+    // leaves the tree as it was. F-168: validate both item lists in
+    // the core exactly once, then decide by a single merge over the
+    // two digest-sorted lists (the merge is the per-index
+    // `decide_recorded`/`decide_current` decision on validated sorted
+    // lists: absent or differing item -> Restore, identical -> Keep,
+    // current-only -> Remove). Calling the per-index core functions
+    // in a loop revalidated both lists on every index, which is
+    // quadratic on a maximal-but-legal tree.
+    if manifest_items.is_empty()
+        || !snapshot::sorted_unique(&manifest_items)
+        || !snapshot::sorted_unique(&current_items)
+    {
+        return Outcome::Refused("the core refused an item list".to_string());
     }
+    let mut restores: Vec<usize> = Vec::new();
     let mut removes: Vec<usize> = Vec::new();
-    for index in 0..current.len() {
-        match snapshot::decide_current(&manifest_items, &current_items, index) {
-            Some(snapshot::Act::Remove) => removes.push(index),
-            Some(_) => {}
-            None => return Outcome::Refused("the core refused the current list".to_string()),
+    {
+        let (mut recorded_at, mut current_at) = (0usize, 0usize);
+        while recorded_at < loaded.records.len() || current_at < current.len() {
+            match (loaded.records.get(recorded_at), current.get(current_at)) {
+                (Some(recorded), Some(now)) => {
+                    match recorded.path_digest().cmp(&now.path_digest()) {
+                        std::cmp::Ordering::Less => {
+                            restores.push(recorded_at);
+                            recorded_at += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            removes.push(current_at);
+                            current_at += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            if recorded.item != now.item {
+                                restores.push(recorded_at);
+                            }
+                            recorded_at += 1;
+                            current_at += 1;
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    restores.push(recorded_at);
+                    recorded_at += 1;
+                }
+                (None, Some(_)) => {
+                    removes.push(current_at);
+                    current_at += 1;
+                }
+                (None, None) => break,
+            }
         }
     }
     // Preflight the segment before touching anything: replay it and
@@ -3784,22 +3855,45 @@ mod tests {
         // manifest never holds in the core, so a rollback to an empty
         // capture is a refusal and no file is removed — an empty item
         // list must never authorise removing every current file.
+        // F-167: capture itself now refuses an empty tree before
+        // creating any store, so no permanently unusable store exists.
         let area = Scratch::new("empty");
         let tree = area.0.join("tree");
         fs::create_dir(&tree).unwrap();
         let (_, at) = segment();
         let store = area.0.join("store");
-        capture(&tree, &store, &at).unwrap();
+        assert!(matches!(capture(&tree, &store, &at), Err(Fail::Refused(_))));
+        assert!(!store.exists());
         area.write("tree/later.txt", b"later\n");
         area.write("tree/nested/more.txt", b"more\n");
         let before = tree_state(&tree);
-        assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
         let segment_path = area.write("segment", &segment().0);
         assert!(matches!(
             rollback(&tree, &store, &at, &segment_path),
             Outcome::Refused(_)
         ));
         assert_eq!(tree_state(&tree), before);
+    }
+
+    #[test]
+    fn undo_reports_a_created_dir_left_holding_a_restored_file() {
+        // F-170: a genuinely created directory still holding a restored
+        // file (not prior state: not at the dir's path, not under a
+        // removed-and-recreated dir) is a prune failure, not success.
+        let area = Scratch::new("undo-created-holds-restored");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir(tree.join("new")).unwrap();
+        area.write("tree/new/f", b"restored\n");
+        let created_dirs = vec![tree.join("new")];
+        assert!(undo_applied(
+            &tree,
+            &[("new/f".to_string(), Some(b"prior\n".to_vec()))],
+            &[],
+            &[],
+            &created_dirs,
+        )
+        .is_err());
     }
 
     #[test]
@@ -4211,9 +4305,10 @@ mod tests {
             rollback(&tree, &store, &at, &segment_path),
             Outcome::Recorded(2)
         ));
+        // F-169: only owner bits are copied; group/world read is not.
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o755
+            0o700
         );
     }
 
@@ -4231,7 +4326,7 @@ mod tests {
         ));
         assert_eq!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
-            0o755
+            0o700
         );
     }
 
@@ -4456,8 +4551,9 @@ mod tests {
 
     #[test]
     fn existing_mode_strips_group_and_world_writable() {
-        // F-75: a planted 0o666/0o777 target must not make the restored
-        // recorded bytes group/world-writable; executable bits survive.
+        // F-75/F-169: a planted 0o666/0o777 target must not make the
+        // restored recorded bytes accessible beyond the owner; only
+        // the owner's executable bit survives.
         use std::os::unix::fs::PermissionsExt as _;
         let area = Scratch::new("mode-strip");
         let target = area.write("target", b"x");
@@ -4466,13 +4562,13 @@ mod tests {
         apply_existing_mode(&staged, &area.0, "target").unwrap();
         assert_eq!(
             fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
-            0o644
+            0o600
         );
         fs::set_permissions(&target, fs::Permissions::from_mode(0o777)).unwrap();
         apply_existing_mode(&staged, &area.0, "target").unwrap();
         assert_eq!(
             fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
-            0o755
+            0o700
         );
     }
 
