@@ -127,15 +127,19 @@ pub fn digest(data: &[u8]) -> [u8; 32] {
 
     // The tail: what is left after the full blocks, a one bit, zeros, and
     // the length in bits, in one final block if the length fits and two
-    // if it does not.
-    let tail = blocks.remainder();
+    // if it does not. The tail is taken by length, not by the iterator's
+    // remainder: the tactic knows a remainder of `% 64` is under 64, and
+    // does not know that of `chunks_exact`'s remainder (12-02's second
+    // CI run).
+    let tail_len = data.len() % 64;
+    let tail = &data[data.len() - tail_len..];
     let mut block = [0u8; 64];
-    for index in 0..tail.len() {
+    for index in 0..tail_len {
         block[index] = tail[index];
     }
-    block[tail.len()] = 0x80;
+    block[tail_len] = 0x80;
     let bits = (data.len() as u64).wrapping_mul(8).to_be_bytes();
-    if tail.len() < 56 {
+    if tail_len < 56 {
         block[56..64].copy_from_slice(&bits);
         compress(&mut state, &block);
     } else {
