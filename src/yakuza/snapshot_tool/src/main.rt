@@ -801,6 +801,39 @@ fn prune_created_dirs(
             restored_ancestors.insert(parts[..end].join("/"));
         }
     }
+    // F-134: a created dir already pruned by an earlier pass in the
+    // same undo (or standing under a restored blocking file) no
+    // longer exists: a missing component, or a non-directory
+    // intermediate that is itself a restored file, means the dir
+    // below it cannot exist either, so re-pruning it is success,
+    // not a failure at `resolved_path` (ENOTDIR under the restored
+    // file) or `pinned_parent` (NotFound under the pruned parent).
+    // A symlinked component is never treated as already pruned:
+    // the caller falls through and fails closed (F-136/F-113).
+    let already_pruned = |rel: &Path| -> bool {
+        let mut current = resolved_tree.clone();
+        let mut prefix = String::new();
+        let components: Vec<_> = rel.components().collect();
+        for (index, component) in components.iter().enumerate() {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            let name = component.as_os_str().to_string_lossy().into_owned();
+            prefix.push_str(&name);
+            current.push(component.as_os_str());
+            let is_final = index + 1 == components.len();
+            match fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => return false,
+                Ok(metadata) if !is_final && !metadata.is_dir() => {
+                    return normalized_restored.contains(&prefix);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => return true,
+                Err(_) => return false,
+            }
+        }
+        false
+    };
     // F-131: deepest-first by component count, not whole-vec reversal:
     // interleaved `ensure_dir_chain_tracked` calls do not guarantee a
     // later-created shallow dir sits after an earlier deep one.
@@ -814,7 +847,16 @@ fn prune_created_dirs(
         let resolved_dir = match resolved_path(dir) {
             Ok(resolved) => resolved,
             Err(fail) => {
-                failures.push(fail_text(fail));
+                // F-134: only a lexically provable already-pruned dir
+                // (missing intermediate, or a restored blocking file
+                // above it) is skipped; anything else fails closed.
+                let lexical_rel = dir
+                    .strip_prefix(&resolved_tree)
+                    .ok()
+                    .or_else(|| dir.strip_prefix(tree).ok());
+                if !matches!(lexical_rel, Some(rel) if already_pruned(rel)) {
+                    failures.push(fail_text(fail));
+                }
                 continue;
             }
         };
@@ -840,6 +882,11 @@ fn prune_created_dirs(
             .join("/");
         if rel_string.is_empty() {
             failures.push(format!("{} was not removed", dir.display()));
+            continue;
+        }
+        // F-134: skip a dir an earlier prune pass already removed
+        // (missing intermediate) instead of failing in `pinned_parent`.
+        if already_pruned(&rel_path) {
             continue;
         }
         let (parent_fd, name) = match pinned_parent(base, &rel_string) {
@@ -5537,6 +5584,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(area.read("tree/d"), b"blocking\n");
+    }
+
+    #[test]
+    fn undo_reprune_skips_created_chain_already_pruned() {
+        // F-134: interim prune removes a/b and a; final re-prune must
+        // skip a/b (missing intermediate a), not fail in pinned_parent.
+        let area = Scratch::new("undo-reprune-created-chain");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir_all(tree.join("a/b")).unwrap();
+        area.write("tree/a/b/c", b"restored\n");
+        let created_dirs = vec![tree.join("a"), tree.join("a/b")];
+        undo_applied(&tree, &[("a/b/c".to_string(), None)], &[], &[], &created_dirs).unwrap();
+        assert!(!tree.join("a").exists());
+    }
+
+    #[test]
+    fn undo_reprune_skips_created_dirs_under_a_restored_blocking_file() {
+        // F-134: a restored as a blocking file; a/b re-prune must skip
+        // (ENOTDIR in resolved_path), not report undo failed.
+        let area = Scratch::new("undo-reprune-blocking-chain");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir_all(tree.join("a/b")).unwrap();
+        area.write("tree/a/b/c", b"restored\n");
+        let created_dirs = vec![tree.join("a"), tree.join("a/b")];
+        undo_applied(
+            &tree,
+            &[("a/b/c".to_string(), None)],
+            &[("a".to_string(), b"blocking\n".to_vec())],
+            &[],
+            &created_dirs,
+        )
+        .unwrap();
+        assert_eq!(area.read("tree/a"), b"blocking\n");
     }
 
     #[test]
