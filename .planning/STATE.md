@@ -628,3 +628,36 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
   0 failed (up from 6: the two new proved tests).
 - Phase 16 remaining: 16-06 only (evidence write-back and
   the downstream freeze; it is also Gate B for 17-06).
+
+
+### W11 — Phase 12 landed (2026-12-31)
+
+- Phase 12 (Snapshot and rollback) is complete: 12-01 the plan
+  (PR #46), 12-02 the proved snapshot core (PR #53), 12-03 the
+  snapshot tool (PR #54, merged at `ac6792683`; the landing basis,
+  the findings dispositions and the scores as achieved — reviewer
+  3/5 in the settled cycle, driver 0/5 on the raw ledger — are
+  recorded on the PR), and 12-04 the CI leg and this write-back.
+- The phase criterion is evidenced by the `snapshot-structural`
+  leg of the Yakuza CI gate (`toolchain/test-snapshot.sh` against
+  the built `snapshot_tool` and `ledger_verify`): capture, mutation
+  (modified / deleted / added), rollback to a byte-identical tree
+  by digest list, the segment replaying through `ledger_verify` to
+  a checkpoint one record longer whose last record carries method
+  `0x1201` and verdict 1 (twice — a second rollback records again),
+  and the plan section 4 script-level refusals: stale and wrong
+  checkpoints, an honestly extended ledger, a segment that does
+  not reach the checkpoint (tree and segment both untouched), a
+  flipped mirror byte, flipped / truncated / trailing-garbage
+  manifest bytes, a symlink in the tree, a symlinked mirror entry,
+  and the empty tree (capture itself refuses — a zero-entry
+  manifest never holds — and a rollback aimed at the never-created
+  store removes nothing). The core-level
+  refusal (duplicate or unsorted `decide` entries) is unit-tested
+  in 12-02/12-03.
+- Known residue, recorded not hidden: review rounds pushed after
+  the green head of PR #54 were left as outstanding-findings
+  fix-ups for the originating lane (named in the PR's recorded
+  basis), and the `Shellcheck required` failure on main's
+  `toolchain/test-e2e-structural.sh` (SC2034, from PR #55) is a
+  main-side fix owed by its owning lane, not Phase 12.
