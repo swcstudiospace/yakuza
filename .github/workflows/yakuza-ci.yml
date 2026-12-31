@@ -168,6 +168,40 @@ jobs:
           chmod +x "$RUNNER_TEMP/shimd/containerd-shim-kata-v2"
           src/yakuza/toolchain/test-shim.sh "$RUNNER_TEMP/shimd/containerd-shim-kata-v2"
 
+  # Phase 17 (unit 17-05): the structural registration check of the
+  # plan's section 6 — the built shim registered in a throwaway
+  # containerd and Docker configuration, the suite's dry-run reporting
+  # the registration as a real ok (never the SKIP the suite prints
+  # when a runtime is absent), and the harness's structural record.
+  # Structural evidence, never parity.
+  structural-e2e:
+    name: Structural end-to-end registration
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-shimd-x86_64
+          path: ${{ runner.temp }}/shimd
+      - name: Register the built shim in a throwaway configuration and run the checks
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/shimd/containerd-shim-kata-v2"
+          src/yakuza/toolchain/test-structural-e2e.sh "$RUNNER_TEMP/shimd/containerd-shim-kata-v2" "$RUNNER_TEMP/structural-e2e"
+          cat "$RUNNER_TEMP/structural-e2e/structural-record.md"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: yakuza-structural-e2e-x86_64
+          path: ${{ runner.temp }}/structural-e2e
+          if-no-files-found: error
+          retention-days: 7
+
   # Proves ledger segments with Expander and checks that changed ones are refused. Expander is
   # AGPL-3.0 and only ever run as a separate program: it is built here, on a GitHub-hosted runner,
   # from a pinned commit.
@@ -405,7 +439,7 @@ jobs:
   gate:
     name: Yakuza CI
     needs:
-      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural, shim-structural]
+      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural, shim-structural, structural-e2e]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -427,6 +461,7 @@ jobs:
           BASELINE: ${{ needs.baseline-dry-run.result }}
           PARITY: ${{ needs.harness-structural.result }}
           SHIM: ${{ needs.shim-structural.result }}
+          STRUCTURAL: ${{ needs.structural-e2e.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -448,6 +483,7 @@ jobs:
             [[ "$ICP" == success ]] || fail "The ICP anchor test did not pass: $ICP"
             [[ "$EVM" == success ]] || fail "The EXPchain witness test did not pass: $EVM"
             [[ "$SHIM" == success ]] || fail "The Phase 17 shim protocol fixtures did not pass: $SHIM"
+            [[ "$STRUCTURAL" == success ]] || fail "The Phase 17 structural registration check did not pass: $STRUCTURAL"
             exit 0
           fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.
