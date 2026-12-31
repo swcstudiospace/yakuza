@@ -151,9 +151,10 @@ fn sched_core_config(text: &str) -> Option<bool> {
 }
 
 /// Whether the running kernel was built with core scheduling:
-/// `Some(true)`/`Some(false)` only from a kernel-config source
-/// (/proc/config, /boot/config-<release>, or the decompressed
-/// /proc/config.gz), `None` when no source states it. This is the
+/// `Some(true)`/`Some(false)` only from a plain-text kernel-config
+/// source (/proc/config or /boot/config-<release>; /proc/config.gz
+/// is not read — see the note in the function body), `None` when
+/// no source states it. This is the
 /// independent evidence F-30 needs: an EINVAL from a PR_SCHED_CORE
 /// probe alone cannot by itself prove a kernel built with
 /// CONFIG_SCHED_CORE is at fault, because a shim argument bug
@@ -294,19 +295,23 @@ fn stat_group_session(text: &str) -> Option<(u64, u64)> {
 
 /// Member probe for scopes 2/3, spawned by the setsid leader
 /// below: this process inherits the leader's session/group, so
-/// its pgid/sid is the leader's pid, not its own (verified from
-/// /proc/self/stat, fail-closed). The leader holds a different
-/// TGID cookie (arg), so a shim resolving pid 0 via
-/// getpgrp()/getsid(0) or naming the caller's group/session
-/// would read the leader's cookie (get-before non-zero, create
-/// EBUSY) instead of acting on this caller as pid 0 must.
-fn sched_core_fresh_member_probe(scope_text: &str, cookie_text: &str) -> i32 {
+/// its pgid/sid is the leader pid (arg, verified from
+/// /proc/self/stat, fail-closed) and its own pid/tgid differ
+/// from that leader. The leader must hold NO cookie yet — the
+/// PGID/SID cookie is the group/session leader task's cookie,
+/// so a leader TGID cookie would make this member's
+/// get(scope)-before non-zero and create(scope) EBUSY even for
+/// a correct pid-0 shim. Witness checks: get(scope) after must
+/// be non-zero while get(1) (this member's own TGID) must stay
+/// zero, which fails if create/get were hardcoded to scope 1
+/// (cookie would land on, and read back from, this member).
+fn sched_core_fresh_member_probe(scope_text: &str, leader_text: &str) -> i32 {
     let scope: u32 = match scope_text {
         "2" => 2,
         "3" => 3,
         _ => return 1,
     };
-    let leader_cookie = match parse_decimal_u64(cookie_text) {
+    let leader_pid = match parse_decimal_u64(leader_text) {
         Some(value) if value != 0 => value,
         _ => return 1,
     };
@@ -319,17 +324,20 @@ fn sched_core_fresh_member_probe(scope_text: &str, cookie_text: &str) -> i32 {
         None => return 1,
     };
     let pid = process::id() as u64;
-    if scope == 2 && (pgrp == 0 || pgrp == pid) {
+    if pid == leader_pid || pgrp == pid || session == pid {
         return 1;
     }
-    if scope == 3 && (session == 0 || session == pid) {
+    if scope == 2 && pgrp != leader_pid {
+        return 1;
+    }
+    if scope == 3 && session != leader_pid {
         return 1;
     }
     let mut before: Vec<u8> = vec![0; 16];
     if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before)) {
         return 1;
     }
-    if (0..8).any(|i| before[i] != 0) || cookie_u64(&before) == leader_cookie {
+    if cookie_u64(&before) != 0 {
         return 1;
     }
     if !matches!(
@@ -339,9 +347,11 @@ fn sched_core_fresh_member_probe(scope_text: &str, cookie_text: &str) -> i32 {
         return 1;
     }
     let mut after: Vec<u8> = vec![0; 16];
+    let mut own_tgid: Vec<u8> = vec![0; 16];
     if is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut after))
-        && (0..8).any(|i| after[i] != 0)
-        && cookie_u64(&after) != leader_cookie
+        && cookie_u64(&after) != 0
+        && is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut own_tgid))
+        && cookie_u64(&own_tgid) == 0
     {
         0
     } else {
@@ -351,22 +361,40 @@ fn sched_core_fresh_member_probe(scope_text: &str, cookie_text: &str) -> i32 {
 
 fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
     if scope == 0 {
-        let mut before: Vec<u8> = vec![0; 16];
-        if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before)) {
-            return 1;
-        }
-        if (0..8).any(|i| before[i] != 0) {
-            return 1;
-        }
-        if !matches!(
-            ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(scope)),
-            ffi::Errno::Success
-        ) {
-            return 1;
-        }
-        let mut after: Vec<u8> = vec![0; 16];
-        if is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut after))
-            && (0..8).any(|i| after[i] != 0)
+        // Witness-thread check: a non-leader thread creates at
+        // scope 0 (its own task), so its get(0) is non-zero and
+        // its get(1) (thread group) is zero, and this leader
+        // thread's get(0)/get(1) stay zero. In a single-threaded
+        // leader PID and TGID resolve to the same task and a
+        // scope-hardcoding shim would pass unchecked.
+        let creator = std::thread::spawn(move || {
+            let mut before: Vec<u8> = vec![0; 16];
+            if !is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut before))
+                || cookie_u64(&before) != 0
+            {
+                return false;
+            }
+            if !matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(0)),
+                ffi::Errno::Success
+            ) {
+                return false;
+            }
+            let mut own: Vec<u8> = vec![0; 16];
+            let mut tgid: Vec<u8> = vec![0; 16];
+            is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut own))
+                && cookie_u64(&own) != 0
+                && is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut tgid))
+                && cookie_u64(&tgid) == 0
+        });
+        let creator_ok = matches!(creator.join(), Ok(true));
+        let mut leader_pid: Vec<u8> = vec![0; 16];
+        let mut leader_tgid: Vec<u8> = vec![0; 16];
+        if creator_ok
+            && is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut leader_pid))
+            && cookie_u64(&leader_pid) == 0
+            && is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut leader_tgid))
+            && cookie_u64(&leader_tgid) == 0
         {
             0
         } else {
@@ -374,29 +402,33 @@ fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
         }
     } else {
         // Leader for the member probe: setsid makes this process
-        // session/group leader; it then holds a TGID cookie no
-        // member shares, and spawns the member probe above, whose
-        // pgid/sid (this pid) differs from its own pid. Probing
-        // pid 0 directly here as leader (pgid==sid==pid) could
-        // not distinguish pid-0 handling from explicit
-        // group/session resolution (F-68).
+        // session/group leader. It must hold NO cookie before
+        // the member runs (any cookie on this leader task is
+        // also the PGID/SID cookie the member resolves to), so
+        // it creates none. After the member exits 0, this
+        // leader is the witness: get(scope) must be non-zero,
+        // proving the cookie landed on the group/session
+        // leader task, not on the member's own TGID.
         if !is_success(ffi_shim::yakuza_ffi_setsid()) {
             return 1;
         }
-        if !is_success(ffi_shim::yakuza_ffi_sched_core_create(1)) {
-            return 1;
-        }
-        let mut leader: Vec<u8> = vec![0; 16];
-        if !is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut leader))
-            || cookie_u64(&leader) == 0
+        let mut before: Vec<u8> = vec![0; 16];
+        if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before))
+            || cookie_u64(&before) != 0
         {
             return 1;
         }
-        if sched_core_fresh_probe(
+        if !sched_core_fresh_probe(
             "--sched-core-fresh-scope-member",
             &format!("{}", scope),
-            &format!("{}", cookie_u64(&leader)),
+            &format!("{}", process::id()),
         ) {
+            return 1;
+        }
+        let mut witness: Vec<u8> = vec![0; 16];
+        if is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut witness))
+            && cookie_u64(&witness) != 0
+        {
             0
         } else {
             1
@@ -1281,7 +1313,7 @@ fn run() -> u32 {
             // arguments) on a kernel built with it also answers EINVAL.
             // Distinguish with independent evidence, not EINVAL
             // probes alone: only kernel_has_sched_core (/proc/config,
-            // /boot/config-<release>, /proc/config.gz) stating
+            // /boot/config-<release>) stating
             // CONFIG_SCHED_CORE is unset (Some(false)) SKIPs an
             // EINVAL create. With no such evidence EINVAL FAILs
             // regardless of get-probe results, so a create-only bug
@@ -1331,35 +1363,16 @@ fn run() -> u32 {
                 // treating it as unavailable would mask the bug as a
                 // SKIP. Only authoritative kernel-config evidence
                 // (Some(false): a source states CONFIG_SCHED_CORE is
-                // unset) SKIPs outright; Some(true) FAILs and never
-                // falls back to the all-EINVAL pattern below (a
-                // shared shim prctl-argument bug could produce it).
-                // With no evidence (None) only that pattern SKIPs --
-                // both get probes returning ENOSYS/EOPNOTSUPP/ENODEV
-                // must not mask a create-only EINVAL bug as SKIP. The
-                // probes above are diagnostic only (printed on
-                // failure).
-                // Full-family EINVAL is also kernel evidence: the
-                // no-CONFIG_SCHED_CORE kernel stub answers EINVAL to
-                // every PR_SCHED_CORE command, so create(1), get(1)
-                // and get(0) all EINVAL together (probes above). A
-                // shim argument bug in one operation leaves the
-                // others working (each op's shim-side EINVAL is only
-                // for unadmitted scopes, and cases 42-45 prove that
-                // path distinct), so the all-EINVAL pattern cannot
-                // be one op's bug masking itself.
-                let full_family_einval = matches!(
-                    ffi::decode_errno(probe_raw),
-                    ffi::Errno::Invalid
-                ) && matches!(
-                    ffi::decode_errno(probe0_raw),
-                    ffi::Errno::Invalid
-                );
-                let kernel_without = match kernel_has_sched_core() {
-                    Some(false) => true,
-                    Some(true) => false,
-                    None => full_family_einval,
-                };
+                // unset) SKIPs; Some(true) and None both FAIL. None
+                // must not fall back to the all-EINVAL pattern
+                // (create(1)/get(1)/get(0) all EINVAL): all three
+                // share the same PR_SCHED_CORE call shape in
+                // ffi_shim.c, so a shared shim prctl-argument bug
+                // produces exactly that pattern, and with no
+                // independent config evidence it cannot be told
+                // from the no-CONFIG_SCHED_CORE stub. The probes
+                // above are diagnostic only (printed on failure).
+                let kernel_without = matches!(kernel_has_sched_core(), Some(false));
                 if !creator_panicked && kernel_without {
                     cases.note(
                         "a created cookie reads back non-zero",
