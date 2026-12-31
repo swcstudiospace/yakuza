@@ -149,18 +149,30 @@ unsafe extern "C" {
         ensures { result < 4096 };
 
     /// Creates a core-scheduling cookie for the caller's `scope`
-    /// (16-09, inventory delta D3; the kernel's pid_type words:
-    /// 0 thread, 1 thread group, 2 process group, 3 session).
-    /// Scopes 0..3 are admitted; any scope >= 4 is EINVAL from the
-    /// shim before any syscall (4 is the kernel enum's PIDTYPE_MAX
-    /// sentinel, not a usable scope).
+    /// (16-09, inventory delta D3; the kernel's scope words:
+    /// 0 thread, 1 thread group, 2 process group — the
+    /// PR_SCHED_CORE_SCOPE_* set). Scopes 0..2 are admitted; any
+    /// other scope word is EINVAL from the shim before any
+    /// syscall. There is no session scope: the kernel answers
+    /// EINVAL to every PR_SCHED_CORE command whose type word
+    /// exceeds PIDTYPE_PGID, so a session word is not admitted
+    /// either. The kernel installs the one new cookie on every
+    /// task in the scope, replacing any cookie those tasks held.
     #[total]
     pub safe fn yakuza_ffi_sched_core_create(scope: u32) -> u32
         ensures { result < 4096 };
 
     /// Adopts the core-scheduling cookie of the process `pid` for
     /// the caller's `scope` (16-09; PR_SCHED_CORE_SHARE_FROM; the
-    /// same pinned scope subset as create).
+    /// same pinned scope subset as create). The kernel's
+    /// SHARE_FROM is defined only at thread scope and lands on
+    /// the calling task alone, whatever scope word it is handed
+    /// (any other word is EINVAL); the shim passes the thread
+    /// type always, and a group-wide adoption is each task's own
+    /// share_from. `scope` names the caller's scope context and
+    /// is admission-checked as for create. Sharing from a process
+    /// whose cookie the caller already holds succeeds and changes
+    /// nothing (this interface has no EBUSY).
     /// `pid` 0 denotes the calling process itself; a `pid` above
     /// 2147483647 (INT32_MAX) is EINVAL from the shim before any
     /// syscall, since the kernel pid_t is signed and such a u32
@@ -179,7 +191,13 @@ unsafe extern "C" {
     /// unspecified (the shim currently writes zero there; unused,
     /// retained for the 16-byte wire layout; callers must not
     /// rely on their contents) (a
-    /// zero cookie means none exists). `out_cookie` must have room
+    /// zero cookie means none exists). The kernel's GET is
+    /// defined only at thread scope: it returns the named task's
+    /// own cookie, and a group scope's create installs its cookie
+    /// on every task in the group, so the caller's task cookie is
+    /// the value for every admitted scope; the shim reads it with
+    /// the thread type always, as the consumer's own core_sched
+    /// code does. `out_cookie` must have room
     /// for at least 16 bytes; a larger buffer is accepted, its
     /// first 16 bytes are written and the rest are untouched.
     #[total]

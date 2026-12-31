@@ -129,8 +129,8 @@ only (§1.1), so:
 | Call | Class | Contract sketch |
 | --- | --- | --- |
 | `yakuza_ffi_sched_core_create` | FFI (16-09) | Creates a cookie for a scope word (0 thread, 1 thread group, 2 process group — the kernel's pid_type words); any other word is `EINVAL` before the syscall. A kernel without core scheduling answers a named error, decoded losslessly. |
-| `yakuza_ffi_sched_core_share_from` | FFI (16-09) | Adopts the cookie of the named process for the caller's scope. |
-| `yakuza_ffi_sched_core_get` | FFI (16-09) | Reads the caller's cookie into 16 opaque bytes; a short buffer is `EINVAL`; a zero cookie means none exists. |
+| `yakuza_ffi_sched_core_share_from` | FFI (16-09) | Adopts the cookie of the named process for the caller's scope. The kernel act is thread-typed and lands on the calling task alone (a group-wide adoption is each task's own share_from); there is no `EBUSY` in this interface — sharing from a process whose cookie the caller already holds succeeds and changes nothing. (Amended 2027-01-01, the sched_core red-on-main fix.) |
+| `yakuza_ffi_sched_core_get` | FFI (16-09) | Reads the caller's cookie into 16 opaque bytes; a short buffer is `EINVAL`; a zero cookie means none exists. The kernel read is thread-typed (the named task's own cookie), which is the value for every admitted scope because a group create installs its cookie on every task in the group. (Amended 2027-01-01, the sched_core red-on-main fix.) |
 
 ## 8. The layer's own call
 

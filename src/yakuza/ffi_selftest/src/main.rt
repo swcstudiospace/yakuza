@@ -682,23 +682,23 @@ fn cookie_u64(bytes: &[u8]) -> u64 {
     value
 }
 
-/// Fresh-process probe for `scope` (0, 2 or 3), run in a
+/// Fresh-process probe for `scope` (0 or 2), run in a
 /// re-execed child of this binary (see main). For the PGID (2)
-/// and SID (3) scopes the child first creates its own session
-/// (setsid: a new session and process group, both named by the
-/// child's pid), so create(scope) targets a group/session no
-/// other process — least of all the cookie-holding parent, whose
-/// group/session a shared-group create would hit (EBUSY, or
-/// retargeting the parent's cookie) — belongs to; a setsid
-/// failure fails closed. get(scope) must
-/// succeed with a zero cookie (a fresh process has none, and
-/// pid 0 resolves to the caller at every scope), create(scope)
-/// must SUCCEED — never merely EBUSY, which on this parent
-/// thread a pre-existing TGID cookie would answer regardless of
-/// the shim's scope mapping — and the following get(scope) must
-/// read back a non-zero cookie. A shim that refused the scope,
-/// hardcoded scope 1 in create or get, transposed the pid/type
-/// words, or resolved pid 0 to a named pid/PGID/SID fails here.
+/// scope the child first creates its own session (setsid: a new
+/// session and process group, both named by the child's pid), so
+/// create(scope) targets a process group no other process —
+/// least of all the cookie-holding parent, whose group a
+/// shared-group create would retarget — belongs to; a setsid
+/// failure fails closed. A re-execed child is NOT cookieless:
+/// the kernel inherits the cookie across fork and exec, so the
+/// child starts with whatever cookie the spawning task held and
+/// every assertion below is a change assertion, never a
+/// zero assertion — before is recorded, create(scope) must
+/// SUCCEED, and the following get must read back a non-zero
+/// cookie different from before (CREATE always installs a fresh
+/// unique cookie). A shim that refused the scope, hardcoded
+/// scope 1 in create, transposed the pid/type words, or resolved
+/// pid 0 to a named pid/PGID fails here.
 /// Returns the child's exit code: 0 is pass, anything else fail.
 /// (pgrp, session) from /proc/self/stat text: fields 5 and 6,
 /// counted after the parenthesised comm (which may contain
@@ -711,22 +711,23 @@ fn stat_group_session(text: &str) -> Option<(u64, u64)> {
     Some((parse_decimal_u64(fields.next()?)?, parse_decimal_u64(fields.next()?)?))
 }
 
-/// Member probe for scopes 2/3, spawned by the setsid leader
+/// Member probe for scope 2, spawned by the setsid leader
 /// below: this process inherits the leader's session/group, so
-/// its pgid/sid is the leader pid (arg, verified from
+/// its pgid is the leader pid (arg, verified from
 /// /proc/self/stat, fail-closed) and its own pid/tgid differ
-/// from that leader. The leader must hold NO cookie yet — the
-/// PGID/SID cookie is the group/session leader task's cookie,
-/// so a leader TGID cookie would make this member's
-/// get(scope)-before non-zero and create(scope) EBUSY even for
-/// a correct pid-0 shim. Witness checks: get(scope) after must
-/// be non-zero while get(1) (this member's own TGID) must stay
-/// zero, which fails if create/get were hardcoded to scope 1
-/// (cookie would land on, and read back from, this member).
+/// from that leader. Cookies are per-task values and are
+/// inherited across fork/exec, so this member starts with
+/// whatever cookie the leader held; it records that value,
+/// creates at process-group scope and must read back a fresh
+/// non-zero cookie: CREATE installs the one new cookie on every
+/// task in the group, this member's task included. The leader's
+/// own witness (in sched_core_fresh_scope_probe) completes the
+/// proof — its cookie must change too, which a create
+/// misdispatched to this member's thread or thread group would
+/// leave untouched.
 fn sched_core_fresh_member_probe(scope_text: &str, leader_text: &str) -> i32 {
     let scope: u32 = match scope_text {
         "2" => 2,
-        "3" => 3,
         _ => return 1,
     };
     let leader_pid = match parse_decimal_u64(leader_text) {
@@ -745,17 +746,11 @@ fn sched_core_fresh_member_probe(scope_text: &str, leader_text: &str) -> i32 {
     if pid == leader_pid || pgrp == pid || session == pid {
         return 1;
     }
-    if scope == 2 && pgrp != leader_pid {
-        return 1;
-    }
-    if scope == 3 && session != leader_pid {
+    if pgrp != leader_pid {
         return 1;
     }
     let mut before: Vec<u8> = vec![0; 16];
     if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before)) {
-        return 1;
-    }
-    if cookie_u64(&before) != 0 {
         return 1;
     }
     if !matches!(
@@ -765,11 +760,9 @@ fn sched_core_fresh_member_probe(scope_text: &str, leader_text: &str) -> i32 {
         return 1;
     }
     let mut after: Vec<u8> = vec![0; 16];
-    let mut own_tgid: Vec<u8> = vec![0; 16];
     if is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut after))
         && cookie_u64(&after) != 0
-        && is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut own_tgid))
-        && cookie_u64(&own_tgid) == 0
+        && cookie_u64(&after) != cookie_u64(&before)
     {
         0
     } else {
@@ -780,17 +773,25 @@ fn sched_core_fresh_member_probe(scope_text: &str, leader_text: &str) -> i32 {
 fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
     if scope == 0 {
         // Witness-thread check: a non-leader thread creates at
-        // scope 0 (its own task), so its get(0) is non-zero and
-        // its get(1) (thread group) is zero, and this leader
-        // thread's get(0)/get(1) stay zero. In a single-threaded
-        // leader PID and TGID resolve to the same task and a
-        // scope-hardcoding shim would pass unchecked. The
-        // creator verifies, fail-closed, that it really is a
-        // distinct task (its TID from /proc/thread-self/stat
-        // differs from the process TGID) before any cookie
-        // assertion relies on that distinction; std::thread
-        // spawns an OS thread, and an Err join (panic/spawn
-        // failure) fails below.
+        // scope 0 (its own task), so its cookie changes to a
+        // fresh non-zero value while this leader thread's cookie
+        // is untouched (still the inherited value recorded
+        // below). GET reads the caller's own task cookie, so the
+        // leader/creator pair is what distinguishes a thread
+        // scope create from a group one: a scope-1-misdispatched
+        // create would change the leader's cookie too. In a
+        // single-threaded leader PID and TGID resolve to the
+        // same task and a scope-hardcoding shim would pass
+        // unchecked. The creator verifies, fail-closed, that it
+        // really is a distinct task (its TID from
+        // /proc/thread-self/stat differs from the process TGID)
+        // before any cookie assertion relies on that
+        // distinction; std::thread spawns an OS thread, and an
+        // Err join (panic/spawn failure) fails below.
+        let mut leader_before: Vec<u8> = vec![0; 16];
+        if !is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut leader_before)) {
+            return 1;
+        }
         let creator = std::thread::spawn(move || {
             let (self_stat, _, _) =
                 match read_regular_text(std::path::Path::new("/proc/thread-self/stat")) {
@@ -802,9 +803,7 @@ fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
                 _ => return false,
             };
             let mut before: Vec<u8> = vec![0; 16];
-            if !is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut before))
-                || cookie_u64(&before) != 0
-            {
+            if !is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut before)) {
                 return false;
             }
             if !matches!(
@@ -814,20 +813,15 @@ fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
                 return false;
             }
             let mut own: Vec<u8> = vec![0; 16];
-            let mut tgid: Vec<u8> = vec![0; 16];
             is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut own))
                 && cookie_u64(&own) != 0
-                && is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut tgid))
-                && cookie_u64(&tgid) == 0
+                && cookie_u64(&own) != cookie_u64(&before)
         });
         let creator_ok = matches!(creator.join(), Ok(true));
-        let mut leader_pid: Vec<u8> = vec![0; 16];
-        let mut leader_tgid: Vec<u8> = vec![0; 16];
+        let mut leader_after: Vec<u8> = vec![0; 16];
         if creator_ok
-            && is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut leader_pid))
-            && cookie_u64(&leader_pid) == 0
-            && is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut leader_tgid))
-            && cookie_u64(&leader_tgid) == 0
+            && is_success(ffi_shim::yakuza_ffi_sched_core_get(0, &mut leader_after))
+            && cookie_u64(&leader_after) == cookie_u64(&leader_before)
         {
             0
         } else {
@@ -835,20 +829,17 @@ fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
         }
     } else {
         // Leader for the member probe: setsid makes this process
-        // session/group leader. It must hold NO cookie before
-        // the member runs (any cookie on this leader task is
-        // also the PGID/SID cookie the member resolves to), so
-        // it creates none. After the member exits 0, this
-        // leader is the witness: get(scope) must be non-zero,
-        // proving the cookie landed on the group/session
-        // leader task, not on the member's own TGID.
+        // session/group leader, and it creates no cookie itself.
+        // It records the cookie it inherited; after the member
+        // exits 0, this leader is the witness: its cookie must
+        // have changed to the member's fresh one, proving the
+        // group create landed on the leader task too, not only
+        // on the member's own thread or thread group.
         if !is_success(ffi_shim::yakuza_ffi_setsid()) {
             return 1;
         }
         let mut before: Vec<u8> = vec![0; 16];
-        if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before))
-            || cookie_u64(&before) != 0
-        {
+        if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before)) {
             return 1;
         }
         if !sched_core_fresh_probe(
@@ -861,6 +852,7 @@ fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
         let mut witness: Vec<u8> = vec![0; 16];
         if is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut witness))
             && cookie_u64(&witness) != 0
+            && cookie_u64(&witness) != cookie_u64(&before)
         {
             0
         } else {
@@ -870,13 +862,16 @@ fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
 }
 
 /// Fresh-process probe for share_from success, run in a
-/// re-execed child: get(1) must read zero (no cookie yet),
-/// share_from(`pid`, 1) must SUCCEED, and get(1) must then read
-/// back exactly the source process's cookie (`expected`). A
-/// shim that always answers EBUSY/EINVAL for a valid scope, or
-/// that breaks the PR_SCHED_CORE_SHARE_FROM path, fails here
-/// even though every failure-path case passes. Returns the
-/// child's exit code: 0 is pass, anything else fail.
+/// re-execed child. The child starts with whatever cookie the
+/// spawning task held (cookies are inherited across fork and
+/// exec), so it first creates a cookie of its own — fresh,
+/// non-zero and different from the source's — and only then
+/// must share_from(`pid`, 1) SUCCEED and get(1) read back
+/// exactly the source process's cookie (`expected`). A shim
+/// that always answers EINVAL for a valid scope, or that breaks
+/// the PR_SCHED_CORE_SHARE_FROM path, fails here even though
+/// every failure-path case passes. Returns the child's exit
+/// code: 0 is pass, anything else fail.
 fn sched_core_fresh_share_probe(pid_text: &str, cookie_text: &str) -> i32 {
     let pid = match parse_decimal_u64(pid_text) {
         Some(value) if value <= 2147483647 => value as u32,
@@ -886,11 +881,17 @@ fn sched_core_fresh_share_probe(pid_text: &str, cookie_text: &str) -> i32 {
         Some(value) if value != 0 => value,
         _ => return 1,
     };
-    let mut before: Vec<u8> = vec![0; 16];
-    if !is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut before)) {
+    if !matches!(
+        ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(1)),
+        ffi::Errno::Success
+    ) {
         return 1;
     }
-    if (0..8).any(|i| before[i] != 0) {
+    let mut own: Vec<u8> = vec![0; 16];
+    if !is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut own))
+        || cookie_u64(&own) == 0
+        || cookie_u64(&own) == expected
+    {
         return 1;
     }
     if !matches!(
@@ -1598,6 +1599,33 @@ fn run() -> u32 {
                 ffi::Errno::Invalid
             ),
         );
+        // The session word (3) is not an unadmitted word by
+        // accident: the kernel has no session scope at all (every
+        // PR_SCHED_CORE command answers EINVAL to a type word
+        // above PIDTYPE_PGID), so the shim refuses it before any
+        // syscall like any other unadmitted word, on all three
+        // operations.
+        cases.check(
+            "sched_core create with the session scope is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(3)),
+                ffi::Errno::Invalid
+            ),
+        );
+        cases.check(
+            "sched_core share_from with the session scope is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(1, 3)),
+                ffi::Errno::Invalid
+            ),
+        );
+        cases.check(
+            "sched_core get with the session scope is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_get(3, &mut valid)),
+                ffi::Errno::Invalid
+            ),
+        );
         // Fail-closed probe dispatch: an unknown fresh-scope argv
         // must exit non-zero (never silently probe scope 1), and an
         // oversized fresh-share pid must exit non-zero (never wrap
@@ -1696,14 +1724,16 @@ fn run() -> u32 {
         // dispatch is actually distinguished: main is the thread-
         // group leader, the creator is not. If create(1) were
         // (mis)dispatched as PIDTYPE_PID, the cookie would land on
-        // the creator thread alone and the leader's get(1) below
-        // would read zero; if get(1) were misdispatched as
-        // PIDTYPE_PID, the creator's own get(1) would read zero
-        // while the leader's TGID get(1) reads the cookie. The
-        // Success arm asserts both threads read the same non-zero
-        // u64 cookie, which fails under either misdispatch. Join
-        // synchronises creator and leader; no parked socket pair is
-        // needed. A panicked creator joins as Err and FAILs below.
+        // the creator thread alone and the leader's read below
+        // would read the leader task's own (unset) cookie, not
+        // the created one; GET reads the caller's own task cookie
+        // (the kernel defines GET only at thread scope), so both
+        // threads read the same non-zero u64 cookie exactly when
+        // the group create installed it on every task in the
+        // group. The Success arm asserts that equality, which
+        // fails under a misdispatched create. Join synchronises
+        // creator and leader; no parked socket pair is needed. A
+        // panicked creator joins as Err and FAILs below.
         let creator = std::thread::spawn(move || {
             let create_raw = ffi_shim::yakuza_ffi_sched_core_create(1);
             let mut creator_cookie: Vec<u8> = vec![0; 16];
@@ -1727,14 +1757,20 @@ fn run() -> u32 {
                 let raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut cookie);
                 // Not-applied signature: on a kernel where core
                 // scheduling is compiled in but not enabled (no SMT
-                // topology, sched_core_enabled() false), CREATE
-                // returns success as a no-op while GET answers
-                // EINVAL (raw 22, observed on the GitHub runner
-                // 2026-12-31) and no cookie ever materialises. A
-                // success-with-zero-cookie read-back is the same
-                // fact in the other shape. Either shape SKIPs the
-                // seven cases below; a kernel that applies a cookie
-                // runs every assertion for real.
+                // topology, sched_smt_active() false), CREATE fails
+                // with ENODEV and no cookie ever materialises. The
+                // success-with-zero-cookie read-back below is kept
+                // as a defensive second shape (a kernel answering
+                // success while applying nothing); it SKIPs the
+                // cases below only with the same independent
+                // not-applied evidence. A kernel that applies a
+                // cookie runs every assertion for real. (The
+                // original 2026-12-31 reading of the runner
+                // failure — CREATE a successful no-op while GET
+                // answers EINVAL — was a misdiagnosis: the GET
+                // EINVAL was the shim's own scope-as-type
+                // forwarding, since corrected; CREATE succeeds
+                // only where a cookie is really installed.)
                 let no_cookie_shape = (is_success(raw) && (0..8).all(|i| cookie[i] == 0))
                     || matches!(ffi::decode_errno(raw), ffi::Errno::Invalid);
                 // SKIP only with independent not-applied evidence
@@ -1777,8 +1813,8 @@ fn run() -> u32 {
                 // reads back non-zero in its first 8 bytes (the
                 // kernel's current single-u64 cookie) and the
                 // non-leader creator read the same first 8 bytes at
-                // scope 1 (see above for why this distinguishes TGID
-                // from PID dispatch). Bytes 8..16 are never asserted:
+                // scope 1 (the group create installed the one cookie
+                // on both tasks; see above). Bytes 8..16 are never asserted:
                 // their contents are not part of the wire contract
                 // (lib.rt: callers must not rely on them), so neither
                 // the shim's current zero padding nor a future full
@@ -1821,23 +1857,31 @@ fn run() -> u32 {
                     is_success(raw_wide)
                         && (0..8).all(|i| wide[i] == cookie[i])
                         && (16..32).all(|i| wide[i] == 0xA5), no_cookie);
-                // SHARE_FROM only succeeds when the caller has no
-                // cookie yet; this group already created one above,
-                // so sched_core_set_own_cookie returns EBUSY even
-                // when the source is this same group.
+                // There is no EBUSY in this interface: sharing
+                // from a process whose cookie the caller already
+                // holds succeeds and changes nothing, so sharing
+                // from this same process (whose cookie this group
+                // created above) must SUCCEED and leave the
+                // caller's cookie exactly the created one.
                 cases.check_unless_skip(
-                    "share_from the caller's own process with an active cookie is EBUSY",
+                    "share_from the caller's own process with an active cookie succeeds and keeps it",
                     matches!(
                         ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(process::id(), 1)),
-                        ffi::Errno::Busy
-                    ), no_cookie);
-                // share_from SUCCESS needs a caller with no
-                // cookie yet, which this process no longer is:
-                // a fresh re-execed child (zero cookie) adopts
-                // this process's cookie and must read back
-                // exactly it (see sched_core_fresh_share_probe).
-                // Run it before the PGID/SID probes below, whose
-                // group/session-wide creates would retarget this
+                        ffi::Errno::Success
+                    ) && {
+                        let mut after_share: Vec<u8> = vec![0; 16];
+                        is_success(ffi_shim::yakuza_ffi_sched_core_get(1, &mut after_share))
+                            && cookie_u64(&after_share) == cookie_u64(&cookie)
+                    }, no_cookie);
+                // share_from SUCCESS from a different process is
+                // verified in a fresh re-execed child, which
+                // first gives itself a cookie of its own (it
+                // inherits this process's cookie across exec, so
+                // it is never cookieless) and must then read back
+                // exactly this process's cookie after adopting it
+                // (see sched_core_fresh_share_probe). Run it
+                // before the scope probes below, whose
+                // group-wide creates would retarget this
                 // process's cookie.
                 cases.check_unless_skip(
                     "sched_core share_from into a fresh process adopts the source cookie",
@@ -1846,23 +1890,23 @@ fn run() -> u32 {
                         &format!("{}", process::id()),
                         &format!("{}", cookie_u64(&cookie)),
                     ), no_cookie);
-                // Scopes 0, 2 (PGID) and 3 (SID) likewise run in
-                // a fresh process per scope with no cookie: on
-                // this thread create would only answer EBUSY
-                // (the TGID cookie above) and get would read that
-                // pre-existing cookie regardless of the shim's
-                // scope mapping, so a successful create at each
-                // scope is verified in the child instead (see
-                // sched_core_fresh_scope_probe).
+                // Scopes 0 and 2 (PGID) likewise run in a fresh
+                // process per scope: on this thread a create at
+                // either scope would replace the TGID cookie the
+                // assertions above rely on, and the probes'
+                // change-based witnesses need a process whose
+                // inherited cookie they control, so a successful
+                // create at each scope is verified in the child
+                // instead (see sched_core_fresh_scope_probe).
+                // There is no scope-3 case: the kernel has no
+                // session scope (the unadmitted-scope block above
+                // pins its EINVAL).
                 cases.check_unless_skip(
                     "sched_core create/get at scope 0 via pid 0 acts on the caller",
                     sched_core_fresh_probe("--sched-core-fresh-scope", "0", ""), no_cookie);
                 cases.check_unless_skip(
                     "sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller",
                     sched_core_fresh_probe("--sched-core-fresh-scope", "2", ""), no_cookie);
-                cases.check_unless_skip(
-                    "sched_core create/get at scope 3 (SID) via pid 0 acts on the caller",
-                    sched_core_fresh_probe("--sched-core-fresh-scope", "3", ""), no_cookie);
             }
             // ENOSYS/EOPNOTSUPP/ENODEV mean "no core scheduling here"
             // (a kernel built without CONFIG_SCHED_CORE answers
@@ -1887,11 +1931,10 @@ fn run() -> u32 {
                 if creator_panicked {
                     cases.check("a created cookie reads back non-zero", false);
                     cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
-                    cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                    cases.check("share_from the caller's own process with an active cookie succeeds and keeps it", false);
                     cases.check("sched_core share_from into a fresh process adopts the source cookie", false);
                     cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
                     cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
-                    cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
                 } else {
                     cases.note(
                         "a created cookie reads back non-zero",
@@ -1902,13 +1945,12 @@ fn run() -> u32 {
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
                     cases.note(
-                        "share_from the caller's own process with an active cookie is EBUSY",
+                        "share_from the caller's own process with an active cookie succeeds and keeps it",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
                     cases.note("sched_core share_from into a fresh process adopts the source cookie", "the runner's kernel refuses core scheduling, decoded losslessly");
                     cases.note("sched_core create/get at scope 0 via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
                     cases.note("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
-                    cases.note("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
                 }
             }
             ffi::Errno::Invalid => {
@@ -1941,13 +1983,12 @@ fn run() -> u32 {
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
                     cases.note(
-                        "share_from the caller's own process with an active cookie is EBUSY",
+                        "share_from the caller's own process with an active cookie succeeds and keeps it",
                         "the runner's kernel refuses core scheduling, decoded losslessly",
                     );
                     cases.note("sched_core share_from into a fresh process adopts the source cookie", "the runner's kernel refuses core scheduling, decoded losslessly");
                     cases.note("sched_core create/get at scope 0 via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
                     cases.note("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
-                    cases.note("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", "the runner's kernel refuses core scheduling, decoded losslessly");
                 } else {
                     println!(
                         "# sched_core create returned EINVAL but get(1)/get(0) probes returned raw errnos {} {}",
@@ -1955,22 +1996,20 @@ fn run() -> u32 {
                     );
                     cases.check("a created cookie reads back non-zero", false);
                     cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
-                    cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                    cases.check("share_from the caller's own process with an active cookie succeeds and keeps it", false);
                     cases.check("sched_core share_from into a fresh process adopts the source cookie", false);
                     cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
                     cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
-                    cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
                 }
             }
             _other => {
                 println!("# sched_core create returned raw errno {}", raw);
                 cases.check("a created cookie reads back non-zero", false);
                 cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
-                cases.check("share_from the caller's own process with an active cookie is EBUSY", false);
+                cases.check("share_from the caller's own process with an active cookie succeeds and keeps it", false);
                 cases.check("sched_core share_from into a fresh process adopts the source cookie", false);
                 cases.check("sched_core create/get at scope 0 via pid 0 acts on the caller", false);
                 cases.check("sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller", false);
-                cases.check("sched_core create/get at scope 3 (SID) via pid 0 acts on the caller", false);
             }
         }
     }
@@ -2236,7 +2275,10 @@ fn main() {
     // Fresh-process sched_core probes: sched_core_fresh_probe
     // re-execs this binary with a probe argv; run the probe and
     // exit with its verdict instead of the case list. A probe
-    // child inherits no cookie from the parent that created one.
+    // child DOES inherit the spawning task's cookie (cookies are
+    // inherited across fork and exec); the probes are written
+    // against that model (change assertions, never zero
+    // assertions).
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() >= 2 && argv[1] == "--sched-core-fresh-scope" && argv.len() < 3 {
         process::exit(1);
@@ -2251,7 +2293,6 @@ fn main() {
         let scope: u32 = match argv[2].as_str() {
             "0" => 0,
             "2" => 2,
-            "3" => 3,
             _ => process::exit(1),
         };
         process::exit(sched_core_fresh_scope_probe(scope));
