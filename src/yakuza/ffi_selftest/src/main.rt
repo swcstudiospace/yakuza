@@ -2016,7 +2016,7 @@ fn run() -> u32 {
                     // close instead of probing a still-open descriptor
                     // as a second close, or leaking it if that failed.
                     let _ = ffi_shim::yakuza_ffi_close(pidfd);
-                    cases.check("ownership: a second close is EBADF, not a trap", false);
+                    cases.note("ownership: a second close is EBADF, not a trap", "skipped: first close failed (recorded above), no second-close probe made");
                 }
             }
         }
@@ -2089,6 +2089,9 @@ fn run() -> u32 {
             }
         }
         let mut addr: usize = 0;
+        // Shim contract (ffi_shim.c `yakuza_ffi_mmap_anon`): len is
+        // passed straight to mmap(2) with no shim-side validation, so
+        // EINVAL for len 0 is the kernel's, returned via current_errno().
         cases.check(
             "mmap of length zero is EINVAL",
             matches!(
@@ -2169,6 +2172,10 @@ fn run() -> u32 {
             }
         }
         let mut count: u32 = 0;
+        // Shim contract (ffi_shim.c `yakuza_ffi_send_fds`): only the
+        // descriptor count is validated shim-side (EINVAL outside
+        // 1..=253); the sock fd is not checked, so sendmsg on -1 fails
+        // in the kernel with EBADF, returned via current_errno().
         cases.check(
             "send_fds through a descriptor that is not a socket is a named error",
             matches!(
@@ -2178,6 +2185,8 @@ fn run() -> u32 {
         );
         // Valid socket fd, so only the zero-length buffer can trigger
         // EINVAL (an invalid fd would make EBADF vs EINVAL order-dependent).
+        // Shim contract (ffi_shim.c `yakuza_ffi_recv_fds`): out_len == 0
+        // is rejected shim-side with as_errno(EINVAL) before recvmsg.
         match UnixStream::pair() {
             Ok((sock_a, _sock_b)) => {
                 let mut none: Vec<i32> = vec![];
@@ -2204,7 +2213,10 @@ fn run() -> u32 {
         // An unnamed errno survives by number: KVM_GET_API_VERSION on
         // a plain file is ENOTTY (25), which the §2.2 table does not
         // name, so it must arrive as Unknown(25) — lossless, not
-        // collapsed to a generic failure.
+        // collapsed to a generic failure. Shim contract (ffi_shim.c
+        // `yakuza_ffi_kvm_api_version`): the fd is passed straight to
+        // ioctl(KVM_GET_API_VERSION) with no shim-side validation, so
+        // ENOTTY is the kernel's, returned via current_errno().
         let file = fs::File::open("/dev/null").expect("the null device opens");
         let mut version: u32 = 0;
         match ffi::decode_errno(ffi_shim::yakuza_ffi_kvm_api_version(file.as_raw_fd(), &mut version)) {

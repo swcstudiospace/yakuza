@@ -371,11 +371,10 @@ fn confinement_and_spawn_forms_are_checked() {
 
 #[test]
 fn errno_table_is_complete_and_lossless() {
-    // Every named *error* case of the §2.2 table, by its raw value
-    // (16-03: each named error the layer can produce is decoded by
-    // name). Raw 0/`Success` is the success sentinel, not an error
-    // case, so it is not part of this completeness claim; it is
-    // covered separately by `errno_decoding_is_lossless` above.
+    // Every named case of the §2.2 table, by its raw value (16-03:
+    // each named case the layer can produce is decoded by name,
+    // including raw 0/`Success`).
+    assert!(matches!(decode_errno(0), Errno::Success));
     assert!(matches!(decode_errno(2), Errno::NoEntry));
     assert!(matches!(decode_errno(3), Errno::NoProcess));
     assert!(matches!(decode_errno(4), Errno::Interrupted));
