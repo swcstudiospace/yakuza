@@ -547,24 +547,24 @@ uint32_t yakuza_ffi_netns_persist(const uint8_t *source, size_t source_len,
 // so a sandbox's threads are never scheduled onto a core beside
 // another tenant's. The pinned native prctl subset covers name,
 // dumpable and no-new-privs only, so PR_SCHED_CORE crosses here as
-// three named operations. The scope word is the kernel's pid_type:
-// 0 thread, 1 thread group, 2 process group; any other word is
-// refused by the shim before the syscall. This is a pinned subset,
-// not the kernel's full enum: the kernel's pid_type runs to
-// PIDTYPE_MAX (4), whose value 3 is the enum's end sentinel rather
-// than a usable scope, and the kernel currently returns EINVAL for
-// scope 3 anyway, so refusing scope >= 3 here matches today's
-// kernel. If a future kernel admits scope 3 (or adds scopes), this
-// shim will keep refusing them until the limit and the proved
-// side's scope words are widened together.
-#define SCHED_CORE_SCOPE_LIMIT 3u
+// three named operations. The scope word is the kernel's pid_type
+// (include/linux/pid.h): 0 PIDTYPE_PID (thread), 1 PIDTYPE_TGID
+// (thread group), 2 PIDTYPE_PGID (process group), 3 PIDTYPE_SID
+// (session); 4 is the PIDTYPE_MAX end sentinel, not a usable scope.
+// Scopes 0..3 are admitted, any word >= 4 is refused by the shim
+// before the syscall. CREATE takes the scope as the pid_type
+// argument immediately after PR_SCHED_CORE_CREATE
+// (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, scope, 0, 0)), ahead
+// of the unused pid slot; GET and SHARE_FROM below use the
+// (command, pid, type, ...) layout of their own commands.
+#define SCHED_CORE_SCOPE_LIMIT 4u
 
 uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
   }
-  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0,
-            (unsigned long)scope, 0) != 0) {
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, (unsigned long)scope,
+            0, 0) != 0) {
     return current_errno();
   }
   return 0;

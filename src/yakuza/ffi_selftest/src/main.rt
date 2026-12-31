@@ -479,13 +479,19 @@ fn run() -> u32 {
             // built without CONFIG_SCHED_CORE returns EINVAL for every
             // PR_SCHED_CORE command, but so does a genuine bug (e.g.
             // transposed prctl arguments) on a kernel built with it.
-            // Distinguish by probing get(1), which succeeds on a
-            // core-scheduling kernel even before any cookie exists:
-            // only SKIP when the probe is refused the same way, and
-            // FAIL when the probe succeeds but create did not. The
-            // unadmitted-scope EINVAL checks above are shim-side and
-            // unaffected. The checks below are registered as SKIP so
-            // the case count matches the Success arm.
+            // Distinguish by probing get(1) and get(0), which both
+            // succeed on a core-scheduling kernel even before any
+            // cookie exists: only SKIP when every probe is refused
+            // as unavailable (a kernel built without CONFIG_SCHED_CORE
+            // returns EINVAL for every PR_SCHED_CORE command, before
+            // any argument is read), and FAIL when any probe succeeds
+            // but create did not, or a probe fails any other way — a
+            // lone unrelated EINVAL on get(1) therefore cannot mask a
+            // create bug, because get(0) still proves the kernel has
+            // core scheduling. The unadmitted-scope EINVAL checks
+            // above are shim-side and unaffected. The checks below
+            // are registered as SKIP so the case count matches the
+            // Success arm.
             ffi::Errno::NoSys | ffi::Errno::NotSupported => {
                 cases.note(
                     "a created cookie reads back non-zero",
@@ -503,30 +509,38 @@ fn run() -> u32 {
             ffi::Errno::Invalid => {
                 let mut probe: Vec<u8> = vec![0; 16];
                 let probe_raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut probe);
-                match ffi::decode_errno(probe_raw) {
-                    ffi::Errno::NoSys | ffi::Errno::NotSupported | ffi::Errno::Invalid => {
-                        cases.note(
-                            "a created cookie reads back non-zero",
-                            "the runner's kernel refuses core scheduling, decoded losslessly",
-                        );
-                        cases.note(
-                            "sched_core get into a wider-than-16 buffer succeeds",
-                            "the runner's kernel refuses core scheduling, decoded losslessly",
-                        );
-                        cases.note(
-                            "share_from the caller's own process succeeds",
-                            "the runner's kernel refuses core scheduling, decoded losslessly",
-                        );
-                    }
-                    _other => {
-                        println!(
-                            "# sched_core create returned EINVAL but get(1) probe returned raw errno {}",
-                            probe_raw
-                        );
-                        cases.check("a created cookie reads back non-zero", false);
-                        cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
-                        cases.check("share_from the caller's own process succeeds", false);
-                    }
+                let mut probe0: Vec<u8> = vec![0; 16];
+                let probe0_raw = ffi_shim::yakuza_ffi_sched_core_get(0, &mut probe0);
+                let unavailable = |raw: u32| {
+                    matches!(
+                        ffi::decode_errno(raw),
+                        ffi::Errno::NoSys
+                            | ffi::Errno::NotSupported
+                            | ffi::Errno::Invalid
+                            | ffi::Errno::NoDevice
+                    )
+                };
+                if unavailable(probe_raw) && unavailable(probe0_raw) {
+                    cases.note(
+                        "a created cookie reads back non-zero",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                    cases.note(
+                        "sched_core get into a wider-than-16 buffer succeeds",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                    cases.note(
+                        "share_from the caller's own process succeeds",
+                        "the runner's kernel refuses core scheduling, decoded losslessly",
+                    );
+                } else {
+                    println!(
+                        "# sched_core create returned EINVAL but get(1)/get(0) probes returned raw errnos {} {}",
+                        probe_raw, probe0_raw
+                    );
+                    cases.check("a created cookie reads back non-zero", false);
+                    cases.check("sched_core get into a wider-than-16 buffer succeeds", false);
+                    cases.check("share_from the caller's own process succeeds", false);
                 }
             }
             _other => {
