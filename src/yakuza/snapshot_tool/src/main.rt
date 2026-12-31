@@ -57,11 +57,14 @@ const FILE_BOUND: u64 = 1 << 31;
 /// In tests the bound drops so the refusal can be exercised with small files.
 const TOTAL_BOUND: u64 = if cfg!(test) { 1024 } else { 1 << 28 };
 
-/// No walk may record more entries (files and directories alike) than a
-/// manifest of that many entries would fit under `TOTAL_BOUND`: entry
-/// count drives memory even for zero-byte files, and a captured manifest
-/// (`48 + n * ENTRY` bytes) must stay within the bound `load` applies
-/// when reading one back.
+/// No walk may record more files than a manifest of that many entries
+/// would fit under `TOTAL_BOUND`: file count drives memory even for
+/// zero-byte files, and a captured manifest (`48 + n * ENTRY` bytes)
+/// must stay within the bound `load` applies when reading one back.
+/// Directories are not counted: they add no manifest entry and no
+/// per-directory state survives a recursion level (`MAX_DEPTH` bounds
+/// the nesting), so counting them would refuse trees whose manifest
+/// fits the bound (F-97).
 const MAX_ENTRIES: u64 = (TOTAL_BOUND - snapshot::HEADER as u64) / snapshot::ENTRY as u64;
 
 /// No walk may descend below this depth, bounding recursion and path
@@ -989,10 +992,6 @@ fn walk(dir: &fs::File, real: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8
     let entries = fs::read_dir(proc_fd_path(dir)).map_err(io_fail)?;
     for entry in entries {
         let entry = entry.map_err(io_fail)?;
-        *count += 1;
-        if *count > MAX_ENTRIES {
-            return refused("the tree exceeds the entry-count bound".into());
-        }
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             return refused(format!("a name under {} is not UTF-8", real.display()));
@@ -1023,6 +1022,12 @@ fn walk(dir: &fs::File, real: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8
             }
             walk(&child, &real.join(name), &rel, out, total, count, depth + 1)?;
         } else if kind.is_file() {
+            // Only files count toward MAX_ENTRIES (F-97): directories
+            // add no manifest entry.
+            *count += 1;
+            if *count > MAX_ENTRIES {
+                return refused("the tree exceeds the entry-count bound".into());
+            }
             if metadata.len() > FILE_BOUND {
                 return refused(format!("{rel} exceeds the recorded-file size bound"));
             }
