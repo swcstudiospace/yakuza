@@ -4192,20 +4192,22 @@ mod tests {
     }
 
     #[test]
-    fn a_fifo_segment_is_refused_promptly() {
-        let area = Scratch::new("fifo-segment");
-        let fifo = area.0.join("segment");
-        // `mkfifo` may be absent, or the scratch dir read-only, in a
-        // sandboxed test harness: skip rather than panic (F-26).
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
-        if !made {
+    fn a_non_regular_segment_is_refused_promptly() {
+        // F-26/F-74's refusal, exercised with the non-regular file the
+        // Rattle std surface can name: spawning mkfifo is outside it
+        // (the bodies step refuses process::Command -- nothing named
+        // Command is in scope), so a FIFO cannot be planted from a
+        // test here. /dev/null stands in: preflight refuses it at the
+        // same metadata check that refuses a FIFO, before the
+        // O_NONBLOCK open that keeps a planted FIFO from blocking.
+        let null = Path::new("/dev/null");
+        if !null.exists() {
             return;
         }
-        assert!(matches!(preflight_segment(&fifo), Err(Fail::Refused(_))));
+        assert!(matches!(
+            preflight_segment(null),
+            Err(Fail::Refused(_))
+        ));
     }
 
     #[test]
