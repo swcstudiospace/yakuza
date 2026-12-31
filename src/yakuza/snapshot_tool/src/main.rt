@@ -758,8 +758,8 @@ fn prune_created_dirs(
         }
         let (parent_fd, name) = match pinned_parent(base, &rel_string) {
             Ok(v) => v,
-            Err(message) => {
-                failures.push(message);
+            Err(fail) => {
+                failures.push(fail_text(fail));
                 continue;
             }
         };
@@ -793,6 +793,20 @@ fn prune_created_dirs(
                                                 // a planted file after creation is a
                                                 // failure, not a silent success.
                                                 let name = entry.file_name();
+                                                // F-130: verify under the pinned
+                                                // child fd, not by name alone: a
+                                                // symlink swapped in at a restored
+                                                // file's name is string-equal to
+                                                // that file yet must be reported.
+                                                let pinned_bad = match fs::symlink_metadata(
+                                                    proc_fd_path(&child).join(&name),
+                                                ) {
+                                                    Ok(m) => {
+                                                        m.file_type().is_symlink()
+                                                            || (!m.is_file() && !m.is_dir())
+                                                    }
+                                                    Err(_) => true,
+                                                };
                                                 let candidates =
                                                     [resolved_dir.join(&name), dir.join(&name)];
                                                 let expected = candidates.iter().any(|cand| {
@@ -803,7 +817,7 @@ fn prune_created_dirs(
                                                             .chain(restored_files.iter())
                                                             .any(|r| r.starts_with(cand))
                                                 });
-                                                if !expected {
+                                                if pinned_bad || !expected {
                                                     bad_entry = true;
                                                 }
                                             }
@@ -854,18 +868,29 @@ fn proc_fd_path(file: &fs::File) -> PathBuf {
 }
 
 /// Opens the directory at `path` without following a link at it.
+/// F-129: ancestors are pinned too, not just the final component: the
+/// path is first resolved the way `check_disjoint` resolves it
+/// (`resolved_path`, through ancestor symlinks), then opened
+/// fd-by-fd from `/` with `O_NOFOLLOW` per component
+/// (`open_dir_pinned_absolute`), so the pinned inode is exactly the
+/// directory disjointness was checked against, and an ancestor
+/// symlink swapped in afterwards is refused rather than followed.
 fn open_root_dir(path: &Path) -> Run<fs::File> {
-    match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => Ok(file),
-        Err(error) if error.raw_os_error() == Some(20) || error.raw_os_error() == Some(40) => {
-            refused(format!("{} is not a real directory", path.display()))
-        }
-        Err(error) => Err(io_fail(error)),
+    if path == Path::new("/") {
+        return match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => Ok(file),
+            Err(error) if error.raw_os_error() == Some(20) || error.raw_os_error() == Some(40) => {
+                refused(format!("{} is not a real directory", path.display()))
+            }
+            Err(error) => Err(io_fail(error)),
+        };
     }
+    let resolved = resolved_path(path)?;
+    open_dir_pinned_absolute(&resolved)
 }
 
 /// Opens child directory `name` beneath the pinned `parent` fd.
@@ -896,21 +921,28 @@ fn open_dir_pinned_absolute(path: &Path) -> Run<fs::File> {
 
 /// Opens the pinned parent directory of `tree/rel` plus its basename.
 /// Every parent component is opened relative to the fd before it.
-fn pinned_parent(tree: &Path, rel: &str) -> Result<(fs::File, String), String> {
+fn pinned_parent(tree: &Path, rel: &str) -> Run<(fs::File, String)> {
     let parts: Vec<&str> = rel.split('/').collect();
     if parts
         .iter()
         .any(|part| part.is_empty() || *part == "." || *part == "..")
     {
-        return Err(format!("{rel} has a component that may not be traversed"));
+        return refused(format!("{rel} has a component that may not be traversed"));
     }
     let Some(base_name) = parts.last() else {
-        return Err(format!("{rel} has no final component"));
+        return refused(format!("{rel} has no final component"));
     };
-    let mut current = open_root_dir(tree).map_err(fail_text)?;
+    let mut current = open_root_dir(tree)?;
     for part in &parts[..parts.len().saturating_sub(1)] {
-        current = open_child(&current, std::ffi::OsStr::new(part))
-            .map_err(|error| format!("{rel}: {error}"))?;
+        current = open_child(&current, std::ffi::OsStr::new(part)).map_err(|error| {
+            // F-128: a symlinked/non-directory component is a refusal
+            // (exit 1), preserving `open_root_dir`'s kind, not an I/O error.
+            if matches!(error.raw_os_error(), Some(20) | Some(40)) {
+                Fail::Refused(format!("{rel}: {part} is not a real directory"))
+            } else {
+                io_fail(error)
+            }
+        })?;
     }
     Ok((current, base_name.to_string()))
 }
@@ -940,7 +972,7 @@ fn is_mutated_but_unsynced(message: &str) -> bool {
 
 /// Renames `staged` onto `tree/rel` through the pinned parent fd.
 fn rename_pinned(staged: &Path, tree: &Path, rel: &str) -> Result<(), String> {
-    let (parent, base_name) = pinned_parent(tree, rel)?;
+    let (parent, base_name) = pinned_parent(tree, rel).map_err(fail_text)?;
     fs::rename(staged, proc_fd_path(&parent).join(&base_name))
         .map_err(|error| format!("restoring {rel}: {error}"))?;
     sync_pinned_dir(&parent).map_err(|error| {
@@ -953,7 +985,7 @@ fn rename_pinned(staged: &Path, tree: &Path, rel: &str) -> Result<(), String> {
 /// Removes `tree/rel` through its pinned parent fd, after verifying the
 /// pinned target itself is a regular file (never a link).
 fn remove_file_pinned(tree: &Path, rel: &str, allow_missing: bool) -> Result<(), String> {
-    let (parent, base_name) = pinned_parent(tree, rel)?;
+    let (parent, base_name) = pinned_parent(tree, rel).map_err(fail_text)?;
     let target = proc_fd_path(&parent).join(&base_name);
     match fs::symlink_metadata(&target) {
         Ok(metadata) => {
@@ -1328,7 +1360,7 @@ fn remove_empty_dir_tree(
 ) -> Result<(), String> {
     // Pinned: collect and remove beneath directory fds opened
     // component-wise from the tree root, deepest first.
-    let (parent, base_name) = pinned_parent(tree, rel)?;
+    let (parent, base_name) = pinned_parent(tree, rel).map_err(fail_text)?;
     let root = fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
@@ -1345,7 +1377,7 @@ fn remove_empty_dir_tree(
             .map(|component| component.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join("/");
-        let (parent_fd, name) = pinned_parent(tree, &rel_string)?;
+        let (parent_fd, name) = pinned_parent(tree, &rel_string).map_err(fail_text)?;
         fs::remove_dir(proc_fd_path(&parent_fd).join(&name))
             .map_err(|e| format!("{}: {e}", real.display()))?;
         // F-121: record the rmdir before syncing, regardless of the
@@ -1639,7 +1671,8 @@ fn staging_target_same_device(staging: &fs::File, tree: &Path, rel: &str) -> Res
 /// chain is (re)created below `tree` only.
 fn restore_bytes_to(tree: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let area = staging_area(tree)?;
-    restore_bytes_with_area(tree, rel, bytes, &area)
+    let mut created: Vec<PathBuf> = Vec::new();
+    restore_bytes_with_area(tree, rel, bytes, &area, &mut created)
 }
 
 /// `restore_bytes_to` through an already-created staging area, so an
@@ -1652,12 +1685,15 @@ fn restore_bytes_with_area(
     rel: &str,
     bytes: &[u8],
     area: &StagingArea,
+    created_dirs: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let target = tree.join(rel);
     // F-152: refuse a cross-device rename before creating anything.
     staging_target_same_device(&area.handle, tree, rel)?;
     if let Some(parent) = target.parent() {
-        ensure_dir_chain(tree, parent).map_err(fail_text)?;
+        // F-131: tracked, so undo prunes parents this restore created
+        // even when the rename below then fails.
+        ensure_dir_chain_tracked(tree, parent, created_dirs).map_err(fail_text)?;
     }
     revalidate_target(tree, &target, true).map_err(fail_text)?;
     let slot = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1734,7 +1770,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Run<()> {
 /// `base` itself) after the chain was ensured is never followed outside
 /// `base`: only the pinned inode is written under.
 fn write_new_pinned(base: &Path, rel: &str, bytes: &[u8]) -> Run<()> {
-    let (parent, base_name) = pinned_parent(base, rel).map_err(Fail::Error)?;
+    let (parent, base_name) = pinned_parent(base, rel)?;
     write_new(&proc_fd_path(&parent).join(base_name), bytes)?;
     // Sync the pinned parent (every files/ subdirectory included), not
     // only the store root, so mirror creations are durable (F-69).
@@ -2260,8 +2296,7 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
                     if metadata.file_type().is_symlink() || !metadata.is_dir() {
                         return refused(format!("{} is not a real directory", mirror.display()));
                     }
-                    let (mirror_parent, mirror_name) =
-                        pinned_parent(store, "files").map_err(Fail::Error)?;
+                    let (mirror_parent, mirror_name) = pinned_parent(store, "files")?;
                     let mirror_dir = open_child(&mirror_parent, std::ffi::OsStr::new(&mirror_name)).map_err(|error| {
                         if matches!(error.raw_os_error(), Some(20) | Some(40)) {
                             Fail::Refused(format!("{} is not a real directory", mirror.display()))
@@ -2310,7 +2345,7 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     // Pinned emptiness check (F-36): never read_dir by path, which
     // would follow a mirror swapped for a symlink after ensuring it.
     let mirror_empty = {
-        let (mirror_parent, mirror_name) = pinned_parent(store, "files").map_err(Fail::Error)?;
+        let (mirror_parent, mirror_name) = pinned_parent(store, "files")?;
         let mirror_dir = open_child(&mirror_parent, std::ffi::OsStr::new(&mirror_name)).map_err(|error| {
             if matches!(error.raw_os_error(), Some(20) | Some(40)) {
                 Fail::Refused(format!("{} is not a real directory", mirror.display()))
@@ -2964,6 +2999,10 @@ fn undo_applied(
     // restore and reused (F-76); a creation failure is recorded once.
     let mut undo_area: Option<StagingArea> = None;
     let mut undo_area_failed = false;
+    // F-131: parent directories undo's own restores create, pruned below
+    // alongside the rollback's `created_dirs` so a failed undo restore
+    // leaves no new empty directories behind.
+    let mut undo_restore_created: Vec<PathBuf> = Vec::new();
     // Files this undo itself restores, by full path, so the final prune
     // does not report a restored regular file standing at a created
     // directory's path as a leftover (F-128); and applied priors by rel,
@@ -2991,7 +3030,9 @@ fn undo_applied(
                 }
                 match undo_area.as_ref() {
                     Some(area) => {
-                        if let Err(message) = restore_bytes_with_area(tree, rel, bytes, area) {
+                        if let Err(message) =
+                            restore_bytes_with_area(tree, rel, bytes, area, &mut undo_restore_created)
+                        {
                             failures.push(message);
                         }
                     }
@@ -3055,7 +3096,9 @@ fn undo_applied(
         }
         match undo_area.as_ref() {
             Some(area) => {
-                if let Err(message) = restore_bytes_with_area(tree, rel, bytes, area) {
+                if let Err(message) =
+                    restore_bytes_with_area(tree, rel, bytes, area, &mut undo_restore_created)
+                {
                     failures.push(message);
                 }
             }
@@ -3080,10 +3123,13 @@ fn undo_applied(
                 created_dirs.iter().any(|dir| *path == dir)
                     || removed_dirs.iter().any(|dir| path.starts_with(dir))
                     || undo_created.iter().any(|dir| path.starts_with(dir))
+                    || undo_restore_created.iter().any(|dir| path.starts_with(dir))
             })
             .cloned()
             .collect();
-        let prune_failures = prune_created_dirs(tree, created_dirs, &prior_state_files);
+        let mut all_created: Vec<PathBuf> = created_dirs.to_vec();
+        all_created.extend(undo_restore_created.iter().cloned());
+        let prune_failures = prune_created_dirs(tree, &all_created, &prior_state_files);
         if prune_failures.is_empty() {
             Ok(())
         } else {
@@ -3096,6 +3142,7 @@ fn undo_applied(
         // F-145: `undo_created` may legitimately hold restored files;
         // pass them so only non-restored remainders are failures.
         failures.extend(prune_created_dirs(tree, &undo_created, &restored_files));
+        failures.extend(prune_created_dirs(tree, &undo_restore_created, &restored_files));
         Err(failures.join("; "))
     }
 }
@@ -3240,7 +3287,6 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         // Pinned re-read (F-76): every ancestor under the store is opened
         // fd-by-fd, so a swapped store/files symlink is never followed.
         let on_disk = match pinned_parent(store, &format!("files/{}", record.rel))
-            .map_err(Fail::Refused)
             .and_then(|(parent, name)| {
                 read_pinned_file(
                     &parent,
