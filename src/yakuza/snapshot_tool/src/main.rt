@@ -24,6 +24,7 @@
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fs, process};
@@ -429,10 +430,16 @@ fn ensure_dir_chain_tracked(base: &Path, dir: &Path, created: &mut Vec<PathBuf>)
 /// failure for each directory this rollback created that was not removed
 /// and does not legitimately hold a (re)restored file (`remove_dir` only
 /// succeeds on an empty directory, so a non-empty real directory is the
-/// expected remainder, not a failure). An empty real directory left
-/// behind, or a symlink/non-directory swapped in at the created path, is
-/// reported so undo cannot claim the tree is exactly as it was (F-113).
-fn prune_created_dirs(created: &[PathBuf]) -> Vec<String> {
+/// expected remainder, not a failure). A regular file at the created path
+/// is likewise expected only when it is one this undo itself restored
+/// there (`restored_files`): a blocking file removed so a descendant
+/// could be restored leaves a created directory at its path during the
+/// rollback, and undo restores the file at that same path, so `remove_dir`
+/// failing on it is success exactly as it was, not a leftover (F-128).
+/// An empty real directory left behind, or a symlink/non-directory swapped
+/// in at the created path, is reported so undo cannot claim the tree is
+/// exactly as it was (F-113).
+fn prune_created_dirs(created: &[PathBuf], restored_files: &HashSet<PathBuf>) -> Vec<String> {
     let mut failures = Vec::new();
     for dir in created.iter().rev() {
         match fs::remove_dir(dir) {
@@ -448,6 +455,10 @@ fn prune_created_dirs(created: &[PathBuf]) -> Vec<String> {
                         Err(read_error) => failures.push(format!("created directory {} was not removed: {read_error}", dir.display())),
                     }
                 }
+                Ok(metadata)
+                    if metadata.is_file()
+                        && !metadata.file_type().is_symlink()
+                        && restored_files.contains(dir) => {}
                 Ok(_) => failures.push(format!("{} left behind by pruning is not a real directory", dir.display())),
                 Err(metadata_error) if metadata_error.kind() == ErrorKind::NotFound => {}
                 Err(metadata_error) => failures.push(format!("created directory {} was not removed: {metadata_error}", dir.display())),
@@ -570,12 +581,21 @@ fn read_pinned_file(parent: &fs::File, name: &std::ffi::OsStr, max: u64) -> Run<
 }
 
 /// Post-order collection of the real directories under a pinned tree,
-/// as (parent fd, name, real path) triples for pinned removal.
+/// as real paths only. No parent fd is cloned per directory: the
+/// recursion holds one fd per level (bounded by `MAX_DEPTH`, like
+/// `walk`), so arbitrarily many empty subdirectories stream through a
+/// bounded number of fds instead of exhausting the process limit
+/// keeping one cloned fd per directory until removal (F-130). Removal
+/// reopens each parent chain pinned, one directory at a time.
 fn collect_pinned(
     dir: &fs::File,
     real: &Path,
-    out: &mut Vec<(fs::File, String, PathBuf)>,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
 ) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Err(format!("{} exceeds the depth bound", real.display()));
+    }
     for entry in fs::read_dir(proc_fd_path(dir)).map_err(|e| format!("{}: {e}", real.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name_os = entry.file_name();
@@ -587,9 +607,8 @@ fn collect_pinned(
             return Err(format!("{}/{} is not a real directory", real.display(), name));
         }
         let child = open_child(dir, &name_os).map_err(|e| format!("{}: {e}", real.join(name).display()))?;
-        collect_pinned(&child, &real.join(name), out)?;
-        let parent_clone = dir.try_clone().map_err(|e| e.to_string())?;
-        out.push((parent_clone, name.to_string(), real.join(name)));
+        collect_pinned(&child, &real.join(name), out, depth + 1)?;
+        out.push(real.join(name));
     }
     Ok(())
 }
@@ -683,6 +702,7 @@ fn revalidate_target(tree: &Path, target: &Path, allow_missing: bool) -> Run<()>
 /// must be), or the restore is a proper ancestor of the remove (a file
 /// where a directory now stands). Equal paths do not block: a rename
 /// overwrites a regular file.
+#[allow(dead_code)]
 fn remove_blocks(remove_rel: &str, restore_rel: &str) -> bool {
     remove_rel != restore_rel
         && (restore_rel.starts_with(&format!("{remove_rel}/"))
@@ -700,7 +720,7 @@ fn remove_blocks(remove_rel: &str, restore_rel: &str) -> bool {
 /// then removed before the rename). Anything else blocking — a symlink,
 /// a non-remove file, a kept file under a would-be file — is refused
 /// before anything moves.
-fn validate_restore_target(tree: &Path, rel: &str, remove_rels: &[String]) -> Run<()> {
+fn validate_restore_target(tree: &Path, rel: &str, remove_set: &HashSet<String>) -> Run<()> {
     let mut blocked = false;
     let mut prefix = String::new();
     let mut current = tree.to_path_buf();
@@ -713,7 +733,7 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_rels: &[String]) -> Ru
                 if metadata.file_type().is_symlink() {
                     return refused(format!("{} is not a real directory", current.display()));
                 } else if metadata.is_file() {
-                    if remove_rels.iter().any(|r| r == &prefix) {
+                    if remove_set.contains(&prefix) {
                         // Blocking file: removed first, chain below is
                         // created fresh. Components below a file stat only
                         // as ENOTDIR/NotFound, so no path check below can
@@ -738,7 +758,7 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_rels: &[String]) -> Ru
             Err(error) => return Err(io_fail(error)),
         }
     }
-    if blocked || remove_rels.iter().any(|r| r == rel) {
+    if blocked || remove_set.contains(rel) {
         return Ok(());
     }
     let target = tree.join(rel);
@@ -750,7 +770,7 @@ fn validate_restore_target(tree: &Path, rel: &str, remove_rels: &[String]) -> Ru
                 Ok(())
             } else if metadata.is_dir() {
                 let files = tree_files(&target)?;
-                if files.iter().all(|(child, _)| remove_rels.iter().any(|r| r == &format!("{rel}/{child}"))) {
+                if files.iter().all(|(child, _)| remove_set.contains(&format!("{rel}/{child}"))) {
                     Ok(())
                 } else {
                     refused(format!("{} is a directory holding files that stay", target.display()))
@@ -798,12 +818,18 @@ fn remove_empty_dir_tree(tree: &Path, rel: &str, removed_dirs: &mut Vec<PathBuf>
         .custom_flags(O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
         .open(proc_fd_path(&parent).join(&base_name))
         .map_err(|e| format!("{}: {e}", tree.join(rel).display()))?;
-    let mut dirs: Vec<(fs::File, String, PathBuf)> = Vec::new();
-    collect_pinned(&root, &tree.join(rel), &mut dirs)?;
-    let root_parent = parent.try_clone().map_err(|e| e.to_string())?;
-    dirs.push((root_parent, base_name, tree.join(rel)));
-    for (parent_fd, name, real) in &dirs {
-        fs::remove_dir(proc_fd_path(parent_fd).join(name))
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    collect_pinned(&root, &tree.join(rel), &mut dirs, 0)?;
+    dirs.push(tree.join(rel));
+    for real in &dirs {
+        let rel_path = real.strip_prefix(tree).map_err(|e| e.to_string())?;
+        let rel_string = rel_path
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        let (parent_fd, name) = pinned_parent(tree, &rel_string)?;
+        fs::remove_dir(proc_fd_path(&parent_fd).join(&name))
             .map_err(|e| format!("{}: {e}", real.display()))?;
         removed_dirs.push(real.clone());
     }
@@ -1240,6 +1266,24 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
 /// loser is refused before writing anything, instead of colliding
 /// mid-mirror and leaving a half-written store (F-75). The lock file is
 /// never unlinked, so racers always lock the same inode.
+/// The lock path beside `path` (`<path>.snapshot-lock`), built from its
+/// parent and file name rather than by appending to its display form:
+/// a trailing separator in the argument (`newstore/`) is preserved by
+/// `display()`, which would put the lock inside the store (failing
+/// ENOENT before the store exists) instead of beside it (F-131).
+fn beside_lock_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        normalized.push(component.as_os_str());
+    }
+    match (normalized.parent(), normalized.file_name()) {
+        (Some(parent), Some(name)) => {
+            parent.join(format!("{}.snapshot-lock", name.to_string_lossy()))
+        }
+        _ => PathBuf::from(format!("{}.snapshot-lock", normalized.display())),
+    }
+}
+
 fn acquire_capture_lock(store: &Path) -> Run<SegmentLock> {
     if let Some(parent) = store.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1247,7 +1291,7 @@ fn acquire_capture_lock(store: &Path) -> Run<SegmentLock> {
         }
     }
     check_parent_chain(store)?;
-    let path = PathBuf::from(format!("{}.snapshot-lock", store.display()));
+    let path = beside_lock_path(store);
     if let Ok(metadata) = fs::symlink_metadata(&path) {
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return refused(format!("{} is not a regular file", path.display()));
@@ -1355,7 +1399,7 @@ impl Drop for SegmentLock {
 
 fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
     check_parent_chain(segment)?;
-    let path = PathBuf::from(format!("{}.snapshot-lock", segment.display()));
+    let path = beside_lock_path(segment);
     // Refuse a planted symlink or non-regular file at the lock path
     // before opening it (as `preflight_segment` does for the segment);
     // `O_NONBLOCK` plus the `fstat` check below cover a FIFO swapped in
@@ -1568,12 +1612,14 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         Ok(())
     })();
     if let Err(message) = verified {
-        // Truncate back only when the segment is exactly our record past
-        // the preflighted end: a concurrent writer may have appended in
-        // the window, and truncating to `end_len` would delete its valid
-        // record too. Otherwise leave the segment as it stands and say so.
+        // Truncate back only when what follows the preflighted end is
+        // solely a prefix of our record (length check alone is not
+        // enough: a concurrent non-locking writer may have replaced our
+        // record with its own single record in the verify window, and
+        // truncating to `end_len` would delete its record too, F-129).
+        // Otherwise leave the segment as it stands and say so.
         let len_now = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if len_now == sapp.end_len + ledger::RECORD as u64 {
+        if tail_is_record_prefix(file, sapp.end_len, &sapp.record) {
             return Err(match file.set_len(sapp.end_len) {
                 // Sync the truncation so a crash cannot resurrect the
                 // unverified record (F-115).
@@ -1602,6 +1648,19 @@ fn undo_applied(
     created_dirs: &[PathBuf],
 ) -> Result<(), String> {
     let mut failures: Vec<String> = Vec::new();
+    // Files this undo itself restores, by full path, so the final prune
+    // does not report a restored regular file standing at a created
+    // directory's path as a leftover (F-128); and applied priors by rel,
+    // so the removed-restore skip below is a lookup, not a scan (F-132).
+    let restored_files: HashSet<PathBuf> = applied
+        .iter()
+        .filter_map(|(rel, prior)| prior.as_ref().map(|_| tree.join(rel)))
+        .chain(removed.iter().map(|(rel, _)| tree.join(rel)))
+        .collect();
+    let applied_prior: HashMap<&str, &Vec<u8>> = applied
+        .iter()
+        .filter_map(|(rel, prior)| prior.as_ref().map(|bytes| (rel.as_str(), bytes)))
+        .collect();
     for (rel, prior) in applied.iter().rev() {
         match prior {
             Some(bytes) => {
@@ -1631,7 +1690,7 @@ fn undo_applied(
     // a directory created where a blocking file was removed stands empty
     // at that file's path, and restoring the file would refuse it as not
     // a regular file. `remove_dir` leaves any non-empty directory.
-    failures.extend(prune_created_dirs(created_dirs));
+    failures.extend(prune_created_dirs(created_dirs, &restored_files));
     // Recreate directories removed to empty a restore target only now,
     // after the applied undo/prune: an applied file still standing where
     // a removed directory belonged would fail the recreation (ENOTDIR).
@@ -1646,7 +1705,7 @@ fn undo_applied(
     for (rel, bytes) in removed.iter().rev() {
         // A blocking remove already captured in `applied` with the same
         // prior bytes was restored above; restoring again is redundant.
-        if applied.iter().any(|(a_rel, prior)| a_rel == rel && prior.as_ref() == Some(bytes)) {
+        if applied_prior.get(rel.as_str()).map(|prior| *prior) == Some(bytes) {
             continue;
         }
         if let Err(message) = restore_bytes_to(tree, rel, bytes) {
@@ -1658,7 +1717,7 @@ fn undo_applied(
         // now empty; ones holding restored files are kept (not failures).
         // A created directory left empty, or swapped for a symlink, is a
         // failure: undo must not report the tree exactly as it was (F-113).
-        let prune_failures = prune_created_dirs(created_dirs);
+        let prune_failures = prune_created_dirs(created_dirs, &restored_files);
         if prune_failures.is_empty() {
             Ok(())
         } else {
@@ -1668,7 +1727,7 @@ fn undo_applied(
         // F-77: do not leave the directory tree undo itself created
         // behind a failed undo; `remove_dir` keeps any that now hold
         // restored files.
-        failures.extend(prune_created_dirs(&undo_created));
+        failures.extend(prune_created_dirs(&undo_created, &HashSet::new()));
         Err(failures.join("; "))
     }
 }
@@ -1762,12 +1821,30 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             ));
         }
     }
-    let remove_rels: Vec<String> = removes.iter().map(|&i| current[i].rel.clone()).collect();
-    let restore_rels: Vec<String> = restores.iter().map(|&i| loaded.records[i].rel.clone()).collect();
+    // Indexed once (F-132): a remove blocks iff it is a proper ancestor
+    // of a restore or a proper descendant of one, decided by set lookups
+    // over each rel's (depth-bounded) ancestor prefixes, not by scanning
+    // every restore per remove.
+    let remove_set: HashSet<String> = removes.iter().map(|&i| current[i].rel.clone()).collect();
+    let restore_set: HashSet<&str> = restores.iter().map(|&i| loaded.records[i].rel.as_str()).collect();
+    let restore_ancestors: HashSet<String> = restores
+        .iter()
+        .flat_map(|&i| {
+            let parts: Vec<&str> = loaded.records[i].rel.split('/').collect();
+            (1..parts.len()).map(move |end| parts[..end].join("/"))
+        })
+        .collect();
     let blocking_removes: Vec<usize> = removes
         .iter()
         .copied()
-        .filter(|&idx| restore_rels.iter().any(|s| remove_blocks(&current[idx].rel, s)))
+        .filter(|&idx| {
+            let rel = &current[idx].rel;
+            if restore_ancestors.contains(rel) {
+                return true;
+            }
+            let parts: Vec<&str> = rel.split('/').collect();
+            (1..parts.len()).any(|end| restore_set.contains(parts[..end].join("/").as_str()))
+        })
         .collect();
     // Validate every remove, and every restore as it will stand after
     // its blocking removes, before touching anything: a symlink swapped
@@ -1781,7 +1858,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     }
     for &index in &restores {
         let record = &loaded.records[index];
-        if let Err(fail) = validate_restore_target(tree, &record.rel, &remove_rels) {
+        if let Err(fail) = validate_restore_target(tree, &record.rel, &remove_set) {
             return outcome_of(fail);
         }
     }
@@ -1809,7 +1886,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             .and_then(|()| remove_file_pinned(tree, &record.rel, false));
         if let Err(message) = failure {
             // Undo below re-prunes and reports any left behind (F-113).
-            let _ = prune_created_dirs(&created_dirs);
+            let _ = prune_created_dirs(&created_dirs, &HashSet::new());
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
                 Ok(()) => Outcome::Error(format!("{message}; earlier changes were rolled back, the tree is as it was")),
                 Err(undo) => Outcome::NotRecorded(format!("{message}; partially restored (removed: {}); undo failed: {undo}", removed.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>().join(", "))),
@@ -1849,7 +1926,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
                 let _ = fs::remove_file(path);
             }
             if removed.is_empty() && removed_dirs.is_empty() {
-                let prune_failures = prune_created_dirs(&created_dirs);
+                let prune_failures = prune_created_dirs(&created_dirs, &HashSet::new());
                 return Outcome::Error(if prune_failures.is_empty() {
                     message
                 } else {
@@ -1862,6 +1939,10 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             };
         }
     }
+    // Prior bytes by rel, indexed once (F-132): the apply loop looks up
+    // each restore's prior here instead of scanning `current` per restore.
+    let current_by_rel: HashMap<&str, &[u8]> =
+        current.iter().map(|entry| (entry.rel.as_str(), entry.bytes.as_slice())).collect();
     // Apply: re-validate each target immediately before its rename/remove.
     // A failure undoes the applies so far; if the undo itself fails the
     // partial application is reported explicitly on stdout.
@@ -1886,17 +1967,20 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
                 )),
             };
         }
-        let prior = current.iter().find(|entry| entry.rel == record.rel).map(|entry| entry.bytes.clone());
+        let prior = current_by_rel.get(record.rel.as_str()).map(|bytes| (*bytes).to_vec());
         applied.push((record.rel.clone(), prior));
     }
+    // Already-removed / already-applied rels, indexed once (F-132) and
+    // maintained as this loop removes, instead of scanning both vecs
+    // per remove.
+    let mut removed_set: HashSet<String> = removed.iter().map(|(rel, _)| rel.clone()).collect();
+    let applied_set: HashSet<String> = applied.iter().map(|(rel, _)| rel.clone()).collect();
     for &index in &removes {
         let record = &current[index];
         // Already applied as a blocking remove, or overwritten by a
         // restore at the same path: removing again would fail (or delete
         // the just-restored file).
-        if removed.iter().any(|(rel, _)| rel == &record.rel)
-            || applied.iter().any(|(rel, _)| rel == &record.rel)
-        {
+        if removed_set.contains(&record.rel) || applied_set.contains(&record.rel) {
             continue;
         }
         let target = tree.join(&record.rel);
@@ -1913,6 +1997,7 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             };
         }
         removed.push((record.rel.clone(), record.bytes.clone()));
+        removed_set.insert(record.rel.clone());
     }
     // Record last, through the preflighted handle, and verify it landed.
     match append_segment_record(segment, &mut sapp) {
@@ -2636,6 +2721,76 @@ mod tests {
         symlink(&victim, &swapped).unwrap();
         assert!(undo_applied(&tree, &[], &[], &[], &[swapped.clone()]).is_err());
         assert!(fs::symlink_metadata(&swapped).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn undo_restores_a_blocking_file_at_a_created_dir_path() {
+        // F-128: tree/d was created for a descendant restore after the
+        // blocking file d was removed; undo prunes d, restores the file
+        // at d, and must not report the restored file as a prune leftover.
+        let area = Scratch::new("undo-blocking-file");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir(tree.join("d")).unwrap();
+        area.write("tree/d/e", b"restored\n");
+        let created_dirs = vec![tree.join("d")];
+        undo_applied(
+            &tree,
+            &[("d/e".to_string(), None)],
+            &[("d".to_string(), b"blocking\n".to_vec())],
+            &[],
+            &created_dirs,
+        )
+        .unwrap();
+        assert_eq!(area.read("tree/d"), b"blocking\n");
+    }
+
+    #[test]
+    fn a_lock_path_beside_ignores_a_trailing_separator() {
+        // F-131: 'newstore/' must lock beside the store, not inside it.
+        assert_eq!(beside_lock_path(Path::new("newstore/")), PathBuf::from("newstore.snapshot-lock"));
+        assert_eq!(beside_lock_path(Path::new("/a/store/")), PathBuf::from("/a/store.snapshot-lock"));
+        let area = Scratch::new("lock-trailing-slash");
+        let store_arg = format!("{}/", area.0.join("store").display());
+        let held = acquire_capture_lock(Path::new(&store_arg)).unwrap();
+        assert!(area.0.join("store.snapshot-lock").exists());
+        assert!(!area.0.join("store/.snapshot-lock").exists());
+        drop(held);
+    }
+
+    #[test]
+    fn remove_empty_dir_tree_refuses_beyond_the_depth_bound() {
+        // F-130: a deep tree planted after validation is refused whole
+        // (the pre-pass removes nothing), not recursed unbounded.
+        let area = Scratch::new("deep-empty-dirs");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let mut deep = tree.join("a");
+        fs::create_dir(&deep).unwrap();
+        for index in 0..(MAX_DEPTH + 8) {
+            deep = deep.join(format!("d{index}"));
+            fs::create_dir(&deep).unwrap();
+        }
+        let mut removed_dirs: Vec<PathBuf> = Vec::new();
+        assert!(remove_empty_dir_tree(&tree, "a", &mut removed_dirs).is_err());
+        assert!(removed_dirs.is_empty());
+        assert!(tree.join("a").is_dir());
+    }
+
+    #[test]
+    fn remove_empty_dir_tree_handles_many_empty_subdirs() {
+        // F-130: empty subdirs are not entry-counted, so more of them
+        // than the fd limit must still stream through bounded fds.
+        let area = Scratch::new("many-empty-dirs");
+        let tree = area.0.join("tree");
+        fs::create_dir_all(tree.join("a")).unwrap();
+        for index in 0..1200 {
+            fs::create_dir(tree.join(format!("a/s{index}"))).unwrap();
+        }
+        let mut removed_dirs: Vec<PathBuf> = Vec::new();
+        remove_empty_dir_tree(&tree, "a", &mut removed_dirs).unwrap();
+        assert_eq!(removed_dirs.len(), 1201);
+        assert!(!tree.join("a").exists());
     }
 
     #[test]
