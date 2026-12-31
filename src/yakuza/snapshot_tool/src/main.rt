@@ -3470,6 +3470,14 @@ fn acquire_blocking_capture_lock(store: &Path) -> Run<SegmentLock> {
 /// written positionally at `end_len`, never `O_APPEND`, F-97).
 struct SegmentAppend {
     file: Option<fs::File>,
+    /// F-138: the exact segment name when this append reserved a
+    /// missing segment at preflight (the empty probe file retained
+    /// under that name); `None` for a segment that already existed.
+    /// Dropping the append without a successful append unlinks that
+    /// still-empty reserved inode (see `Drop` below), so a refusal
+    /// after preflight leaves no empty segment file behind for a
+    /// later verify to mistake for an existing empty chain.
+    reserved_name: Option<std::ffi::OsString>,
     /// F-120: for a missing segment, the parent directory fd pinned at
     /// preflight (when the probe proved it writable) and held through
     /// append creation, so append never reopens the parent by path: a
@@ -3484,6 +3492,31 @@ struct SegmentAppend {
     /// not verify (or writes partially) is truncated back to this length.
     end_len: u64,
     record: [u8; ledger::RECORD],
+}
+
+/// F-138: removes a still-empty reserved segment through its pinned
+/// parent, only when the name still denotes the reserved inode itself.
+fn remove_reserved_segment(parent: &fs::File, name: &std::ffi::OsStr, file: &fs::File) {
+    let Ok(meta) = file.metadata() else { return };
+    if !meta.is_file() || meta.len() != 0 {
+        return;
+    }
+    let path = proc_fd_path(parent).join(name);
+    if fs::symlink_metadata(&path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file() && m.dev() == meta.dev() && m.ino() == meta.ino())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(&path);
+        let _ = sync_pinned_dir(parent);
+    }
+}
+
+impl Drop for SegmentAppend {
+    fn drop(&mut self) {
+        if let (Some(name), Some(parent), Some(file)) = (&self.reserved_name, &self.parent, &self.file) {
+            remove_reserved_segment(parent, name, file);
+        }
+    }
 }
 
 /// Whether `at` is a checkpoint on the chain `bytes` replay to: the
@@ -3614,6 +3647,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             }
             Ok(SegmentAppend {
                 file: Some(file),
+                reserved_name: None,
                 parent: None,
                 bytes,
                 end,
@@ -3659,20 +3693,25 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                     .open(&probe_path)
                 {
                     Ok(mut probe) => {
-                        let created = probe.metadata().map_err(io_fail)?;
-                        // F-114: write a full record's bytes and sync
-                        // the probe file, then sync the pinned parent,
-                        // all before unlink — so quota/space for the
-                        // append is proved now, and the create/unlink
-                        // pair is durable in that order (a crash cannot
-                        // resurrect the probe at the segment name).
-                        tighten_created_file_mode(&probe, segment)?;
+                        // F-138: every failure after creation unlinks
+                        // the still-empty reserved file before
+                        // returning, so no empty segment is left behind.
+                        let created = match probe.metadata() {
+                            Ok(meta) => meta,
+                            Err(e) => {
+                                remove_reserved_segment(&parent_fd, &segment_name, &probe);
+                                return Err(io_fail(e));
+                            }
+                        };
+                        tighten_created_file_mode(&probe, segment).map_err(|fail| {
+                            remove_reserved_segment(&parent_fd, &segment_name, &probe);
+                            fail
+                        })?;
                         let probe_result = probe
                             .write_all(&[0u8; ledger::RECORD])
                             .and_then(|_| probe.sync_all())
                             .and_then(|_| probe.set_len(0))
                             .and_then(|_| probe.sync_all());
-                        drop(probe);
                         if let Err(probe_error) = probe_result {
                             if fs::symlink_metadata(&probe_path)
                                 .map(|m| {
@@ -3697,17 +3736,17 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                                 Err(io_fail(probe_error))
                             };
                         }
-                        sync_pinned_dir(&parent_fd).map_err(Fail::Error)?;
+                        if let Err(e) = sync_pinned_dir(&parent_fd) {
+                            remove_reserved_segment(&parent_fd, &segment_name, &probe);
+                            return Err(Fail::Error(e));
+                        }
                         // F-134: retain the truncated probe file as the
                         // reserved segment instead of unlinking it, so
                         // the name stays ours from preflight through
-                        // append: a concurrent creator gets
-                        // `AlreadyExists` at its own create, never a
-                        // window after tree restore. `probe_path` is
-                        // now unused on this path.
+                        // append. On abandonment without append,
+                        // `SegmentAppend::drop` removes it (F-138).
                         let _ = &probe_path;
                         let _ = created;
-                        sync_pinned_dir(&parent_fd).map_err(Fail::Error)?;
                         reserved = Some(probe);
                         probe_checked = true;
                         break;
@@ -3730,6 +3769,9 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 }
             }
             if !probe_checked {
+                if let Some(file) = &reserved {
+                    remove_reserved_segment(&parent_fd, &segment_name, file);
+                }
                 return error(format!(
                     "{}: cannot prove the parent directory is writable; nothing was restored",
                     parent_path.display()
@@ -3737,12 +3779,16 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             }
             let end = ledger::start();
             let Some(record) = ledger::write(&end, ROLLBACK_METHOD, ROLLBACK_VERDICT) else {
+                if let Some(file) = &reserved {
+                    remove_reserved_segment(&parent_fd, &segment_name, file);
+                }
                 return refused(
                     "the segment has no room for another record; nothing was restored".to_string(),
                 );
             };
             Ok(SegmentAppend {
                 file: reserved,
+                reserved_name: Some(segment_name.clone()),
                 parent: Some(parent_fd),
                 bytes: Vec::new(),
                 end,
@@ -6770,11 +6816,15 @@ mod tests {
         let mut name_bytes = vec![b'a'; 252];
         name_bytes.extend([0xff, 0xfe]);
         let segment_path = sub.join(std::ffi::OsString::from_vec(name_bytes));
-        assert!(preflight_segment(&segment_path).is_ok());
-        // F-134: the exact-name probe file is retained as the reserved
-        // (empty) segment rather than unlinked.
+        let sapp = preflight_segment(&segment_path).unwrap();
+        // F-134: while held, the exact-name probe file is retained as
+        // the reserved (empty) segment rather than unlinked.
         assert_eq!(fs::read_dir(&sub).unwrap().count(), 1);
         assert_eq!(fs::metadata(&segment_path).unwrap().len(), 0);
+        // F-138: abandoning the reservation without appending removes
+        // it, so a refusal after preflight leaves no empty segment.
+        drop(sapp);
+        assert_eq!(fs::read_dir(&sub).unwrap().count(), 0);
     }
 
     #[test]
