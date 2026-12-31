@@ -445,6 +445,7 @@ fn repair_created_dir_mode(path: &Path) -> Run<()> {
         }
         Err(error) if error.raw_os_error() == Some(13) => {
             match fs::OpenOptions::new()
+                .read(true)
                 .custom_flags(O_PATH | O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK)
                 .open(path)
             {
