@@ -77,6 +77,10 @@ unsafe extern "C" {
     /// `fstype` and `data` cross in the layer's wire form and may be
     /// empty where the C call takes NULL; `target` must name a path.
     /// `flags` is the caller's MS_* word, passed through uninterpreted.
+    /// Strings are heap-copied at their exact wire length with no
+    /// fixed cap, so an overlong path reaches the kernel and returns
+    /// its raw errno (e.g. ENAMETOOLONG) rather than a shim EINVAL;
+    /// EINVAL covers only a malformed wire form, ENOMEM a failed copy.
     #[total]
     pub safe fn yakuza_ffi_mount(source: &[u8], target: &[u8], fstype: &[u8], flags: u32, data: &[u8]) -> u32
         ensures { result < 4096 };

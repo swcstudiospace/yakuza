@@ -435,26 +435,39 @@ static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
   return -1;
 }
 
-// Copies one wire-form string into a NUL-terminated buffer. An empty
-// buffer yields NULL (the C call's "no string" case) when allow_empty
-// is set, and is EINVAL otherwise. A lone NUL (the empty string) is
-// EINVAL in both cases: the empty buffer is the canonical form for
-// NULL/empty, so b"\0" must not reach the C call as "".
-static uint32_t wire_copy(const uint8_t *bytes, size_t len, int allow_empty,
-                          char *buf, size_t buf_len) {
+// Heap-copies one wire-form string into a NUL-terminated buffer sized
+// exactly to it; the caller owns and frees it (free(NULL) is a no-op).
+// No fixed length cap and no stack buffer: an overlong string reaches
+// the kernel, which reports its own errno (e.g. ENAMETOOLONG for a
+// path past PATH_MAX) instead of a shim-invented EINVAL, so no
+// truncation-class failure is masked as a malformed-buffer error.
+// EINVAL is reserved for the malformed wire form (no NUL, bytes after
+// the NUL, or a lone NUL where a string is required); allocation
+// failure is ENOMEM. An empty buffer yields NULL (the C call's "no
+// string" case) when allow_empty is set, and is EINVAL otherwise. A
+// lone NUL (the empty string) is EINVAL in both cases: the empty
+// buffer is the canonical form for NULL/empty, so b"\0" must not
+// reach the C call as "".
+static uint32_t wire_dup(const uint8_t *bytes, size_t len, int allow_empty,
+                         char **out) {
+  *out = NULL;
   if (len == 0) {
     if (allow_empty) {
-      buf[0] = '\0';
       return 0;
     }
     return as_errno(EINVAL);
   }
   size_t n = 0;
-  if (wire_len(bytes, len, &n) != 0 || n == 0 || n + 1 > buf_len) {
+  if (wire_len(bytes, len, &n) != 0 || n == 0) {
     return as_errno(EINVAL);
   }
-  memcpy(buf, bytes, n);
-  buf[n] = '\0';
+  char *copy = malloc(n + 1);
+  if (copy == NULL) {
+    return as_errno(ENOMEM);
+  }
+  memcpy(copy, bytes, n);
+  copy[n] = '\0';
+  *out = copy;
   return 0;
 }
 
@@ -468,32 +481,42 @@ uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
                           const uint8_t *fstype, size_t fstype_len,
                           uint32_t flags, const uint8_t *data,
                           size_t data_len) {
-  char source_buf[4096];
-  char target_buf[4096];
-  char fstype_buf[256];
-  char data_buf[4096];
-  uint32_t err = wire_copy(source, source_len, 1, source_buf, sizeof(source_buf));
+  char *source_buf = NULL;
+  char *target_buf = NULL;
+  char *fstype_buf = NULL;
+  char *data_buf = NULL;
+  uint32_t err = wire_dup(source, source_len, 1, &source_buf);
   if (err != 0) {
     return err;
   }
-  err = wire_copy(target, target_len, 0, target_buf, sizeof(target_buf));
+  err = wire_dup(target, target_len, 0, &target_buf);
   if (err != 0) {
+    free(source_buf);
     return err;
   }
-  err = wire_copy(fstype, fstype_len, 1, fstype_buf, sizeof(fstype_buf));
+  err = wire_dup(fstype, fstype_len, 1, &fstype_buf);
   if (err != 0) {
+    free(source_buf);
+    free(target_buf);
     return err;
   }
-  err = wire_copy(data, data_len, 1, data_buf, sizeof(data_buf));
+  err = wire_dup(data, data_len, 1, &data_buf);
   if (err != 0) {
+    free(source_buf);
+    free(target_buf);
+    free(fstype_buf);
     return err;
   }
-  if (mount(source_len == 0 ? NULL : source_buf, target_buf,
-            fstype_len == 0 ? NULL : fstype_buf, (unsigned long)flags,
-            data_len == 0 ? NULL : data_buf) != 0) {
-    return current_errno();
+  uint32_t result = 0;
+  if (mount(source_buf, target_buf, fstype_buf, (unsigned long)flags,
+            data_buf) != 0) {
+    result = current_errno();
   }
-  return 0;
+  free(source_buf);
+  free(target_buf);
+  free(fstype_buf);
+  free(data_buf);
+  return result;
 }
 
 // umount2(2): detaches the mount at `target` with the caller's flag
@@ -501,15 +524,17 @@ uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
 // states them).
 uint32_t yakuza_ffi_umount(const uint8_t *target, size_t target_len,
                            uint32_t flags) {
-  char target_buf[4096];
-  uint32_t err = wire_copy(target, target_len, 0, target_buf, sizeof(target_buf));
+  char *target_buf = NULL;
+  uint32_t err = wire_dup(target, target_len, 0, &target_buf);
   if (err != 0) {
     return err;
   }
+  uint32_t result = 0;
   if (umount2(target_buf, (int)flags) != 0) {
-    return current_errno();
+    result = current_errno();
   }
-  return 0;
+  free(target_buf);
+  return result;
 }
 
 // setns(2): the calling process enters the namespace the descriptor
@@ -531,20 +556,24 @@ uint32_t yakuza_ffi_setns(int32_t fd, uint32_t nstype) {
 // manager's sandbox netns creation.
 uint32_t yakuza_ffi_netns_persist(const uint8_t *source, size_t source_len,
                                   const uint8_t *target, size_t target_len) {
-  char source_buf[4096];
-  char target_buf[4096];
-  uint32_t err = wire_copy(source, source_len, 0, source_buf, sizeof(source_buf));
+  char *source_buf = NULL;
+  char *target_buf = NULL;
+  uint32_t err = wire_dup(source, source_len, 0, &source_buf);
   if (err != 0) {
     return err;
   }
-  err = wire_copy(target, target_len, 0, target_buf, sizeof(target_buf));
+  err = wire_dup(target, target_len, 0, &target_buf);
   if (err != 0) {
+    free(source_buf);
     return err;
   }
+  uint32_t result = 0;
   if (mount(source_buf, target_buf, NULL, MS_BIND, NULL) != 0) {
-    return current_errno();
+    result = current_errno();
   }
-  return 0;
+  free(source_buf);
+  free(target_buf);
+  return result;
 }
 
 uint32_t yakuza_ffi_close(int32_t fd) {

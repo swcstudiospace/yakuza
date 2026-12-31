@@ -47,6 +47,26 @@ fn is_success(raw: u32) -> bool {
     matches!(ffi::decode_errno(raw), ffi::Errno::Success)
 }
 
+/// Explicit capability probe for the real-mount case: CAP_SYS_ADMIN
+/// (bit 21) in this process's effective set, read from /proc/self/status.
+/// The mount skip is gated on this probe alone, so a privileged runner
+/// whose mount always fails (a broken shim passing wrong arguments)
+/// fails CI instead of being reported as an unprivileged refusal.
+fn has_cap_sys_admin() -> bool {
+    let text = match fs::read_to_string("/proc/self/status") {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    for line in text.lines() {
+        if let Some(hex) = line.strip_prefix("CapEff:") {
+            if let Ok(caps) = u64::from_str_radix(hex.trim(), 16) {
+                return caps & (1u64 << 21) != 0;
+            }
+        }
+    }
+    false
+}
+
 /// Spawns a program through the layer and returns its decoded exit.
 fn spawn_and_wait(path: &[u8], args: &[u8]) -> Result<ffi::ExitState, ffi::Errno> {
     let mut pidfd: i32 = -1;
@@ -352,10 +372,11 @@ fn run() -> u32 {
 
     // Mount and namespace operations (16-07, inventory delta D1). The
     // malformed and not-a-mount cases are deterministic everywhere.
-    // A real mount needs CAP_SYS_ADMIN: where the runner has it, the
-    // tmpfs mount must succeed and unmount; where it does not, the
-    // refusal must decode to a named error — reported, not hidden
-    // (the confine-and-exec pattern).
+    // A real mount needs CAP_SYS_ADMIN: where the explicit CapEff probe
+    // (has_cap_sys_admin) finds it, the tmpfs mount must succeed and
+    // unmount — a refusal there is a failure, not a skip; only where
+    // the probe finds no CAP_SYS_ADMIN is the refusal reported as a
+    // skip, and it must still decode to a named error.
     {
         let raw = ffi_shim::yakuza_ffi_mount(b"", b"no-nul-here", b"", 0, b"");
         cases.check(
@@ -381,6 +402,22 @@ fn run() -> u32 {
         cases.check(
             "mount with bytes after the source NUL is EINVAL before any syscall",
             matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        // Overlong paths are not malformed: the heap copy passes them
+        // to the kernel, whose ENAMETOOLONG (36, Unknown) must surface
+        // instead of the former fixed-buffer EINVAL.
+        let mut long_target = vec![b'/'];
+        long_target.extend(vec![b'a'; 5000]);
+        long_target.push(0);
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", &long_target, b"tmpfs\0", 0, b"");
+        cases.check(
+            "mount with a target longer than PATH_MAX is ENAMETOOLONG from the kernel, not EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(36)),
+        );
+        let raw = ffi_shim::yakuza_ffi_umount(&long_target, 0);
+        cases.check(
+            "umount with a target longer than PATH_MAX is ENAMETOOLONG from the kernel, not EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(36)),
         );
         let raw = ffi_shim::yakuza_ffi_umount(b"\0", 0);
         cases.check(
@@ -431,10 +468,15 @@ fn run() -> u32 {
             // EACCES decodes as Access; EPERM (1) has no named case.
             // Any other Unknown errno is a failure below, not a refusal.
             ffi::Errno::Access | ffi::Errno::Unknown(1) => {
-                cases.note(
-                    "mount of tmpfs succeeds where the runner is privileged",
-                    "the runner refuses the mount, decoded losslessly",
-                );
+                if has_cap_sys_admin() {
+                    println!("# mount tmpfs returned raw errno {} despite CAP_SYS_ADMIN", raw);
+                    cases.check("mount of tmpfs succeeds where the runner is privileged", false);
+                } else {
+                    cases.note(
+                        "mount of tmpfs succeeds where the runner is privileged",
+                        "the CapEff probe finds no CAP_SYS_ADMIN, decoded losslessly",
+                    );
+                }
             }
             _other => {
                 println!("# mount tmpfs returned raw errno {}", raw);
