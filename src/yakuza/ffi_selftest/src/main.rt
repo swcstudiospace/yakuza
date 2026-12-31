@@ -457,12 +457,14 @@ fn run() -> u32 {
             "netns persist with a lone-NUL source is EINVAL before any syscall",
             matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
         );
+        // Unprivileged, umount2 refuses EPERM (1, Unknown) before the
+        // path lookup, so that too is the kernel's refusal here.
         let raw = ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0);
         cases.check(
             "umount of a path that is not a mount point is a named error",
             matches!(
                 ffi::decode_errno(raw),
-                ffi::Errno::Invalid | ffi::Errno::NoEntry
+                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Unknown(1)
             ),
         );
         cases.check(
@@ -472,14 +474,64 @@ fn run() -> u32 {
                 ffi::Errno::BadFd
             ),
         );
+        // Unprivileged, the bind mount refuses EPERM (1, Unknown)
+        // before any source path lookup, as the mount cases above.
         let raw = ffi_shim::yakuza_ffi_netns_persist(b"/yakuza-no-such-ns\0", b"/yakuza-no-such-target\0");
         cases.check(
             "netns persist from a missing namespace file is a named error",
             matches!(
                 ffi::decode_errno(raw),
-                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::NotDir
+                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::NotDir | ffi::Errno::Unknown(1)
             ),
         );
+        // The positive case: bind-mount this process's own namespace
+        // file onto an existing temporary file, verify the mount
+        // landed on the target (swapping the shim's source and
+        // target would fail here, where both-missing above could not
+        // tell), then unmount. Privilege-gated on the CapEff
+        // probe exactly as the tmpfs mounts below.
+        let ns_path = std::env::temp_dir().join(format!("yakuza-ffi-netns-{}", process::id()));
+        fs::write(&ns_path, b"").expect("the temporary file the namespace is persisted onto");
+        let mut ns_target = ns_path.as_os_str().as_encoded_bytes().to_vec();
+        ns_target.push(0);
+        let ns_target_str = ns_path.display().to_string();
+        let raw = ffi_shim::yakuza_ffi_netns_persist(b"/proc/self/ns/net\0", &ns_target);
+        match ffi::decode_errno(raw) {
+            ffi::Errno::Success => {
+                cases.check("netns persist onto an existing file succeeds where the runner is privileged", true);
+                let mounted = fs::read_to_string("/proc/self/mountinfo")
+                    .map(|info| info.lines().any(|line| line.split_whitespace().nth(4) == Some(ns_target_str.as_str())))
+                    .unwrap_or(false);
+                cases.check("the persisted namespace file is mounted at the target", mounted);
+                cases.check(
+                    "umount of the persisted namespace file succeeds",
+                    is_success(ffi_shim::yakuza_ffi_umount(&ns_target, 0)),
+                );
+            }
+            ffi::Errno::Access | ffi::Errno::Unknown(1) => {
+                match cap_sys_admin_probe() {
+                    CapProbe::Present => {
+                        println!("# netns persist returned raw errno {} despite CAP_SYS_ADMIN", raw);
+                        cases.check("netns persist onto an existing file succeeds where the runner is privileged", false);
+                    }
+                    CapProbe::Absent => {
+                        cases.note(
+                            "netns persist onto an existing file succeeds where the runner is privileged",
+                            "the CapEff probe proves no CAP_SYS_ADMIN, decoded losslessly",
+                        );
+                    }
+                    CapProbe::Unknown => {
+                        println!("# netns persist returned raw errno {} and the CapEff probe is unknown", raw);
+                        cases.check("netns persist onto an existing file succeeds where the runner is privileged", false);
+                    }
+                }
+            }
+            _other => {
+                println!("# netns persist returned raw errno {}", raw);
+                cases.check("netns persist onto an existing file succeeds where the runner is privileged", false);
+            }
+        }
+        let _ = fs::remove_file(&ns_path);
         let dir = std::env::temp_dir().join(format!("yakuza-ffi-mount-{}", process::id()));
         let _ = fs::create_dir_all(&dir);
         let mut target = dir.as_os_str().as_encoded_bytes().to_vec();
