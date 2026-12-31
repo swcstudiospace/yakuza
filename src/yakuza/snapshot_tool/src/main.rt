@@ -1069,9 +1069,46 @@ fn open_root_dir(path: &Path) -> Run<fs::File> {
         .iter()
         .rposition(|component| matches!(component, Component::Normal(_)));
     if let Some(index) = last_normal {
-        if !components[index + 1..]
+        if components[index + 1..]
             .iter()
             .any(|component| matches!(component, Component::ParentDir))
+        {
+            // F-116: a trailing `..` spelling landed on a directory
+            // `resolved_path` canonicalized (following a symlink at
+            // the effective final component) and the pinned open then
+            // silently followed it. Collapse the trailing `..`s over
+            // the lexical normal components to find the effective
+            // final name, then open that component `O_NOFOLLOW` under
+            // its resolved parent — the same refusal a plain spelling
+            // of that directory gets. Ancestor symlinks in the parent
+            // prefix are still resolved by `resolved_path` (F-129).
+            let mut effective: Vec<&std::ffi::OsStr> = Vec::new();
+            for component in &components {
+                match component {
+                    Component::Normal(name) => effective.push(name),
+                    Component::ParentDir => {
+                        effective.pop();
+                    }
+                    _ => {}
+                }
+            }
+            let Some(final_name) = effective.last() else {
+                return open_dir_pinned_absolute(Path::new("/"));
+            };
+            let mut parent_path = PathBuf::from("/");
+            for name in &effective[..effective.len() - 1] {
+                parent_path.push(name);
+            }
+            let resolved_parent = resolved_path(&parent_path)?;
+            let parent = open_dir_pinned_absolute(&resolved_parent)?;
+            return open_child(&parent, final_name).map_err(|error| {
+                if matches!(error.raw_os_error(), Some(20) | Some(40)) {
+                    Fail::Refused(format!("{} is not a real directory", path.display()))
+                } else {
+                    io_fail(error)
+                }
+            });
+        }
         {
             let final_name = components[index].as_os_str();
             let mut parent_path = PathBuf::from("/");
@@ -1238,27 +1275,51 @@ fn remove_file_pinned(tree: &Path, rel: &str, allow_missing: bool) -> Result<(),
     })
 }
 
-/// Reads a regular file named under a pinned directory fd, bounded.
-fn read_pinned_file(parent: &fs::File, name: &std::ffi::OsStr, max: u64) -> Run<Vec<u8>> {
+/// Opens a regular file named under a pinned directory fd (F-115), so
+/// no ancestor component is ever resolved by name at open time:
+/// `ELOOP`/`ENXIO` and a non-regular `fstat` become `InvalidData`,
+/// other errors (including `NotFound`) propagate unchanged for the
+/// caller's classification.
+fn open_pinned_regular_meta(
+    parent: &fs::File,
+    name: &std::ffi::OsStr,
+    display: &Path,
+) -> io::Result<(fs::File, fs::Metadata)> {
     let path = proc_fd_path(parent).join(name);
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&path)
         .map_err(|error| {
-            if error.kind() == ErrorKind::NotFound
-                || error.raw_os_error() == Some(40)
-                || error.raw_os_error() == Some(6)
-            {
-                Fail::Refused(format!("{} is not a regular file", path.display()))
+            if error.raw_os_error() == Some(40) || error.raw_os_error() == Some(6) {
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("{} is not a regular file", display.display()),
+                )
             } else {
-                io_fail(error)
+                error
             }
         })?;
-    let metadata = file.metadata().map_err(io_fail)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return refused(format!("{} is not a regular file", path.display()));
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{} is not a regular file", display.display()),
+        ));
     }
+    Ok((file, metadata))
+}
+
+/// Reads a regular file named under a pinned directory fd, bounded.
+fn read_pinned_file(parent: &fs::File, name: &std::ffi::OsStr, max: u64) -> Run<Vec<u8>> {
+    let path = proc_fd_path(parent).join(name);
+    let (file, metadata) = open_pinned_regular_meta(parent, name, &path).map_err(|error| {
+        if error.kind() == ErrorKind::NotFound || error.kind() == ErrorKind::InvalidData {
+            Fail::Refused(format!("{} is not a regular file", path.display()))
+        } else {
+            io_fail(error)
+        }
+    })?;
     if metadata.len() > max {
         return refused(format!(
             "{} exceeds the {}-byte size bound",
@@ -1654,8 +1715,11 @@ fn remove_contents_pinned(dir: &fs::File) {
                 Ok(ft) if ft.is_dir() && !ft.is_symlink() => {
                     if let Ok(child) = open_child(dir, &name) {
                         remove_contents_pinned(&child);
+                        // F-118: rmdir the pinned inode via its own
+                        // magic link, never by name (a swap at `name`
+                        // must not redirect the rmdir onto a victim).
+                        let _ = fs::remove_dir(proc_fd_path(&child));
                     }
-                    let _ = fs::remove_dir(&path);
                 }
                 _ => {
                     let _ = fs::remove_file(&path);
@@ -1688,7 +1752,13 @@ impl Drop for StagingArea {
             _ => false,
         };
         if ours {
-            let _ = fs::remove_dir(&named);
+            // F-118: rmdir through this handle's magic link, which
+            // names the pinned inode's own dentry — not `named`,
+            // whose resolution at rmdir time could delete a swapped-in
+            // victim empty directory (stat-to-remove TOCTOU). A swapped
+            // entry makes the pinned inode disconnected and this fails
+            // harmlessly instead.
+            let _ = fs::remove_dir(proc_fd_path(&self.handle));
         }
     }
 }
@@ -2010,10 +2080,13 @@ fn remove_created_if_ours(path: &Path, dev: u64, ino: u64) {
                     held = Some(dir);
                     Some(candidate)
                 } else {
-                    Some(path.to_path_buf())
+                    // F-117: fail closed — never fall back to the
+                    // unverified lexical `/proc/self/fd/...` path,
+                    // whose fd number may have been closed/reused.
+                    None
                 }
             }
-            Err(_) => Some(path.to_path_buf()),
+            Err(_) => None,
         }
     } else {
         let parent_path = if parent.as_os_str().is_empty() {
@@ -3300,7 +3373,20 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
     // symlinked parent is a could-not-check / refusal here, not a
     // not-recorded outcome discovered after the tree was restored.
     check_parent_chain(segment)?;
-    match fs::symlink_metadata(segment) {
+    // F-115: pin the parent first; the type check and the existing-
+    // segment open below go through it, never by lexical `segment`,
+    // so an ancestor swapped after `check_parent_chain` cannot
+    // redirect either outside the intended parent.
+    let seg_parent_path = segment
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let seg_parent_fd = open_root_dir(seg_parent_path)?;
+    let Some(segment_name) = segment.file_name() else {
+        return refused(format!("{} is not a regular file", segment.display()));
+    };
+    let pinned_segment_path = proc_fd_path(&seg_parent_fd).join(&segment_name);
+    match fs::symlink_metadata(&pinned_segment_path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return refused(format!("{} is not a regular file", segment.display()));
@@ -3319,7 +3405,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 // O_NONBLOCK: a FIFO swapped in after the metadata check
                 // must fail the fstat below, never block the open (F-74).
                 .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-                .open(segment)
+                .open(&pinned_segment_path)
                 .map_err(|error| {
                     // F-160: preflight opens read-write precisely so
                     // writability is known before the tree is touched,
@@ -3380,7 +3466,10 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 record,
             })
         }
-        Err(missing_error) if missing_error.kind() == ErrorKind::NotFound => {
+        Err(missing_error)
+            if missing_error.kind() == ErrorKind::NotFound
+                || missing_error.raw_os_error() == Some(36) =>
+        {
             // F-114: a missing segment is created in its parent at append
             // time, so prove that parent writable now (probe-create +
             // pinned unlink) instead of restoring the whole tree first
@@ -3392,9 +3481,13 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             let parent_fd = open_root_dir(parent_path)?;
             let mut probe_checked = false;
             for _ in 0..64 {
-                let attempt = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let probe_name =
-                    format!(".snapshot-preflight-{}-{attempt}", process::id());
+                let _attempt = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+                // F-114: probe under the segment's exact final name,
+                // so an over-`NAME_MAX` segment name fails here
+                // (`ENAMETOOLONG`), before the tree is touched,
+                // instead of proving a short probe name writable and
+                // failing only at append time.
+                let probe_name = segment_name.to_string_lossy().into_owned();
                 let probe_path = proc_fd_path(&parent_fd).join(&probe_name);
                 match fs::OpenOptions::new()
                     .write(true)
@@ -3403,9 +3496,43 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                     .custom_flags(O_NOFOLLOW | O_NONBLOCK)
                     .open(&probe_path)
                 {
-                    Ok(probe) => {
+                    Ok(mut probe) => {
                         let created = probe.metadata().map_err(io_fail)?;
+                        // F-114: write a full record's bytes and sync
+                        // the probe file, then sync the pinned parent,
+                        // all before unlink — so quota/space for the
+                        // append is proved now, and the create/unlink
+                        // pair is durable in that order (a crash cannot
+                        // resurrect the probe at the segment name).
+                        let probe_result = probe
+                            .write_all(&[0u8; ledger::RECORD])
+                            .and_then(|_| probe.sync_all());
                         drop(probe);
+                        if let Err(probe_error) = probe_result {
+                            if fs::symlink_metadata(&probe_path)
+                                .map(|m| {
+                                    !m.file_type().is_symlink()
+                                        && m.is_file()
+                                        && m.dev() == created.dev()
+                                        && m.ino() == created.ino()
+                                })
+                                .unwrap_or(false)
+                            {
+                                let _ = fs::remove_file(&probe_path);
+                                let _ = sync_pinned_dir(&parent_fd);
+                            }
+                            return if is_not_writable(&probe_error)
+                                || matches!(probe_error.raw_os_error(), Some(28) | Some(122))
+                            {
+                                refused(format!(
+                                    "{} is not writable; nothing was restored",
+                                    parent_path.display()
+                                ))
+                            } else {
+                                Err(io_fail(probe_error))
+                            };
+                        }
+                        sync_pinned_dir(&parent_fd).map_err(Fail::Error)?;
                         // Unlink only the inode just created, via the pinned parent.
                         if fs::symlink_metadata(&probe_path)
                             .map(|m| {
@@ -3427,9 +3554,14 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                         break;
                     }
                     Err(probe_error) if probe_error.kind() == ErrorKind::AlreadyExists => {
-                        continue;
+                        return refused(format!(
+                            "the segment changed since it was preflighted; nothing was restored"
+                        ));
                     }
-                    Err(probe_error) if is_not_writable(&probe_error) => {
+                    Err(probe_error)
+                        if is_not_writable(&probe_error)
+                            || matches!(probe_error.raw_os_error(), Some(28) | Some(36) | Some(122)) =>
+                    {
                         return refused(format!(
                             "{} is not writable; nothing was restored",
                             parent_path.display()
@@ -4707,7 +4839,20 @@ fn verify_holds(store: &Path, segment: &Path, at: &ledger::Checkpoint) -> Run<St
     // (exit 2), classified at this single open, not by a second stat
     // after `read_regular` already classified it (which a swap between
     // the read and the re-stat could misclassify).
-    let (segment_file, segment_meta) = open_regular_meta(segment).map_err(|error| {
+    // F-115: read the segment under its pinned parent fd, never by
+    // lexical path, so an ancestor swapped after lock acquisition
+    // (the locks open through their own pinned parents) cannot
+    // redirect this read outside the intended segment.
+    let seg_parent_path = segment
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let seg_parent_fd = open_root_dir(seg_parent_path)?;
+    let Some(segment_name) = segment.file_name() else {
+        return refused(format!("{} is not a regular file", segment.display()));
+    };
+    let (segment_file, segment_meta) =
+        open_pinned_regular_meta(&seg_parent_fd, &segment_name, segment).map_err(|error| {
         if error.kind() == ErrorKind::InvalidData {
             Fail::Refused(error.to_string())
         } else if error.kind() == ErrorKind::NotFound {
@@ -6277,6 +6422,54 @@ mod tests {
         append_segment_record(&segment_path, &mut sapp).unwrap();
         assert!(moved.join("segment").is_file());
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn open_root_dir_trailing_parent_dir_refuses_final_symlink() {
+        // F-116: `link/..` must refuse the symlink as its effective
+        // final component, exactly as the plain `link` spelling does,
+        // while `real/..` over a real directory still opens.
+        let area = Scratch::new("root-trailing-dotdot");
+        let real = area.0.join("real");
+        fs::create_dir(&real).unwrap();
+        let link = area.0.join("link");
+        symlink(&real, &link).unwrap();
+        assert!(matches!(
+            open_root_dir(&link.join("..")),
+            Err(Fail::Refused(_))
+        ));
+        assert!(open_root_dir(&real.join("..")).is_ok());
+    }
+
+    #[test]
+    fn preflight_refuses_overlong_missing_segment_name() {
+        // F-114: a missing segment whose name exceeds `NAME_MAX`
+        // refuses at preflight (the exact-name probe), leaving the
+        // parent empty, instead of restoring then failing to record.
+        let area = Scratch::new("preflight-long-name");
+        let sub = area.0.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let segment_path = sub.join("x".repeat(300));
+        assert!(matches!(
+            preflight_segment(&segment_path),
+            Err(Fail::Refused(_))
+        ));
+        assert_eq!(fs::read_dir(&sub).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn staging_drop_leaves_swapped_victim_dir() {
+        // F-118: the named staging entry replaced by another empty
+        // directory after creation is that victim's, not ours to rmdir.
+        let area = Scratch::new("staging-swap");
+        let tree = area.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        let staged = staging_area(&tree).unwrap();
+        let named = area.0.join(&staged.name);
+        fs::remove_dir(&named).unwrap();
+        fs::create_dir(&named).unwrap();
+        drop(staged);
+        assert!(named.is_dir());
     }
 
     #[test]
