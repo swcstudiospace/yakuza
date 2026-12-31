@@ -672,10 +672,23 @@ fn ensure_dir_chain(base: &Path, dir: &Path) -> Run<()> {
 /// creation order) in `created`, so a failed rollback can prune exactly
 /// the empty directories it introduced — no more, no fewer.
 fn ensure_dir_chain_tracked(base: &Path, dir: &Path, created: &mut Vec<PathBuf>) -> Run<()> {
+    use std::path::Component;
     check_real_dir(base)?;
     let Ok(rel) = dir.strip_prefix(base) else {
         return refused(format!("{} is not under {}", dir.display(), base.display()));
     };
+    // F-117: refuse `.`/`..` relative components (as `pinned_parent` and
+    // `validate_restore_target` do): `open_child` on `..` through
+    // `/proc/self/fd/<pinned-parent>/..` would resolve to the pinned
+    // directory's parent, letting this helper check/create outside `base`.
+    if rel.components().any(|component| {
+        matches!(component, Component::CurDir | Component::ParentDir)
+    }) {
+        return refused(format!(
+            "{} has a component that may not be traversed",
+            dir.display()
+        ));
+    }
     // Pinned creation: each component is opened (or created) relative
     // to the previous directory fd, never by the tree's path name, so
     // a planted symlink at that name is refused by O_NOFOLLOW and a
@@ -1981,14 +1994,37 @@ fn write_new(path: &Path, bytes: &[u8]) -> Run<()> {
                 io_fail(error)
             }
         })?;
+    // F-115: unlink the just-created file on every later failure path
+    // (F-162), not only the still-wrong-mode branch below: a
+    // `set_permissions`, `write_all` or `sync_all` error must not abandon
+    // a half-created, possibly loosely-permissioned file at `path`.
+    let unlink_created = |file: &fs::File| {
+        if let Ok(created) = file.metadata() {
+            remove_created_if_ours(path, created.dev(), created.ino());
+        }
+    };
     // `.mode(0o600)` is masked by the umask (0o777 -> 0000); verify the
     // created mode via fstat and tighten it, as `staging_area` does for
     // directories, so owner-only does not depend on the caller's umask (F-69).
-    let mode = file.metadata().map_err(io_fail)?.permissions().mode();
+    let mode = match file.metadata() {
+        Ok(metadata) => metadata.permissions().mode(),
+        Err(error) => {
+            unlink_created(&file);
+            return Err(io_fail(error));
+        }
+    };
     if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(io_fail)?;
-        let mode = file.metadata().map_err(io_fail)?.permissions().mode();
+        if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            unlink_created(&file);
+            return Err(io_fail(error));
+        }
+        let mode = match file.metadata() {
+            Ok(metadata) => metadata.permissions().mode(),
+            Err(error) => {
+                unlink_created(&file);
+                return Err(io_fail(error));
+            }
+        };
         if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
             // F-162/F-166: the file was already created; do not leave
             // the half-created (and possibly loosely-permissioned,
@@ -2012,8 +2048,14 @@ fn write_new(path: &Path, bytes: &[u8]) -> Run<()> {
             ));
         }
     }
-    file.write_all(bytes).map_err(io_fail)?;
-    file.sync_all().map_err(io_fail)?;
+    if let Err(error) = file.write_all(bytes) {
+        unlink_created(&file);
+        return Err(io_fail(error));
+    }
+    if let Err(error) = file.sync_all() {
+        unlink_created(&file);
+        return Err(io_fail(error));
+    }
     drop(file);
     // Sync the parent directory so the creation is durable. Pinned
     // (`/proc/self/fd/...`) callers sync the pinned parent fd themselves
@@ -3803,6 +3845,17 @@ fn undo_applied(
     }
 }
 
+/// Whether a fresh walk of `tree` equals `expected` items (F-114):
+/// undo only restores applied/removed entries, so a Keep file modified
+/// or a file planted during apply survives it; "tree is as it was" may
+/// be claimed after an undo only when this re-walk proves it.
+fn tree_matches(tree: &Path, expected: &[u8]) -> bool {
+    matches!(
+        tree_files(tree).and_then(recorded),
+        Ok(records) if items(&records) == expected
+    )
+}
+
 fn outcome_of(fail: Fail) -> Outcome {
     match fail {
         Fail::Refused(message) => Outcome::Refused(message),
@@ -3994,9 +4047,16 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             }
         }
     }
-    let staging = match staging_area(tree) {
-        Ok(area) => area,
-        Err(message) => return Outcome::Error(message),
+    // F-116: create staging only when a restore will use it. A
+    // removes-only (or no-op re-run) rollback needs no staged file, so
+    // an unwritable tree parent must not fail it before any record.
+    let staging = if restores.is_empty() {
+        None
+    } else {
+        match staging_area(tree) {
+            Ok(area) => Some(area),
+            Err(message) => return Outcome::Error(message),
+        }
     };
     // F-116: no second `check_disjoint` on `staging.dir` here: it is a
     // `/proc/self/fd/<fd>/<name>` path whose resolution depends on the
@@ -4007,13 +4067,11 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     // a mount point, staging beside the tree root on another
     // filesystem) before touching anything, so a rename/undo can
     // never fail EXDEV mid-apply and leave a partial restore.
-    for rel in restores
-        .iter()
-        .map(|&i| loaded.records[i].rel.as_str())
-        .chain(removes.iter().map(|&i| current[i].rel.as_str()))
-    {
-        if let Err(message) = staging_target_same_device(&staging.handle, tree, rel) {
-            return Outcome::Refused(format!("{message}; nothing was restored"));
+    if let Some(staging) = &staging {
+        for rel in restores.iter().map(|&i| loaded.records[i].rel.as_str()) {
+            if let Err(message) = staging_target_same_device(&staging.handle, tree, rel) {
+                return Outcome::Refused(format!("{message}; nothing was restored"));
+            }
         }
     }
     // F-134: re-walk and compare against the decided current items
@@ -4063,8 +4121,16 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
             // while a created directory remains.
             let prune_failures = prune_created_dirs(tree, &created_dirs, &HashSet::new());
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-                Ok(()) if prune_failures.is_empty() => Outcome::Error(format!(
+                Ok(()) if prune_failures.is_empty() && tree_matches(tree, &current_items) => Outcome::Error(format!(
                     "{message}; earlier changes were rolled back, the tree is as it was"
+                )),
+                Ok(()) if prune_failures.is_empty() => Outcome::NotRecorded(format!(
+                    "{message}; partially restored (removed: {}); tree was not exactly restored: changes outside applied/removed entries (a kept file modified or a file planted during apply) were not undone",
+                    removed
+                        .iter()
+                        .map(|(r, _)| r.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
                 Ok(()) => Outcome::NotRecorded(format!(
                     "{message}; partially restored (removed: {}); created directories were not pruned: {}",
@@ -4107,8 +4173,16 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         if is_dir {
             if let Err(message) = remove_empty_dir_tree(tree, &record.rel, &mut removed_dirs) {
                 return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-                    Ok(()) => Outcome::Error(format!(
+                    Ok(()) if tree_matches(tree, &current_items) => Outcome::Error(format!(
                         "{message}; earlier changes were rolled back, the tree is as it was"
+                    )),
+                    Ok(()) => Outcome::NotRecorded(format!(
+                        "{message}; partially restored (removed: {}); tree was not exactly restored: changes outside applied/removed entries (a kept file modified or a file planted during apply) were not undone",
+                        removed
+                            .iter()
+                            .map(|(r, _)| r.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )),
                     Err(undo) => Outcome::NotRecorded(format!("{message}; undo failed: {undo}")),
                 };
@@ -4121,6 +4195,8 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         let record = &loaded.records[index];
         let target = tree.join(&record.rel);
         let staged = &staged_paths[slot];
+        // F-116: restores is non-empty here, so staging was created.
+        let staging = staging.as_ref().unwrap();
         let failure = match target.parent() {
             Some(parent) => ensure_dir_chain_tracked(tree, parent, &mut created_dirs)
                 .and_then(|()| write_new(staged, &record.bytes))
@@ -4146,8 +4222,16 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
                 });
             }
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-                Ok(()) => Outcome::Error(format!(
+                Ok(()) if tree_matches(tree, &current_items) => Outcome::Error(format!(
                     "{message}; earlier changes were rolled back, the tree is as it was"
+                )),
+                Ok(()) => Outcome::NotRecorded(format!(
+                    "{message}; partially restored (removed: {}); tree was not exactly restored: changes outside applied/removed entries (a kept file modified or a file planted during apply) were not undone",
+                    removed
+                        .iter()
+                        .map(|(rel, _)| rel.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
                 Err(undo) => Outcome::NotRecorded(format!("{message}; undo failed: {undo}")),
             };
@@ -4185,8 +4269,21 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
                 let _ = fs::remove_file(path);
             }
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-                Ok(()) => Outcome::Error(format!(
+                Ok(()) if tree_matches(tree, &current_items) => Outcome::Error(format!(
                     "{message}; earlier restores were rolled back, the tree is as it was"
+                )),
+                Ok(()) => Outcome::NotRecorded(format!(
+                    "{message}; partially restored (applied: {}; removed: {}); tree was not exactly restored: changes outside applied/removed entries (a kept file modified or a file planted during apply) were not undone",
+                    applied
+                        .iter()
+                        .map(|(rel, _)| rel.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    removed
+                        .iter()
+                        .map(|(rel, _)| rel.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
                 Err(undo) => Outcome::NotRecorded(format!(
                     "{message}; partially restored (applied: {}); undo failed: {undo}",
@@ -4228,8 +4325,21 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
                 removed_set.insert(record.rel.clone());
             }
             return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-                Ok(()) => Outcome::Error(format!(
+                Ok(()) if tree_matches(tree, &current_items) => Outcome::Error(format!(
                     "{message}; earlier changes were rolled back, the tree is as it was"
+                )),
+                Ok(()) => Outcome::NotRecorded(format!(
+                    "{message}; partially restored (applied: {}; removed: {}); tree was not exactly restored: changes outside applied/removed entries (a kept file modified or a file planted during apply) were not undone",
+                    applied
+                        .iter()
+                        .map(|(rel, _)| rel.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    removed
+                        .iter()
+                        .map(|(rel, _)| rel.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
                 Err(undo) => Outcome::NotRecorded(format!(
                     "{message}; partially restored (removed: {}); undo failed: {undo}",
