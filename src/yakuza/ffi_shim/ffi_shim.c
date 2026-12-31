@@ -142,7 +142,8 @@ uint32_t yakuza_ffi_spawn(const uint8_t *path, size_t path_len,
                           int32_t *out_pidfd) {
   // NULL with len > 0 (reachable only through the C ABI) is EINVAL,
   // as in wire_dup, rather than a dereference in build_argv.
-  if ((path_len > 0 && path == NULL) || (args_len > 0 && args == NULL)) {
+  if ((path_len > 0 && path == NULL) || (args_len > 0 && args == NULL) ||
+      out_pidfd == NULL) {
     return as_errno(EINVAL);
   }
   char *path_copy = NULL;
@@ -317,7 +318,8 @@ fail: {
 uint32_t yakuza_ffi_confine_and_exec(const uint8_t *path, size_t path_len,
                                      const uint8_t *args, size_t args_len,
                                      uint32_t flags, int32_t *out_pidfd) {
-  if ((path_len > 0 && path == NULL) || (args_len > 0 && args == NULL)) {
+  if ((path_len > 0 && path == NULL) || (args_len > 0 && args == NULL) ||
+      out_pidfd == NULL) {
     return as_errno(EINVAL);
   }
   char *path_copy = NULL;
@@ -382,7 +384,7 @@ uint32_t yakuza_ffi_confine_and_exec(const uint8_t *path, size_t path_len,
 // wait: reaps the process a pidfd names and fills the 8-byte exit
 // structure ffi's parse_exit decodes (kind, core bit, code or signal).
 uint32_t yakuza_ffi_wait(int32_t pidfd, uint8_t *out_status, size_t out_len) {
-  if (out_len != 8) {
+  if (out_len != 8 || out_status == NULL) {
     return as_errno(EINVAL);
   }
   siginfo_t info;
@@ -715,16 +717,20 @@ uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
   }
-  if (out_len != 16) {
+  if (out_len != 16 || out_cookie == NULL) {
     return as_errno(EINVAL);
   }
-  unsigned long cookie[2] = {0, 0};
+  // Fixed 16-byte buffer, not unsigned long[2]: on ILP32 an
+  // unsigned long is 4 bytes, so copying 16 bytes from that array
+  // would read past it. The kernel writes its two unsigned longs
+  // at this address; the zero-fill keeps any unwritten tail zero
+  // rather than leaking stack bytes into the caller's cookie.
+  uint8_t cookie[16] = {0};
   if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, 0, (unsigned long)scope,
             (unsigned long)cookie) != 0) {
     return current_errno();
   }
-  memset(out_cookie, 0, 16);
-  memcpy(out_cookie, cookie, 16);
+  memcpy(out_cookie, cookie, sizeof(cookie));
   return 0;
 }
 
@@ -736,6 +742,9 @@ uint32_t yakuza_ffi_close(int32_t fd) {
 }
 
 uint32_t yakuza_ffi_mmap_anon(size_t len, uint32_t prot, uintptr_t *out_addr) {
+  if (out_addr == NULL) {
+    return as_errno(EINVAL);
+  }
   void *at = mmap(NULL, len, (int)prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (at == MAP_FAILED) {
     return current_errno();
@@ -749,6 +758,9 @@ uint32_t yakuza_ffi_mmap_anon(size_t len, uint32_t prot, uintptr_t *out_addr) {
 // listed munmap (§2.3).
 uint32_t yakuza_ffi_mmap_file(int32_t fd, uint64_t offset, size_t len,
                               uint32_t prot, uintptr_t *out_addr) {
+  if (out_addr == NULL) {
+    return as_errno(EINVAL);
+  }
   void *at = mmap(NULL, len, (int)prot, MAP_SHARED, fd, (off_t)offset);
   if (at == MAP_FAILED) {
     return current_errno();
@@ -772,6 +784,9 @@ uint32_t yakuza_ffi_mprotect(uintptr_t addr, size_t len, uint32_t prot) {
 }
 
 uint32_t yakuza_ffi_kvm_open(int32_t *out_fd) {
+  if (out_fd == NULL) {
+    return as_errno(EINVAL);
+  }
   int fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
   if (fd < 0) {
     return current_errno();
@@ -781,6 +796,9 @@ uint32_t yakuza_ffi_kvm_open(int32_t *out_fd) {
 }
 
 uint32_t yakuza_ffi_kvm_api_version(int32_t fd, uint32_t *out_version) {
+  if (out_version == NULL) {
+    return as_errno(EINVAL);
+  }
   int version = ioctl(fd, KVM_GET_API_VERSION, 0);
   if (version < 0) {
     return current_errno();
@@ -790,6 +808,9 @@ uint32_t yakuza_ffi_kvm_api_version(int32_t fd, uint32_t *out_version) {
 }
 
 uint32_t yakuza_ffi_kvm_create_vm(int32_t fd, int32_t *out_vmfd) {
+  if (out_vmfd == NULL) {
+    return as_errno(EINVAL);
+  }
   int vmfd = ioctl(fd, KVM_CREATE_VM, (unsigned long)0);
   if (vmfd < 0) {
     return current_errno();
@@ -800,6 +821,9 @@ uint32_t yakuza_ffi_kvm_create_vm(int32_t fd, int32_t *out_vmfd) {
 
 uint32_t yakuza_ffi_kvm_create_vcpu(int32_t vmfd, uint32_t vcpu_id,
                                     int32_t *out_cpufd) {
+  if (out_cpufd == NULL) {
+    return as_errno(EINVAL);
+  }
   int cpufd = ioctl(vmfd, KVM_CREATE_VCPU, (unsigned long)vcpu_id);
   if (cpufd < 0) {
     return current_errno();
@@ -813,7 +837,7 @@ uint32_t yakuza_ffi_kvm_create_vcpu(int32_t vmfd, uint32_t vcpu_id,
 // userspace_addr (u64), each little-endian as the host reads them.
 uint32_t yakuza_ffi_kvm_set_memory_region(int32_t vmfd, const uint8_t *region,
                                           size_t region_len) {
-  if (region_len != 32) {
+  if (region_len != 32 || region == NULL) {
     return as_errno(EINVAL);
   }
   struct kvm_userspace_memory_region parsed;
@@ -836,7 +860,7 @@ uint32_t yakuza_ffi_kvm_set_memory_region(int32_t vmfd, const uint8_t *region,
 // parse_kvm_exit decodes. An ioctl failure (for example EINTR when a
 // signal arrives) is the returned errno, not an exit.
 uint32_t yakuza_ffi_kvm_run(int32_t cpufd, uint8_t *out_exit, size_t out_len) {
-  if (out_len != 4) {
+  if (out_len != 4 || out_exit == NULL) {
     return as_errno(EINVAL);
   }
   int size = ioctl(cpufd, KVM_GET_VCPU_MMAP_SIZE, 0);
@@ -877,7 +901,7 @@ uint32_t yakuza_ffi_kvm_irq_line(int32_t vmfd, uint32_t irq, uint32_t level) {
 // eventfd the caller passes separately, never one the shim invents.
 uint32_t yakuza_ffi_kvm_ioeventfd(int32_t vmfd, int32_t fd,
                                   const uint8_t *spec, size_t spec_len) {
-  if (spec_len != 24) {
+  if (spec_len != 24 || spec == NULL) {
     return as_errno(EINVAL);
   }
   struct kvm_ioeventfd parsed;
@@ -913,6 +937,9 @@ uint32_t yakuza_ffi_send_fds(int32_t sock, const int32_t *fds, size_t fds_len,
   if (fds_len == 0 || fds_len > 253) {
     return as_errno(EINVAL);
   }
+  if (fds == NULL || out_count == NULL) {
+    return as_errno(EINVAL);
+  }
   char byte = 0;
   struct iovec iov = {.iov_base = &byte, .iov_len = 1};
   size_t control_len = CMSG_SPACE(sizeof(int32_t) * fds_len);
@@ -943,6 +970,9 @@ uint32_t yakuza_ffi_send_fds(int32_t sock, const int32_t *fds, size_t fds_len,
 uint32_t yakuza_ffi_recv_fds(int32_t sock, int32_t *out_fds, size_t out_len,
                              uint32_t *out_count) {
   if (out_len == 0 || out_len > 253) {
+    return as_errno(EINVAL);
+  }
+  if (out_fds == NULL || out_count == NULL) {
     return as_errno(EINVAL);
   }
   char byte = 0;
