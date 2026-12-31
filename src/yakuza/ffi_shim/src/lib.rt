@@ -12,8 +12,13 @@
 //! - The result is the raw `errno` value of the operation, as a `u32`:
 //!   0 is success and any other value is the error itself, unmapped.
 //!   Linux errno values are small; the bound `result < 4096` is the
-//!   shim's own guarantee, and the proved side (`ffi::decode_errno`)
-//!   decodes every value in that range losslessly, named or `Unknown`.
+//!   shim's own guarantee (`as_errno` passes values below 4096 through
+//!   unchanged — so shim-internal EINVAL 22 and ENOMEM 12 reach the
+//!   proved side with those raw values — and maps anything at or
+//!   above 4096 to ENOSYS 38), and the proved side
+//!   (`ffi::decode_errno`) decodes every value in that range
+//!   losslessly, named or `Unknown`. The selftest asserts the raw
+//!   22/12 encodings from these shim-internal paths.
 //! - An output parameter is written only on success (result 0). On an
 //!   error the caller's value is unchanged, so a caller can preset a
 //!   sentinel and must still account for both slots (§2.2).
@@ -77,9 +82,14 @@ unsafe extern "C" {
     /// `fstype` and `data` cross in the layer's wire form. An empty
     /// `source` or `fstype` (an empty buffer, or a lone NUL) crosses
     /// as an allocated empty string — the dummy source a fresh
-    /// mount accepts, since the kernel rejects NULL there — while
-    /// an empty `data` buffer crosses as NULL and a lone-NUL `data`
-    /// as ""; `target` must name a path. Empty `source`/`fstype`
+    /// mount accepts, since the kernel rejects NULL there (both
+    /// spellings give "" there, so they agree). Contract for
+    /// `data`: the empty buffer is the ONLY empty wire form and it
+    /// crosses as NULL; a lone-NUL `data` is EINVAL, so no "" data
+    /// form is reachable and the two spellings of "empty" cannot
+    /// silently mean NULL vs "" — callers wanting no data pass b"",
+    /// and non-empty data must include its terminator. `target`
+    /// must name a path. Empty `source`/`fstype`
     /// are forwarded as "" unconditionally and the kernel's
     /// do_mount precedence (MS_REMOUNT, then MS_BIND, then MS_MOVE,
     /// else fresh) returns its own errno; no shim flag-word guard.

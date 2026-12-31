@@ -415,11 +415,10 @@ uint32_t yakuza_ffi_pidfd_signal(int32_t pidfd, uint32_t signal) {
 // manager. These are not the confinement set of a container start
 // (that is confine_and_exec); they are named operations of their own,
 // under the same rules: strings cross in the layer's wire form (a
-// NUL-terminated byte string; an empty buffer is NULL for mount
-// data but an allocated "" for mount source/fstype, which the
-// kernel requires non-NULL, and a lone NUL is "" for data too),
-// every failure is the raw errno, and
-// nothing is retried.
+// NUL-terminated byte string; for mount data the ONLY empty form is
+// the empty buffer, which crosses as NULL, and a lone NUL is EINVAL
+// — see wire_dup), every failure is the raw errno, and nothing is
+// retried.
 //
 // Reads the wire length of one string argument: the index of its NUL,
 // or -1 when the buffer holds no NUL or holds bytes after that NUL
@@ -453,11 +452,12 @@ static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
 // string. Mode 2 is for mount source/fstype: the kernel's
 // copy_mount_string rejects NULL for a fresh mount, while "" is the
 // dummy source it accepts, so an empty buffer there must cross as ""
-// and never as NULL. A lone NUL is EINVAL only in mode 0; in modes 1
-// and 2 it is the allocated empty string, so the documented wire
-// form b"\0" for an empty data string is accepted like source/
-// fstype (mode 1's empty buffer remains NULL, keeping both forms
-// reachable).
+// and never as NULL. Contract for empty mount data (mode 1): the
+// empty buffer is the ONLY empty wire form and crosses as NULL; a
+// lone NUL is EINVAL, so no "" data form is reachable and the two
+// spellings of "empty" cannot silently mean different things. (In
+// mode 2 both spellings give "" unconditionally, so they agree.)
+// A lone NUL is therefore EINVAL in modes 0 and 1, "" only in 2.
 static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
                          char **out) {
   *out = NULL;
@@ -477,7 +477,7 @@ static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
     return 0;
   }
   size_t n = 0;
-  if (wire_len(bytes, len, &n) != 0 || (n == 0 && empty_mode == 0)) {
+  if (wire_len(bytes, len, &n) != 0 || (n == 0 && empty_mode != 2)) {
     return as_errno(EINVAL);
   }
   if (n >= SIZE_MAX) {
@@ -495,9 +495,10 @@ static uint32_t wire_dup(const uint8_t *bytes, size_t len, int empty_mode,
 
 // mount(2): attaches the filesystem `source` names (or, with an empty
 // source, the filesystem type alone) at `target`, with the caller's
-// MS_* flag word and the filesystem's own data bytes (an empty data
-// buffer is NULL and a lone NUL is ""; otherwise the data is the
-// NUL-terminated string the filesystem expects). An empty source or
+// MS_* flag word and the filesystem's own data bytes (the empty data
+// buffer is the only empty form and is NULL; a lone NUL is EINVAL;
+// otherwise the data is the NUL-terminated string the filesystem
+// expects, terminator included). An empty source or
 // fstype crosses as "" —
 // never NULL, which the kernel rejects for a fresh mount. Empty
 // source/fstype are forwarded as "" unconditionally: the kernel's

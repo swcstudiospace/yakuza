@@ -51,10 +51,12 @@ fn is_success(raw: u32) -> bool {
 /// (bit 21) in this process's effective set, read from /proc/self/status.
 /// Tri-state: only a parsed CapEff without bit 21 is Absent; a status
 /// file that cannot be read or parsed is Unknown, never Absent. The
-/// mount skip is gated on Absent alone, so a privileged runner whose
-/// mount always fails (a broken shim passing wrong arguments) — or
-/// whose probe cannot be read — fails CI instead of being reported
-/// as an unprivileged refusal.
+/// mount skip is gated on Present alone: Absent skips, and Unknown
+/// also skips (noted, raw errno printed) — an environment without a
+/// readable CapEff (hidepid, masked proc, non-Linux) cannot prove
+/// privilege, so conflating probe failure with shim failure would
+/// fail CI flakily despite a correctly refusing shim. Only a proven
+/// Present whose mount still refuses EPERM/EACCES fails CI.
 enum CapProbe {
     Present,
     Absent,
@@ -78,22 +80,26 @@ fn cap_sys_admin_probe() -> CapProbe {
     CapProbe::Unknown
 }
 
-/// Decodes one mountinfo field's octal escapes (`\040` for space,
-/// `\011` for tab, `\012` for newline, `\134` for backslash): the
-/// kernel escapes those bytes in mountinfo, so a raw display path
-/// containing one never compares equal to the field as printed.
+/// Decodes one mountinfo field's octal escapes: only the four the
+/// kernel emits (`\040` space, `\011` tab, `\012` newline, `\134`
+/// backslash) are decoded. Any other backslash use is rejected as
+/// an escape and copied literally, so a literal backslash-digit
+/// sequence in a target can never false-match a decoded byte.
 fn decode_mountinfo_field(field: &str) -> Vec<u8> {
     let bytes = field.as_bytes();
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let d1 = bytes[i + 1];
-            let d2 = bytes[i + 2];
-            let d3 = bytes[i + 3];
-            if d1 >= b'0' && d1 <= b'7' && d2 >= b'0' && d2 <= b'7' && d3 >= b'0' && d3 <= b'7' {
-                let val = ((d1 - b'0') as u16) * 64 + ((d2 - b'0') as u16) * 8 + ((d3 - b'0') as u16);
-                out.push(val as u8);
+            let decoded = match &bytes[i + 1..i + 4] {
+                b"040" => Some(b' '),
+                b"011" => Some(b'\t'),
+                b"012" => Some(b'\n'),
+                b"134" => Some(b'\\'),
+                _ => None,
+            };
+            if let Some(byte) = decoded {
+                out.push(byte);
                 i += 4;
                 continue;
             }
@@ -293,6 +299,15 @@ fn run() -> u32 {
                 ffi::Errno::Invalid
             ),
         );
+        // Raw encoding: an over-limit length returns ENOMEM (12)
+        // through as_errno/current_errno, <4096, decoding to NoMemory
+        // — the same passthrough shim-internal ENOMEM/EINVAL take.
+        let mut huge_addr: usize = 0;
+        let raw = ffi_shim::yakuza_ffi_mmap_anon(1usize << 62, 3, &mut huge_addr);
+        cases.check(
+            "an over-limit mapping length is ENOMEM (raw 12)",
+            raw == 12 && matches!(ffi::decode_errno(raw), ffi::Errno::NoMemory),
+        );
     }
     {
         let path = std::env::temp_dir().join(format!("yakuza-ffi-selftest-{}", process::id()));
@@ -407,25 +422,34 @@ fn run() -> u32 {
         let _ = fs::remove_file(&path);
     }
 
+    // Mountinfo decoder: only kernel-emitted escapes decode; other
+    // backslash uses stay literal (no false-match on \041 etc.).
+    cases.check(
+        "mountinfo decoder decodes the kernel escapes and rejects others",
+        decode_mountinfo_field("a\\040b\\011c\\012d\\134e").as_slice() == b"a b\tc\nd\\e"
+            && decode_mountinfo_field("a\\041b\\99c\\").as_slice() == b"a\\041b\\99c\\",
+    );
+
     // Mount and namespace operations (16-07, inventory delta D1). The
     // malformed and not-a-mount cases are deterministic everywhere.
     // A real mount needs CAP_SYS_ADMIN: where the explicit CapEff probe
     // (cap_sys_admin_probe) finds it Present, the tmpfs mount must
     // succeed and unmount — a refusal there is a failure, not a skip;
-    // only where the probe proves it Absent is the refusal reported
-    // as a skip (an Unknown probe fails too), and it must still
-    // decode to a named error.
+    // where the probe proves it Absent, or cannot read CapEff at all
+    // (Unknown: hidepid, masked proc, non-Linux), the refusal is
+    // reported as a skip, and it must still decode to a named error.
     {
         // EPERM (Unknown(1)) is the kernel's unprivileged pre-check in
-        // mount/umount before path handling, so it is accepted only
-        // where the probe proves CAP_SYS_ADMIN Absent; on a privileged
-        // (or unprobeable) runner EPERM for these cases is a shim
-        // error and must fail, as in the positive cases below.
-        let cap_absent = matches!(cap_sys_admin_probe(), CapProbe::Absent);
+        // mount/umount before path handling, so it is accepted where
+        // the probe does not prove CAP_SYS_ADMIN Present (Absent, or
+        // Unknown when CapEff is unreadable); on a proven-privileged
+        // runner EPERM for these cases is a shim error and must fail,
+        // as in the positive cases below.
+        let cap_absent = !matches!(cap_sys_admin_probe(), CapProbe::Present);
         let raw = ffi_shim::yakuza_ffi_mount(b"", b"no-nul-here", b"", 0, b"");
         cases.check(
-            "mount with an unterminated target is EINVAL before any syscall",
-            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+            "mount with an unterminated target is EINVAL (raw 22) before any syscall",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"", b"", b"", 0, b"");
         cases.check(
@@ -454,13 +478,13 @@ fn run() -> u32 {
             matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
                 || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
-        // A lone-NUL data buffer is the wire form of the empty data
-        // string and must reach the kernel as "", not shim EINVAL.
+        // Contract: the empty data buffer is the only empty form
+        // (NULL); a lone NUL is shim EINVAL (raw 22), so "" data is
+        // unreachable and the spellings cannot diverge.
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"\0");
         cases.check(
-            "mount with a lone-NUL data reaches the kernel as an empty string",
-            matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
-                || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+            "mount with a lone-NUL data is EINVAL (raw 22) in the shim",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0garbage", b"/yakuza-no-such-mount\0", b"tmpfs\0", 0, b"");
         cases.check(
@@ -570,7 +594,10 @@ fn run() -> u32 {
                     }
                     CapProbe::Unknown => {
                         println!("# netns persist returned raw errno {} and the CapEff probe is unknown", raw);
-                        cases.check("netns persist onto an existing file succeeds where the runner is privileged", false);
+                        cases.note(
+                            "netns persist onto an existing file succeeds where the runner is privileged",
+                            "the CapEff probe is unknown (unreadable /proc/self/status), refusal decoded losslessly",
+                        );
                     }
                 }
             }
@@ -615,15 +642,17 @@ fn run() -> u32 {
             matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry | ffi::Errno::Access)
                 || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
         );
+        let raw = ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0x8000_0000);
         cases.check(
-            "umount flags above INT_MAX are EINVAL rather than truncated negative",
-            matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0x8000_0000)), ffi::Errno::Invalid),
+            "umount flags above INT_MAX are EINVAL (raw 22) rather than truncated negative",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
         );
         {
             let dev_null = fs::File::open("/dev/null").expect("an open descriptor for the setns nstype case");
+            let raw = ffi_shim::yakuza_ffi_setns(dev_null.as_raw_fd(), 0x8000_0000);
             cases.check(
-                "setns nstype above INT_MAX is EINVAL rather than truncated negative",
-                matches!(ffi::decode_errno(ffi_shim::yakuza_ffi_setns(dev_null.as_raw_fd(), 0x8000_0000)), ffi::Errno::Invalid),
+                "setns nstype above INT_MAX is EINVAL (raw 22) rather than truncated negative",
+                raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
             );
         }
         cases.check(
@@ -657,7 +686,10 @@ fn run() -> u32 {
                     }
                     CapProbe::Unknown => {
                         println!("# mount tmpfs returned raw errno {} and the CapEff probe is unknown", raw);
-                        cases.check("mount of tmpfs succeeds where the runner is privileged", false);
+                        cases.note(
+                            "mount of tmpfs succeeds where the runner is privileged",
+                            "the CapEff probe is unknown (unreadable /proc/self/status), refusal decoded losslessly",
+                        );
                     }
                 }
             }
@@ -698,7 +730,10 @@ fn run() -> u32 {
                     }
                     CapProbe::Unknown => {
                         println!("# mount empty-source tmpfs returned raw errno {} and the CapEff probe is unknown", raw);
-                        cases.check("mount of tmpfs with an empty source succeeds where the runner is privileged", false);
+                        cases.note(
+                            "mount of tmpfs with an empty source succeeds where the runner is privileged",
+                            "the CapEff probe is unknown (unreadable /proc/self/status), refusal decoded losslessly",
+                        );
                     }
                 }
             }
