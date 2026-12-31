@@ -1367,4 +1367,4 @@ fn main() {
         process::exit(sched_core_fresh_share_probe(&argv[2], &argv[3]));
     }
     process::exit(run() as i32);
-}
+}}
