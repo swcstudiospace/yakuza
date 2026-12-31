@@ -41,7 +41,7 @@ phase adds exactly three artefacts, in the established proved-core shape
    manifest format, its chaining, its binding to a ledger checkpoint,
    and the restore decision. This is where correctness lives.
 2. **`//snapshot_tool`** — a Rattle binary in the Rust dialect: the file
-   system around the core (walk a tree, store blobs, write files back,
+   system around the core (walk a tree, mirror it in a store, write files back,
    append the rollback record to a ledger segment). Checked for memory
    safety, no contract; its tests say what it does, as with
    `ledger_verify`.
@@ -96,14 +96,15 @@ digest would collide in the manifest; the shell checks the full sorted
 path list for duplicates before capture, and SHA-256 collision is the
 same assumption the ledger already rests on.
 
-The core carries its own `sha256` module, copied from
-`ledger/src/sha256.rt` (same source, attributed in the file header). The
-ledger's module is private to its crate (`mod sha256;` in
-`ledger/src/lib.rt`), so reuse by copy is the only route that does not
-change Phase 7's landed surface; the copy is pinned by the same
-cross-implementation digest vectors `ledger_verify`'s tests use
-(computed with Python's hashlib), so a divergence between the two copies
-fails a test, not a snapshot.
+The core carries its own `sha256` module. The ledger's module is
+private to its crate (`mod sha256;` in `ledger/src/lib.rt`) and digests
+only a 43-byte record, so it cannot be reused as it stands; the core's
+module generalises its compression rounds (same constants, same ring
+schedule) to a byte string of any length, and is pinned by
+cross-implementation digest vectors (FIPS 180-4 examples and Python
+hashlib outputs, as `ledger_verify`'s tests pin the ledger's), so a
+divergence fails a test, not a snapshot. (Amendment recorded at unit
+12-02, where the generalisation was found necessary.)
 
 ### 2.2 Binding to a ledger checkpoint (W3-05)
 
@@ -184,16 +185,23 @@ paths byte-wise, and refuses if two paths digest-collide in the sorted
 list or any single file exceeds the size bound (2^31 bytes — a recorded
 state is read whole, as `ledger_verify` reads its segment; the bound is
 named here so the refusal is a rule, not a surprise). Writes into
-`<store>`: one blob per distinct content digest (`blobs/<hex>`), and
-`manifest` (header + entries) built through the core. The checkpoint
+`<store>`: a `files/` mirror of the tree and `manifest` (header +
+entries) built through the core. The mirror is how a rollback knows the
+paths — the manifest holds only path digests — and it is not trusted:
+loading a store rebuilds the item list from the mirror and requires it
+to equal the manifest's item list byte for byte, with every mirrored
+file digesting to its recorded content digest and length, before
+anything is believed. (Store layout amended at unit 12-02: a
+digest-keyed blob store cannot name the paths a rollback must write.)
+The checkpoint
 arguments are the ledger checkpoint the snapshot binds to, supplied by
 the caller from the ledger's holder — the tool never invents one.
 
 ### 3.2 `verify <store> <count> <head>`
 
 Re-reads the manifest, checks `holds` against the supplied checkpoint,
-then re-digests every blob the manifest names and compares content
-digest and length. Exit 0 holds, 1 refused, 2 could-not-check — the
+then rebuilds the item list from the `files/` mirror and requires it
+to equal the manifest's, file digests and lengths included. Exit 0 holds, 1 refused, 2 could-not-check — the
 `ledger_verify` exit discipline.
 
 ### 3.3 `rollback <tree> <store> <count> <head> <segment-file>`
@@ -204,7 +212,7 @@ In order, and each step refuses the whole rollback on failure:
    touched yet.
 2. **Decide**: digest the current tree, run the core's `decide`. A
    refusal here still leaves `<tree>` untouched.
-3. **Apply**: for each Restore, write the blob's bytes to a temporary
+3. **Apply**: for each Restore, write the mirrored file's bytes to a temporary
    file in the same directory and rename over the target (a crash
    mid-apply never leaves a half-written file at a recorded path); for
    each Remove, unlink. Directories are created as needed for restores
@@ -234,7 +242,7 @@ is amended in the same PR.
 Not just the happy path. Each is a named test in unit 12-03's test module
 or a leg of unit 12-04's script:
 
-1. A blob's byte changed after capture → verify and rollback refuse;
+1. A mirrored file's byte changed after capture → verify and rollback refuse;
    tree untouched.
 2. A manifest entry byte changed → `holds` fails → refusal.
 3. The supplied checkpoint differs from the bound one (count or head) →
