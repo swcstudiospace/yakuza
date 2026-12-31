@@ -167,104 +167,12 @@ fn kernel_has_sched_core() -> Option<bool> {
             }
         }
     }
-    // /proc/config.gz is gzip-compressed and std has no decoder here;
-    // decompress it through a piped child process instead of a
-    // temporary file: no shell redirection, no by-name reopen, and
-    // no TMPDIR race. The read is bounded (same cap as
-    // read_text_file), the child's stdout is dropped before it is
-    // killed and waited for, and a failed or oversized read
-    // continues to the next program, so a huge or crafted
-    // config.gz cannot exhaust memory or hang this case and a
-    // gzip-specific failure cannot prevent the zcat attempt; only
-    // a successful bounded read that yields a config returns
-    // early, and failing that both attempts fail closed (None).
-    // The config path is a fixed argv element, never
-    // interpolated into a shell string.
-    const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
-    // Open /proc/config.gz once (non-blocking, so a FIFO cannot
-    // block the open), verify that descriptor is a regular file,
-    // and feed that descriptor to the decompressor on stdin: the
-    // child never re-opens the path by name, so swapping the path
-    // for a FIFO after the check cannot block it in open() (which
-    // the kill after the read would never reach). A missing or
-    // non-regular path spawns nothing and fails closed.
-    let mut gz_file: Option<fs::File> = None;
-    let mut gz_identity: Option<(u64, u64)> = None;
-    if let Ok(file) = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open("/proc/config.gz")
-    {
-        if let Ok(metadata) = file.metadata() {
-            if metadata.is_file() {
-                gz_identity = Some((metadata.dev(), metadata.ino()));
-                gz_file = Some(file);
-            }
-        }
-    }
-    for program in ["/bin/gzip", "/usr/bin/gzip", "/bin/zcat", "/usr/bin/zcat"] {
-        let identity = match gz_identity {
-            Some(identity) => identity,
-            None => break,
-        };
-        let source = match gz_file.as_mut() {
-            Some(file) => file,
-            None => break,
-        };
-        if source.seek(SeekFrom::Start(0)).is_err() {
-            continue;
-        }
-        let stdin_file = match source.try_clone() {
-            Ok(file) => file,
-            Err(_) => continue,
-        };
-        let mut command = process::Command::new(program);
-        if program == "/bin/gzip" || program == "/usr/bin/gzip" {
-            command.arg("-dc");
-        }
-        // No file argument: gzip/zcat decompress stdin, i.e. the
-        // verified descriptor above, never the path by name.
-        command.stdin(process::Stdio::from(stdin_file));
-        command.stdout(process::Stdio::piped());
-        command.stderr(process::Stdio::null());
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(_) => continue,
-        };
-        let mut bytes: Vec<u8> = Vec::new();
-        let read_ok = match child.stdout.take() {
-            Some(stdout) => {
-                let mut limited = stdout.take(MAX_CONFIG_BYTES + 1);
-                let ok = limited.read_to_end(&mut bytes).is_ok();
-                // Drop the capped reader (and with it the child's
-                // stdout pipe) explicitly, before kill/wait below:
-                // closing the read end gives a producer blocked on
-                // a full pipe SIGPIPE instead of leaving wait()
-                // blocked on a still-running child.
-                drop(limited);
-                ok
-            }
-            None => false,
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        if read_ok && (bytes.len() as u64) <= MAX_CONFIG_BYTES {
-            match sched_core_config(&String::from_utf8_lossy(&bytes)) {
-                Some(found) => {
-                    // Break only after evidence is recorded;
-                    // without an identity, fall through to the
-                    // next decompressor instead of losing this
-                    // source.
-                    if gz_identity.is_some() {
-                        evidence.push((found, identity));
-                        break;
-                    }
-                }
-                None => {}
-            }
-        }
-        continue;
-    }
+    // /proc/config.gz is not used as evidence: it is gzip-compressed,
+    // and the pinned Rattle dialect std has neither a gzip decoder
+    // nor std::process::Command (the bodies step rejects both), so
+    // this source cannot be read in this dialect. Failing closed
+    // (no evidence from it) is the honest outcome; the plain-text
+    // sources above are the corroboration this function has.
     corroborated_config(&evidence)
 }
 
@@ -328,7 +236,7 @@ fn stat_group_session(text: &str) -> Option<(u64, u64)> {
     let mut fields = rest.split_whitespace();
     fields.next()?;
     fields.next()?;
-    Some((parse_decimal_u64(fields.next()?), parse_decimal_u64(fields.next()?)?))
+    Some((parse_decimal_u64(fields.next()?)?, parse_decimal_u64(fields.next()?)?))
 }
 
 /// Member probe for scopes 2/3, spawned by the setsid leader
