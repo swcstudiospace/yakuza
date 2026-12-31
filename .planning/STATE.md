@@ -458,3 +458,22 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   write-back and the downstream freeze). 17-06 stays gated on
   Gate A (FND-05's baseline record) and Gate B (16-06's boundary
   freeze).
+
+## W5 build: unit 17-05 landed - structural end-to-end (2026-12-31)
+
+- PR #55: toolchain/test-e2e-structural.sh registers the built
+  //shimd and //seamd in a throwaway containerd and Docker
+  configuration in the exact D-C shapes (DC-SWITCH.md steps 5-6,
+  paths inside the throwaway tree), validates both files parse and
+  name the built binary, runs the binary -version action, the
+  baseline suite --dry-run, the seam lifecycle against the
+  registered helper, and the harness structural run; a new CI leg
+  "Structural end-to-end" is wired into the gate.
+- Recorded as structural, never as parity (phase-16-plan 3.4): no
+  guest started, no daemon restarted, nothing outside the
+  throwaway tree written. The runtime core is a proved library
+  exercised by the Rattle leg; the registration surface of this
+  phase is the shim, as the baseline registration names it.
+- Next unit: 17-07 (evidence write-back and the downstream
+  freeze). 17-06 stays gated on Gate A (FND-05) and Gate B
+  (16-06).

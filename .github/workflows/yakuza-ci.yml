@@ -208,6 +208,37 @@ jobs:
           chmod +x "$RUNNER_TEMP/seam/seamd" "$RUNNER_TEMP/seam/seamcheck"
           src/yakuza/toolchain/test-seam.sh "$RUNNER_TEMP/seam/seamd" "$RUNNER_TEMP/seam/seamcheck"
 
+  # Phase 17 (unit 17-05): the structural end-to-end — the built
+  # shim and seam helper registered in a throwaway containerd and
+  # Docker configuration (the D-C shape), the suite's dry-run and
+  # the harness's structural run against them. Structural evidence,
+  # never parity.
+  e2e-structural:
+    name: Structural end-to-end
+    needs: rattle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-shimd-x86_64
+          path: ${{ runner.temp }}/shimd
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: yakuza-seam-x86_64
+          path: ${{ runner.temp }}/seam
+      - name: Register the built shim in a throwaway configuration and run the structural suite
+        run: |
+          set -euo pipefail
+          chmod +x "$RUNNER_TEMP/shimd/containerd-shim-kata-v2" "$RUNNER_TEMP/seam/seamd" "$RUNNER_TEMP/seam/seamcheck"
+          src/yakuza/toolchain/test-e2e-structural.sh "$RUNNER_TEMP/shimd/containerd-shim-kata-v2" \
+            "$RUNNER_TEMP/seam/seamd" "$RUNNER_TEMP/seam/seamcheck"
+
   ledger-proof:
     name: Expander proof of the ledger
     needs: rattle
@@ -442,7 +473,7 @@ jobs:
   gate:
     name: Yakuza CI
     needs:
-      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural, shim-structural, seam-structural]
+      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural, shim-structural, seam-structural, e2e-structural]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -465,6 +496,7 @@ jobs:
           PARITY: ${{ needs.harness-structural.result }}
           SHIM: ${{ needs.shim-structural.result }}
           SEAM: ${{ needs.seam-structural.result }}
+          E2E: ${{ needs.e2e-structural.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -487,6 +519,7 @@ jobs:
             [[ "$EVM" == success ]] || fail "The EXPchain witness test did not pass: $EVM"
             [[ "$SHIM" == success ]] || fail "The Phase 17 shim protocol fixtures did not pass: $SHIM"
             [[ "$SEAM" == success ]] || fail "The Phase 17 hypervisor seam fixtures did not pass: $SEAM"
+            [[ "$E2E" == success ]] || fail "The Phase 17 structural end-to-end did not pass: $E2E"
             exit 0
           fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.
