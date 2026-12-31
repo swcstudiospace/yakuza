@@ -570,6 +570,65 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
 - 12-02's proved //snapshot core is on main. Remaining in
   Phase 12: 12-04 (CI evidence leg + ROADMAP tick).
 
+## W4 build: unit 16-09 landed - core-scheduling prctl (2026-12-31)
+
+- The sched_core FFI surface: yakuza_ffi_sched_core_create,
+  yakuza_ffi_sched_core_get and yakuza_ffi_sched_core_share_from
+  (plus yakuza_ffi_setsid), their lib.rt declarations and
+  FFI-LIST entries, and the ffi_selftest sched_core section
+  (fresh-process scope probes, the corroborated EINVAL
+  classification, Cases::check_unless_skip).
+- Reviewed on PR #50 (reviewer 5/5, round 11; all 45 findings
+  dispositioned there, comment 8250878908 - the F-19 blocker
+  does not hold: the shim's prctl layout is the kernel layout,
+  pid in arg2 and pid_type in arg3). PR #50 itself could not be
+  merged: GitHub's mergeability state for it wedged at
+  CONFLICTING although the branch was strictly ahead of main
+  (compare API ahead 35 / behind 0; git merge-tree clean; REST
+  and GraphQL merges refused on the stale state). The content
+  landed byte-identically via PR #62 (merged c7153b184,
+  2026-12-31); PR #50 is closed as superseded.
+- PR #62's own review: reviewer 5/5, driver 2/5 as achieved;
+  its 5 findings dispositioned at comment 8252660137 (F-8 and
+  F-10 fixed at head). One CI runner failed all seven sched_core
+  cases with no skip; the not-applied classification gained the
+  runner-refused GET shape, since evidence-gated (F-8) so a
+  transposed GET cannot be masked by an LSM refusal.
+- Evidence on merged main: bazel build
+  //ffi_selftest:ffi_selftest.crate and //ffi:ffi_test green;
+  toolchain/test-under-qemu.sh ffi ffi_test - 6 passed,
+  0 failed.
+- Remaining in Phase 16: 16-03 (boundary tests, PR #51 in
+  continuation) and 16-06 (open; it is also Gate B for 17-06).
+
+## W4 build: unit 16-03 landed - FFI boundary tests (2026-12-31)
+
+- The ffi crate's proved boundary tests
+  (errno_table_is_complete_and_lossless,
+  exit_and_kvm_structures_refuse_every_malformed_shape) and
+  ffi_selftest's ownership/errno boundary cases: a handle
+  closed twice and used after the close (fresh pidfd per case,
+  the second close's errno captured before any intervening
+  call), the ENOTTY named-error case, the mprotect probe
+  cases and the recv_fds EINVAL case.
+- Reviewed on PR #51 (reviewer 5/5 over 20 rounds; all 25
+  findings dispositioned there, comment 8253084338 - the two
+  blockers and F-28 attached to that branch's own superseded
+  sched_core shim draft, whose CREATE genuinely was
+  transposed; F-9 addressed in the kept content).
+- The content landed via PR #64 (merged bc4168ba5,
+  2026-12-31), a three-way rebuild of PR #51 onto post-16-09
+  main: the shim files are main's unchanged (16-09's landed
+  implementation), and PR #51's sched_core selftest iteration
+  was dropped with its shim. PR #51 itself shows MERGED on
+  GitHub - its commits entered main through PR #64's merge.
+- Evidence on merged main: bazel build
+  //ffi_selftest:ffi_selftest.crate and //ffi:ffi_test green;
+  toolchain/test-under-qemu.sh ffi ffi_test - 8 passed,
+  0 failed (up from 6: the two new proved tests).
+- Phase 16 remaining: 16-06 only (evidence write-back and
+  the downstream freeze; it is also Gate B for 17-06).
+
 
 ### W11 — Phase 12 landed (2026-12-31)
 

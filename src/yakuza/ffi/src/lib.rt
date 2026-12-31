@@ -91,6 +91,13 @@ pub fn decode_errno(raw: u32) -> Errno
     } else if raw == 95 {
         Errno::NotSupported
     } else {
+        // Every unnamed value is preserved, including >= 4096: the
+        // shim contract bounds legal returns (`ensures { result <
+        // 4096 }`, and C `as_errno` maps kernel values >= 4096 to
+        // ENOSYS before crossing), but this decoder does not mirror
+        // that mask. A raw >= 4096 reaching here (a future errno, or
+        // a contract-violating/corrupt value) is carried as
+        // `Unknown(raw)`, never silently collapsed to `NoSys`.
         Errno::Unknown(raw)
     }
 }
@@ -306,10 +313,9 @@ fn errno_decoding_is_lossless() {
     assert!(matches!(decode_errno(13), Errno::Access));
     assert!(matches!(decode_errno(19), Errno::NoDevice));
     assert!(matches!(decode_errno(38), Errno::NoSys));
-    match decode_errno(4242) {
-        Errno::Unknown(raw) => assert!(raw == 4242),
-        _ => panic!(),
-    }
+    // 4242 is outside the shim's < 4096 contract, but the number is
+    // still preserved losslessly, never collapsed to ENOSYS.
+    assert!(matches!(decode_errno(4242), Errno::Unknown(4242)));
     assert!(errno_is_ok(0));
     assert!(!errno_is_ok(22));
 }
@@ -361,6 +367,75 @@ fn confinement_and_spawn_forms_are_checked() {
     assert!(spawn_path_valid(b"/bin/true\0"));
     assert!(!spawn_path_valid(b""));
     assert!(!spawn_path_valid(b"/bin/true"));
+}
+
+#[test]
+fn errno_table_is_complete_and_lossless() {
+    // Every named case of the §2.2 table, by its raw value (16-03:
+    // each named case the layer can produce is decoded by name,
+    // including raw 0/`Success`).
+    assert!(matches!(decode_errno(0), Errno::Success));
+    assert!(matches!(decode_errno(2), Errno::NoEntry));
+    assert!(matches!(decode_errno(3), Errno::NoProcess));
+    assert!(matches!(decode_errno(4), Errno::Interrupted));
+    assert!(matches!(decode_errno(5), Errno::Io));
+    assert!(matches!(decode_errno(9), Errno::BadFd));
+    assert!(matches!(decode_errno(11), Errno::Again));
+    assert!(matches!(decode_errno(12), Errno::NoMemory));
+    assert!(matches!(decode_errno(13), Errno::Access));
+    assert!(matches!(decode_errno(16), Errno::Busy));
+    assert!(matches!(decode_errno(17), Errno::Exist));
+    assert!(matches!(decode_errno(19), Errno::NoDevice));
+    assert!(matches!(decode_errno(20), Errno::NotDir));
+    assert!(matches!(decode_errno(21), Errno::IsDir));
+    assert!(matches!(decode_errno(22), Errno::Invalid));
+    assert!(matches!(decode_errno(28), Errno::NoSpace));
+    assert!(matches!(decode_errno(34), Errno::Range));
+    assert!(matches!(decode_errno(38), Errno::NoSys));
+    assert!(matches!(decode_errno(95), Errno::NotSupported));
+    // Unnamed values are carried, never collapsed (§2.2): the number
+    // itself survives the round trip, at the edges of the range too.
+    match decode_errno(1) {
+        Errno::Unknown(raw) => assert!(raw == 1),
+        _ => panic!(),
+    }
+    match decode_errno(25) {
+        Errno::Unknown(raw) => assert!(raw == 25),
+        _ => panic!(),
+    }
+    match decode_errno(4095) {
+        Errno::Unknown(raw) => assert!(raw == 4095),
+        _ => panic!(),
+    }
+    // The < 4096 boundary itself: 4095 above is the last value the
+    // shim contract can legally return, but values at and past it —
+    // up to `u32::MAX` — are still preserved as `Unknown(raw)`, not
+    // mirrored to the C `as_errno` ENOSYS mask, so no number is lost.
+    assert!(matches!(decode_errno(4096), Errno::Unknown(4096)));
+    assert!(matches!(decode_errno(4294967295u32), Errno::Unknown(4294967295)));
+}
+
+#[test]
+fn exit_and_kvm_structures_decode_sampled_shapes() {
+    // Sampled shapes only: the named well-formed variants below
+    // (e.g. Signalled(0), KvmHypercall, KvmFailEntry) and a few
+    // malformed shapes (kind 0/3, a nonzero trailing byte, short
+    // and long KVM structures) decode to their named cases. This
+    // does not sweep every malformed shape or prove totality.
+    // (The first version chained matches over field-extracting
+    // patterns and large arithmetic; the checker could not discharge
+    // those goals — CI run 52894378189 — so it keeps to the forms
+    // the crate's other tests use.)
+    assert!(matches!(parse_exit(&[0, 0, 0, 0, 0, 0, 0, 0]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[3, 0, 0, 7, 0, 0, 0, 0]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[1, 0, 0, 1, 0, 0, 1, 0]), ExitState::ExitInvalid));
+    assert!(matches!(parse_exit(&[2, 0, 0, 0, 0, 0, 0, 0]), ExitState::Signalled(0)));
+    assert!(matches!(parse_kvm_exit(&[3, 0, 0, 0]), KvmExit::KvmHypercall));
+    assert!(matches!(parse_kvm_exit(&[5, 0, 0, 0]), KvmExit::KvmHlt));
+    assert!(matches!(parse_kvm_exit(&[9, 0, 0, 0]), KvmExit::KvmFailEntry));
+    assert!(matches!(parse_kvm_exit(&[10, 0, 0, 0]), KvmExit::KvmIntr));
+    assert!(matches!(parse_kvm_exit(&[]), KvmExit::KvmInvalid));
+    assert!(matches!(parse_kvm_exit(&[2, 0, 0, 0, 0]), KvmExit::KvmInvalid));
 }
 
 #[test]
