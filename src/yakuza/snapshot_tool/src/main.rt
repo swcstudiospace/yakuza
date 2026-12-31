@@ -1852,6 +1852,70 @@ fn restore_bytes_with_area(
     rename_pinned(&staged, tree, rel)
 }
 
+/// Unlinks `path` only if it still names the `(dev, ino)` inode just
+/// created (F-132): the unlink goes through the pinned parent fd, never
+/// by lexical path alone. For a `/proc/self/fd/<pinned-parent>/<name>`
+/// path `open_root_dir` on the parent refuses its final (magic-link)
+/// component, so the parent is reopened through that proc path (verified
+/// by dev/ino against the named parent), falling back to `path` itself —
+/// whose parent component is already the pinned fd — held while removed.
+fn remove_created_if_ours(path: &Path, dev: u64, ino: u64) {
+    let ours = |candidate: &Path| {
+        fs::symlink_metadata(candidate)
+            .map(|m| m.dev() == dev && m.ino() == ino)
+            .unwrap_or(false)
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let mut held: Option<fs::File> = None;
+    let pinned: Option<PathBuf> = if parent.starts_with("/proc/self/fd") {
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_DIRECTORY | O_NONBLOCK)
+            .open(parent)
+        {
+            Ok(dir) => {
+                let verified = fs::metadata(parent)
+                    .map(|m| {
+                        dir.metadata()
+                            .map(|d| d.dev() == m.dev() && d.ino() == m.ino() && d.is_dir())
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                let candidate = proc_fd_path(&dir).join(name);
+                if verified {
+                    held = Some(dir);
+                    Some(candidate)
+                } else {
+                    Some(path.to_path_buf())
+                }
+            }
+            Err(_) => Some(path.to_path_buf()),
+        }
+    } else {
+        let parent_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        match open_root_dir(parent_path) {
+            Ok(dir) => {
+                let candidate = proc_fd_path(&dir).join(name);
+                held = Some(dir);
+                Some(candidate)
+            }
+            Err(_) => None,
+        }
+    };
+    if let Some(pinned) = pinned {
+        if ours(&pinned) {
+            let _ = fs::remove_file(&pinned);
+        }
+    }
+    let _ = &held;
+}
+
 /// Writes bytes to a new file, refusing to replace anything or follow a link.
 /// Owner-only (`0600`): recorded bytes may be sensitive, so they must not
 /// take the umask default. Synced before returning, so a manifest written
@@ -1889,28 +1953,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> Run<()> {
             // through the reopened pinned parent fd if the direct
             // unlink fails.
             if let Ok(created) = file.metadata() {
-                let ours = |candidate: &Path| {
-                    fs::symlink_metadata(candidate)
-                        .map(|m| m.dev() == created.dev() && m.ino() == created.ino())
-                        .unwrap_or(false)
-                };
-                // F-118: unlink exclusively through the pinned parent
-                // fd after the dev/ino check on the pinned name, never
-                // by lexical `path`: a swap between check and unlink
-                // by path could delete a victim inode.
-                if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                    let parent_path = if parent.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        parent
-                    };
-                    if let Ok(parent_dir) = open_root_dir(parent_path) {
-                        let pinned = proc_fd_path(&parent_dir).join(name);
-                        if ours(&pinned) {
-                            let _ = fs::remove_file(&pinned);
-                        }
-                    }
-                }
+                // F-118/F-132: unlink exclusively through the pinned
+                // parent fd (for `/proc/self/fd/...` paths, through the
+                // pinned parent that path already names) after the
+                // dev/ino check, never by lexical `path` alone.
+                remove_created_if_ours(path, created.dev(), created.ino());
             }
             return error(format!(
                 "{}: cannot restrict permissions to 0600",
@@ -2383,6 +2430,91 @@ fn tighten_created_file_mode(file: &fs::File, path: &Path) -> Run<()> {
     Ok(())
 }
 
+/// Opens an existing lock file read-only, repairing a mode-`0000` lock
+/// left by a crash between `create_new` under umask `0777` and tightening
+/// (F-131): the read-only open fails `EACCES`, so an `O_PATH|O_NOFOLLOW`
+/// handle pins the same inode and owner bits are restored through its
+/// `/proc/self/fd/<fd>` name only after its target's dev/ino are verified
+/// to be that handle's inode, then the file is reopened read-only. An
+/// unrepairable loose lock (e.g. another user's) is a refusal, not exit 2.
+/// `Ok(None)` means the lock vanished (raced deletion); caller may create.
+fn open_existing_lock_readonly(path: &Path) -> Run<Option<fs::File>> {
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => return Ok(Some(file)),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(6) || error.raw_os_error() == Some(40) => {
+            return refused(format!("{} is not a regular file", path.display()));
+        }
+        Err(error) if error.raw_os_error() == Some(13) => {
+            // EACCES: fall through to the O_PATH repair below.
+            let _ = error;
+        }
+        Err(error) => return Err(io_fail(error)),
+    }
+    let pinned_file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH | O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if matches!(error.raw_os_error(), Some(6) | Some(40)) => {
+            return refused(format!("{} is not a regular file", path.display()));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_fail(error)),
+    };
+    let pinned = pinned_file.metadata().map_err(io_fail)?;
+    if !pinned.is_file() {
+        return refused(format!("{} is not a regular file", path.display()));
+    }
+    let mode = pinned.permissions().mode();
+    if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
+        let proc_path = proc_fd_path(&pinned_file);
+        let verified = fs::metadata(&proc_path)
+            .map(|m| m.dev() == pinned.dev() && m.ino() == pinned.ino() && m.is_file())
+            .unwrap_or(false);
+        let repaired = verified
+            && (pinned_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .is_ok()
+                || fs::set_permissions(&proc_path, fs::Permissions::from_mode(0o600)).is_ok());
+        if !repaired {
+            return refused(format!(
+                "{}: cannot restrict permissions to 0600",
+                path.display()
+            ));
+        }
+        let after = pinned_file.metadata().map_err(io_fail)?;
+        let mode = after.permissions().mode();
+        if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
+            return refused(format!(
+                "{}: cannot restrict permissions to 0600",
+                path.display()
+            ));
+        }
+    }
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) if matches!(error.raw_os_error(), Some(6) | Some(40)) => {
+            refused(format!("{} is not a regular file", path.display()))
+        }
+        Err(error) if error.raw_os_error() == Some(13) => refused(format!(
+            "{}: cannot restrict permissions to 0600",
+            path.display()
+        )),
+        Err(error) => Err(io_fail(error)),
+    }
+}
+
 /// Opens the lock file at `path`: read-only when one already exists
 /// (F-94: an exclusive `flock` works on an `O_RDONLY` fd, as in
 /// `acquire_blocking_segment_lock`, F-148, so a mode-`0400` lock file
@@ -2415,12 +2547,10 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
         Err(error) => return Err(io_fail(error)),
     };
     if existing {
-        match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-            .open(path)
-        {
-            Ok(file) => {
+        // F-131: `open_existing_lock_readonly` repairs a mode-`0000`
+        // lock via `O_PATH` instead of failing `EACCES` forever.
+        match open_existing_lock_readonly(path) {
+            Ok(Some(file)) => {
                 // F-126: check the opened handle's type before any
                 // chmod through it, as the racer-created branch below
                 // and `apply_existing_mode` do: a FIFO or directory
@@ -2460,13 +2590,9 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
                 }
                 return Ok(file);
             }
-            // ENXIO: a FIFO swapped in at the lock path.
-            Err(error) if error.raw_os_error() == Some(6) => {
-                return refused(format!("{} is not a regular file", path.display()));
-            }
             // Raced deletion: fall through and create it below.
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(io_fail(error)),
+            Ok(None) => {}
+            Err(fail) => return Err(fail),
         }
     }
     match fs::OpenOptions::new()
@@ -2487,18 +2613,12 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             // A racer created it through the pinned parent first:
-            // open that same inode read-only, never a second one.
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-                .open(path)
-                .map_err(|error| {
-                    if matches!(error.raw_os_error(), Some(6) | Some(40)) {
-                        Fail::Refused(format!("{} is not a regular file", path.display()))
-                    } else {
-                        io_fail(error)
-                    }
-                })?;
+            // open that same inode read-only (F-131: repairing a
+            // mode-`0000` racer lock via `O_PATH`), never a second one.
+            let file = match open_existing_lock_readonly(path)? {
+                Some(file) => file,
+                None => return error(format!("{} vanished after creation", path.display())),
+            };
             if !file.metadata().map_err(io_fail)?.is_file() {
                 let _ = &parent_fd;
                 return refused(format!("{} is not a regular file", path.display()));
@@ -3137,12 +3257,28 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
     let mut may_be_present = false;
     let result = (|| -> Result<(), String> {
     let mut owned: Option<fs::File> = None;
+    let mut owned_parent: Option<fs::File> = None;
     if sapp.file.is_none() {
-        // F-138: re-validate the parent chain pinned immediately
-        // before creation; `preflight_segment`'s check is stale after
-        // the long apply window, and a symlinked parent planted since
-        // must not redirect the create into its target.
-        check_parent_chain(segment).map_err(fail_text)?;
+        // F-138/F-130: pin the parent fd and hold it through creation;
+        // a symlinked ancestor swapped in after a dropped check must
+        // not redirect `O_CREAT` outside the intended parent. Creation
+        // goes through `/proc/self/fd/<pinned-parent>/<name>`.
+        let parent_path_owned;
+        let parent_path = match segment.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => {
+                parent_path_owned = PathBuf::from(".");
+                &parent_path_owned
+            }
+        };
+        let parent_fd = walk_dir_chain_pinned(parent_path, false).map_err(fail_text)?;
+        let Some(segment_name) = segment.file_name() else {
+            return Err(AppendFail::NotRecorded(format!(
+                "{} has no file name",
+                segment.display()
+            )));
+        };
+        let pinned_segment = proc_fd_path(&parent_fd).join(segment_name);
         // Read as well as append, like the preflighted existing-segment
         // handle: verification below re-reads through this handle, and a
         // write-only one would fail that read and truncate the record back.
@@ -3157,7 +3293,7 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
             .create_new(true)
             .mode(0o600)
             .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-            .open(segment)
+            .open(&pinned_segment)
             .map_err(|error| {
                 if error.kind() == ErrorKind::AlreadyExists {
                     "the segment changed since it was preflighted; the record was not appended".to_string()
@@ -3203,6 +3339,7 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
             return Err(fail_text(fail));
         }
         owned = Some(file);
+        owned_parent = Some(parent_fd);
     }
     let file = match sapp.file.as_mut() {
         Some(file) => file,
@@ -3400,17 +3537,12 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
     // (as `write_new`/`write_new_pinned` do for creations), or on power
     // loss the directory entry can be lost while the record it holds is
     // reported as recorded.
-    if owned.is_some() {
-        let parent = segment
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        sync_dir(parent).map_err(|fail| {
+    if let Some(parent_fd) = owned_parent.as_ref() {
+        // F-130: sync the pinned parent held through creation, never
+        // the lexical parent (which may have been swapped since).
+        parent_fd.sync_all().map_err(|error| {
             may_be_present = true;
-            format!(
-                "syncing the segment's parent directory after creating it: {}",
-                fail_text(fail)
-            )
+            format!("syncing the segment's parent directory after creating it: {error}")
         })?;
     }
     Ok(())
@@ -4078,8 +4210,32 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     };
     if let Some(message) = final_mismatch {
         return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
-            Ok(()) => Outcome::Error(format!(
-                "{message}; earlier changes were rolled back, the tree is as it was"
+            // F-129: undo only restores applied/removed entries; a Keep
+            // file modified or a file planted during apply survives it.
+            // Claim "as it was" only if a re-walk equals the original
+            // current items; otherwise report not exactly restored.
+            Ok(())
+                if matches!(
+                    tree_files(tree).and_then(recorded),
+                    Ok(restored) if items(&restored) == current_items
+                ) =>
+            {
+                Outcome::Error(format!(
+                    "{message}; earlier changes were rolled back, the tree is as it was"
+                ))
+            }
+            Ok(()) => Outcome::NotRecorded(format!(
+                "{message}; partially restored (applied: {}; removed: {}); tree was not exactly restored: changes outside applied/removed entries (a kept file modified or a file planted during apply) were not undone",
+                applied
+                    .iter()
+                    .map(|(rel, _)| rel.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                removed
+                    .iter()
+                    .map(|(rel, _)| rel.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )),
             Err(undo) => Outcome::NotRecorded(format!(
                 "{message}; partially restored (applied: {}; removed: {}); undo failed: {undo}",
@@ -5006,6 +5162,46 @@ mod tests {
         // is exactly the record asked about (indistinguishable from a
         // concurrent identical writer's).
         assert!(!tail_is_record_prefix(&mut file, base.len() as u64, &other));
+    }
+
+    #[test]
+    fn a_mode_0000_lock_is_repaired_and_a_proc_fd_half_created_file_is_unlinked() {
+        // F-131/F-132 regression pins.
+        use std::os::unix::fs::PermissionsExt as _;
+        let area = Scratch::new("mode0000-lock-proc-cleanup");
+        let lock_path = area.write("x.snapshot-lock", b"stale\n");
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let file = open_lock_file(&lock_path).unwrap();
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(file);
+        let dir = open_root_dir(&area.0).unwrap();
+        let staged = proc_fd_path(&dir).join("victim");
+        write_new(&staged, b"x\n").unwrap();
+        let created = fs::metadata(&staged).unwrap();
+        remove_created_if_ours(&staged, created.dev(), created.ino() + 1);
+        assert!(staged.exists());
+        remove_created_if_ours(&staged, created.dev(), created.ino());
+        assert!(!fs::symlink_metadata(&staged).is_ok());
+    }
+
+    #[test]
+    fn a_missing_segment_is_not_created_through_a_swapped_parent() {
+        // F-130: parent swapped for a symlink after preflight; append
+        // must refuse and create nothing outside the intended parent.
+        let area = Scratch::new("segment-swapped-parent");
+        let segdir = area.0.join("segdir");
+        fs::create_dir(&segdir).unwrap();
+        let segment_path = segdir.join("segment");
+        let mut sapp = preflight_segment(&segment_path).unwrap();
+        let outside = area.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::rename(&segdir, area.0.join("segdir-real")).unwrap();
+        symlink(&outside, &segdir).unwrap();
+        assert!(append_segment_record(&segment_path, &mut sapp).is_err());
+        assert!(!outside.join("segment").exists());
     }
 
     #[test]
