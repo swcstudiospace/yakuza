@@ -5,10 +5,17 @@
 //! The compression rounds are the ledger's (`ledger/src/sha256.rt`, same
 //! constants, same ring schedule), generalised from that module's single
 //! 43-byte record to any input: full 64-byte blocks are compressed as they
-//! come, and the tail is padded into one or two final blocks held in a
-//! fixed buffer. It never panics and it ends. That it computes SHA-256 is
-//! not proved: the tests in `snapshot_tool` compare it with digests from
-//! another implementation (FIPS vectors and Python's hashlib).
+//! come, and the tail is padded into one or two final blocks. It never
+//! panics and it ends. That it computes SHA-256 is not proved: the tests
+//! in `snapshot_tool` compare it with digests from another implementation
+//! (FIPS vectors and Python's hashlib).
+//!
+//! The shapes here are the ones the proof tactic discharges: fixed-size
+//! blocks move by `try_from` and by constant-index copies, never by a
+//! length-checked copy from a variable slice, and the ring is built word
+//! by word, as in the ledger module — an earlier form that filled the
+//! ring and the padding through enumerating loops left goals the tactic
+//! does not prove (unit 12-02's first CI run).
 
 /// The round constants: the first 32 bits of the fractional parts of the cube roots of the
 /// first 64 primes.
@@ -31,11 +38,25 @@ const START: [u32; 8] = [
 
 /// One block of the compression function, in the ledger module's ring form.
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut ring: [u32; 16] = [0; 16];
-    for (index, word) in ring.iter_mut().enumerate() {
-        let at = 4 * index;
-        *word = u32::from_be_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
-    }
+    // The message schedule needs only the last 16 words, so they are kept in a ring.
+    let mut ring: [u32; 16] = [
+        u32::from_be_bytes([block[0], block[1], block[2], block[3]]),
+        u32::from_be_bytes([block[4], block[5], block[6], block[7]]),
+        u32::from_be_bytes([block[8], block[9], block[10], block[11]]),
+        u32::from_be_bytes([block[12], block[13], block[14], block[15]]),
+        u32::from_be_bytes([block[16], block[17], block[18], block[19]]),
+        u32::from_be_bytes([block[20], block[21], block[22], block[23]]),
+        u32::from_be_bytes([block[24], block[25], block[26], block[27]]),
+        u32::from_be_bytes([block[28], block[29], block[30], block[31]]),
+        u32::from_be_bytes([block[32], block[33], block[34], block[35]]),
+        u32::from_be_bytes([block[36], block[37], block[38], block[39]]),
+        u32::from_be_bytes([block[40], block[41], block[42], block[43]]),
+        u32::from_be_bytes([block[44], block[45], block[46], block[47]]),
+        u32::from_be_bytes([block[48], block[49], block[50], block[51]]),
+        u32::from_be_bytes([block[52], block[53], block[54], block[55]]),
+        u32::from_be_bytes([block[56], block[57], block[58], block[59]]),
+        u32::from_be_bytes([block[60], block[61], block[62], block[63]]),
+    ];
 
     let mut a = state[0];
     let mut b = state[1];
@@ -95,35 +116,43 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 /// The digest of `data`.
 pub fn digest(data: &[u8]) -> [u8; 32] {
     let mut state = START;
-    for chunk in data.chunks_exact(64) {
-        let mut block = [0u8; 64];
-        block.copy_from_slice(chunk);
-        compress(&mut state, &block);
-    }
-
-    // The tail: what is left after the full blocks, a one bit, zeros, and the length in bits.
-    let tail = data.len() % 64;
-    let mut padded = [0u8; 128];
-    for (index, byte) in padded.iter_mut().enumerate() {
-        if index < tail {
-            *byte = data[data.len() - tail + index];
+    let mut blocks = data.chunks_exact(64);
+    for chunk in &mut blocks {
+        // A chunk of `chunks_exact(64)` is 64 bytes by construction; the
+        // `Err` arm is the conversion saying so, and skips nothing real.
+        if let Ok(block) = <[u8; 64]>::try_from(chunk) {
+            compress(&mut state, &block);
         }
     }
-    padded[tail] = 0x80;
-    let blocks = if tail < 56 { 1 } else { 2 };
-    let bits = (data.len() as u64).wrapping_mul(8).to_be_bytes();
-    for (index, byte) in bits.iter().enumerate() {
-        padded[blocks * 64 - 8 + index] = *byte;
+
+    // The tail: what is left after the full blocks, a one bit, zeros, and
+    // the length in bits, in one final block if the length fits and two
+    // if it does not.
+    let tail = blocks.remainder();
+    let mut block = [0u8; 64];
+    for index in 0..tail.len() {
+        block[index] = tail[index];
     }
-    for chunk in padded.chunks_exact(64).take(blocks) {
-        let mut block = [0u8; 64];
-        block.copy_from_slice(chunk);
+    block[tail.len()] = 0x80;
+    let bits = (data.len() as u64).wrapping_mul(8).to_be_bytes();
+    if tail.len() < 56 {
+        block[56..64].copy_from_slice(&bits);
         compress(&mut state, &block);
+    } else {
+        compress(&mut state, &block);
+        let mut last = [0u8; 64];
+        last[56..64].copy_from_slice(&bits);
+        compress(&mut state, &last);
     }
 
     let mut out = [0u8; 32];
-    for (index, word) in state.iter().enumerate() {
-        out[4 * index..4 * index + 4].copy_from_slice(&word.to_be_bytes());
-    }
+    out[0..4].copy_from_slice(&state[0].to_be_bytes());
+    out[4..8].copy_from_slice(&state[1].to_be_bytes());
+    out[8..12].copy_from_slice(&state[2].to_be_bytes());
+    out[12..16].copy_from_slice(&state[3].to_be_bytes());
+    out[16..20].copy_from_slice(&state[4].to_be_bytes());
+    out[20..24].copy_from_slice(&state[5].to_be_bytes());
+    out[24..28].copy_from_slice(&state[6].to_be_bytes());
+    out[28..32].copy_from_slice(&state[7].to_be_bytes());
     out
 }

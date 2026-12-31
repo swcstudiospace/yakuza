@@ -245,7 +245,12 @@ pub fn decide_recorded(manifest: &[u8], current: &[u8], index: usize) -> Option<
     match find(current, &path(&item)) {
         None => Some(Act::Restore),
         Some(at) => {
-            let Ok(now) = <[u8; ITEM]>::try_from(&current[at * ITEM..(at + 1) * ITEM]) else {
+            // The item is reached the way the manifest's was, by counting
+            // chunks: indexing the slice by `at * ITEM` leaves overflow
+            // goals the proof tactic does not discharge (12-02's first CI
+            // run), and `find` has already established the item is there.
+            let chunk = current.chunks_exact(ITEM).nth(at)?;
+            let Ok(now) = <[u8; ITEM]>::try_from(chunk) else {
                 return None;
             };
             if now[..] == item[..] {
