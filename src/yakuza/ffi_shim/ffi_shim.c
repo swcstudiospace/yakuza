@@ -688,8 +688,8 @@ uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
   }
-  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0,
-            (unsigned long)scope, 0) != 0) {
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, (unsigned long)scope, 0,
+            0) != 0) {
     return current_errno();
   }
   return 0;
@@ -705,8 +705,8 @@ uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
   if (pid == 0 || scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
   }
-  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_SHARE_FROM, (unsigned long)pid,
-            (unsigned long)scope, 0) != 0) {
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_SHARE_FROM, (unsigned long)scope,
+            (unsigned long)pid, 0) != 0) {
     return current_errno();
   }
   return 0;
@@ -730,7 +730,7 @@ uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
   // (on ILP32 unsigned long is 4 bytes, so sizeof(cookie) is 8 and
   // the upper 8 bytes stay zero rather than leaking stack bytes).
   unsigned long cookie[2] = {0, 0};
-  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, 0, (unsigned long)scope,
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, (unsigned long)scope, 0,
             (unsigned long)cookie) != 0) {
     return current_errno();
   }

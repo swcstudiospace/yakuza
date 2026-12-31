@@ -769,11 +769,12 @@ fn run() -> u32 {
                     is_success(raw) && cookie.iter().any(|b| *b != 0),
                 );
             }
-            // Only the errnos a kernel without core scheduling is
-            // documented to return (EINVAL/ENOSYS/EOPNOTSUPP) are an
-            // expected refusal; any other value (including Unknown)
-            // falls through to a failure below.
-            ffi::Errno::Invalid | ffi::Errno::NoSys | ffi::Errno::NotSupported => {
+            // Only ENOSYS/EOPNOTSUPP unambiguously indicate a kernel
+            // without core scheduling; EINVAL is also the result for
+            // invalid prctl arguments, so it must fail below rather
+            // than mask a shim argument error. Any other value
+            // (including Unknown) likewise falls through to a failure.
+            ffi::Errno::NoSys | ffi::Errno::NotSupported => {
                 cases.note(
                     "a created cookie reads back non-zero",
                     "the runner's kernel refuses core scheduling, decoded losslessly",
@@ -844,7 +845,12 @@ fn run() -> u32 {
                     let _ = ffi_shim::yakuza_ffi_close(pidfd);
                     cases.note("ownership: wait after close is EBADF", "skipped: setup wait failed (recorded above)");
                 } else if !is_success(ffi_shim::yakuza_ffi_close(pidfd)) {
-                    cases.note("ownership: wait after close is EBADF", "skipped: setup close failed");
+                    // Setup close failed, so the pidfd is still open:
+                    // record that failure, clean up with one close,
+                    // and only then skip the probe.
+                    cases.check("ownership: close before wait after close succeeds", false);
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.note("ownership: wait after close is EBADF", "skipped: setup close failed (recorded above)");
                 } else {
                     // Probe immediately (reusing the pre-close `status`
                     // buffer): capture the errno before any allocation
@@ -873,7 +879,12 @@ fn run() -> u32 {
                     let _ = ffi_shim::yakuza_ffi_close(pidfd);
                     cases.note("ownership: signal after close is EBADF", "skipped: setup wait failed (recorded above)");
                 } else if !is_success(ffi_shim::yakuza_ffi_close(pidfd)) {
-                    cases.note("ownership: signal after close is EBADF", "skipped: setup close failed");
+                    // Setup close failed, so the pidfd is still open:
+                    // record that failure, clean up with one close,
+                    // and only then skip the probe.
+                    cases.check("ownership: close before signal after close succeeds", false);
+                    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+                    cases.note("ownership: signal after close is EBADF", "skipped: setup close failed (recorded above)");
                 } else {
                     // Probe immediately: capture the errno before any
                     // cases.check can recycle the just-closed fd number.
@@ -912,13 +923,17 @@ fn run() -> u32 {
             let mapped = is_success(ffi_shim::yakuza_ffi_mmap_anon(4096, 3, &mut probe_addr)) && probe_addr != 0;
             let saved_addr = probe_addr;
             let unmapped = mapped && is_success(ffi_shim::yakuza_ffi_munmap(probe_addr, 4096));
-            // Probe as the very next foreign call: no statement (and
-            // no allocation or open that could remap `saved_addr`)
-            // intervenes between the unmap and this mprotect, whose
-            // raw result is captured before decoding it. Nothing
-            // unmaps again. If the one munmap failed, the mapping is
-            // left for process exit rather than risking a second
-            // munmap.
+            // Probe as the very next foreign call: capture the raw
+            // mprotect result immediately after the unmap, before
+            // any cases.check (allocation/output there could remap
+            // `saved_addr`). Nothing unmaps again. If the one munmap
+            // failed, the mapping is left for process exit rather
+            // than risking a second munmap.
+            let mprotect_raw = if unmapped {
+                ffi_shim::yakuza_ffi_mprotect(saved_addr, 4096, 1)
+            } else {
+                0
+            };
             // Report the setup step that actually failed (map/unmap)
             // as its own case, and only assert ENOMEM when unmapped:
             // otherwise mprotect was never attempted and an ENOMEM
@@ -926,7 +941,6 @@ fn run() -> u32 {
             cases.check("mprotect setup: probe mapping is mapped", mapped);
             cases.check("mprotect setup: probe mapping is unmapped", !mapped || unmapped);
             if unmapped {
-                let mprotect_raw = ffi_shim::yakuza_ffi_mprotect(saved_addr, 4096, 1);
                 cases.check(
                     "mprotect of a just-unmapped range is ENOMEM by name",
                     matches!(ffi::decode_errno(mprotect_raw), ffi::Errno::NoMemory),
