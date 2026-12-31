@@ -468,12 +468,14 @@ fn run() -> u32 {
                     is_success(ffi_shim::yakuza_ffi_sched_core_share_from(process::id(), 1)),
                 );
             }
-            // Only ENOSYS/EOPNOTSUPP mean "no core scheduling here".
-            // EINVAL on create(1) (a valid scope) falls through to the
-            // failure arm: silently skipping it would hide a shim
-            // argument-encoding bug. Both checks below are registered
-            // as SKIP so the case count matches the Success arm.
-            ffi::Errno::NoSys | ffi::Errno::NotSupported => {
+            // ENOSYS/EOPNOTSUPP mean "no core scheduling here", and
+            // so does EINVAL on create(1) (a valid scope): a kernel
+            // built without CONFIG_SCHED_CORE returns EINVAL for
+            // PR_SCHED_CORE. The unadmitted-scope EINVAL checks above
+            // are shim-side and unaffected. Both checks below are
+            // registered as SKIP so the case count matches the
+            // Success arm.
+            ffi::Errno::NoSys | ffi::Errno::NotSupported | ffi::Errno::Invalid => {
                 cases.note(
                     "a created cookie reads back non-zero",
                     "the runner's kernel refuses core scheduling, decoded losslessly",

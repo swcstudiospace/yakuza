@@ -117,9 +117,11 @@ unsafe extern "C" {
         ensures { result < 4096 };
 
     /// Reads the caller's core-scheduling cookie for `scope` into
-    /// the 16 opaque bytes of `out_cookie` (16-09; a zero cookie
-    /// means none exists). `out_cookie` must have room for exactly
-    /// 16 bytes.
+    /// the 16 opaque bytes of `out_cookie` (16-09): two u64 halves,
+    /// each kernel unsigned long zero-extended into its u64 slot, so
+    /// the layout is identical on 32- and 64-bit long platforms (a
+    /// zero cookie means none exists). `out_cookie` must have room
+    /// for exactly 16 bytes.
     #[total]
     pub safe fn yakuza_ffi_sched_core_get(scope: u32, out_cookie: &mut [u8]) -> u32
         ensures { result < 4096 };
