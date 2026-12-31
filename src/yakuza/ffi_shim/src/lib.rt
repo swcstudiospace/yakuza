@@ -133,11 +133,57 @@ unsafe extern "C" {
     pub safe fn yakuza_ffi_setns(fd: i32, nstype: u32) -> u32
         ensures { result < 4096 };
 
+    /// Creates a new session (setsid(2)) in the calling process:
+    /// the caller becomes session and process-group leader, in a
+    /// group/session no other process belongs to. Fails (EPERM)
+    /// when the caller is already a process-group leader.
+    #[total]
+    pub safe fn yakuza_ffi_setsid() -> u32
+        ensures { result < 4096 };
+
     /// Persists a namespace by bind-mounting its file `source` onto
     /// the existing file `target` (16-07), so it outlives its process
     /// and can be re-entered by name.
     #[total]
     pub safe fn yakuza_ffi_netns_persist(source: &[u8], target: &[u8]) -> u32
+        ensures { result < 4096 };
+
+    /// Creates a core-scheduling cookie for the caller's `scope`
+    /// (16-09, inventory delta D3; the kernel's pid_type words:
+    /// 0 thread, 1 thread group, 2 process group, 3 session).
+    /// Scopes 0..3 are admitted; any scope >= 4 is EINVAL from the
+    /// shim before any syscall (4 is the kernel enum's PIDTYPE_MAX
+    /// sentinel, not a usable scope).
+    #[total]
+    pub safe fn yakuza_ffi_sched_core_create(scope: u32) -> u32
+        ensures { result < 4096 };
+
+    /// Adopts the core-scheduling cookie of the process `pid` for
+    /// the caller's `scope` (16-09; PR_SCHED_CORE_SHARE_FROM; the
+    /// same pinned scope subset as create).
+    /// `pid` 0 denotes the calling process itself; a `pid` above
+    /// 2147483647 (INT32_MAX) is EINVAL from the shim before any
+    /// syscall, since the kernel pid_t is signed and such a u32
+    /// would wrap negative (4294967295 -> -1, which the kernel may
+    /// resolve to current rather than ESRCH). A pid naming no
+    /// process (ESRCH) or one the caller may not share from (EPERM)
+    /// is returned as that raw errno value.
+    #[total]
+    pub safe fn yakuza_ffi_sched_core_share_from(pid: u32, scope: u32) -> u32
+        ensures { result < 4096 };
+
+    /// Reads the caller's core-scheduling cookie for `scope` (the
+    /// same pinned scope subset as create) into the first 16 opaque
+    /// bytes of `out_cookie` (16-09): the kernel's current single
+    /// u64 cookie in the first 8 bytes, the following 8 bytes
+    /// unspecified (the shim currently writes zero there; unused,
+    /// retained for the 16-byte wire layout; callers must not
+    /// rely on their contents) (a
+    /// zero cookie means none exists). `out_cookie` must have room
+    /// for at least 16 bytes; a larger buffer is accepted, its
+    /// first 16 bytes are written and the rest are untouched.
+    #[total]
+    pub safe fn yakuza_ffi_sched_core_get(scope: u32, out_cookie: &mut [u8]) -> u32
         ensures { result < 4096 };
 
     /// The one listed close for every handle the layer hands out.

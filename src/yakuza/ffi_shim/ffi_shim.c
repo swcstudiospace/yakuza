@@ -185,6 +185,8 @@ uint32_t yakuza_ffi_spawn(const uint8_t *path, size_t path_len,
 #define CONFINE_NO_NEW_PRIVS 16u
 #define CONFINE_DROP_PRIVS 32u
 
+#define SCHED_CORE_SCOPE_LIMIT 4u
+
 // What the confinement child does before it execs, in the one audited
 // order: no-new-privs, user namespace and its maps, the other
 // namespaces, mounts made private, privileges dropped. On failure it
@@ -644,6 +646,16 @@ uint32_t yakuza_ffi_setns(int32_t fd, uint32_t nstype) {
   return result;
 }
 
+// setsid(2): the calling process becomes leader of a new session
+// (and process group) containing no other process. A one-way act on
+// the caller's own process, like setns above.
+uint32_t yakuza_ffi_setsid(void) {
+  if (setsid() == (pid_t)-1) {
+    return current_errno();
+  }
+  return 0;
+}
+
 // The persist half of the netns lifecycle: bind-mounts the namespace
 // file `source` (a /proc/<pid>/ns/net path, or a persisted path) onto
 // the existing file `target`, so the namespace outlives its process
@@ -669,6 +681,67 @@ uint32_t yakuza_ffi_netns_persist(const uint8_t *source, size_t source_len,
   free(source_buf);
   free(target_buf);
   return result;
+}
+
+uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
+  if (scope >= SCHED_CORE_SCOPE_LIMIT) {
+    return as_errno(EINVAL);
+  }
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0,
+            (unsigned long)scope, 0) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
+// Shares the caller's cookie FROM the process `pid` (the C call's
+// PR_SCHED_CORE_SHARE_FROM): the daemon adopts the cookie of the
+// process that created it. `pid` 0 denotes the calling process
+// itself and is passed to the kernel as a literal 0, which
+// find_task_by_pid_type() resolves to current at every scope (see
+// CREATE above). `pid` values above INT32_MAX (2147483647) are
+// EINVAL from the shim before any syscall: the kernel's pid is a
+// signed pid_t, so a u32 >= 2^31 would wrap to a negative pid_t
+// (4294967295 -> -1), which find_task_by_pid_type may treat as
+// current rather than ESRCH — never a source process to share
+// from. Any other `pid` is passed through as given. A pid naming
+// no process (ESRCH) or one the caller may not share from (EPERM)
+// is returned as that raw errno, like every other failure here.
+uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
+  if (scope >= SCHED_CORE_SCOPE_LIMIT || pid > 2147483647u) {
+    return as_errno(EINVAL);
+  }
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_SHARE_FROM, (unsigned long)pid,
+            (unsigned long)scope, 0) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
+// Reads the caller's cookie for `scope` into the first 16 bytes of
+// `out_cookie` (a buffer holding more than 16 bytes is accepted and
+// its bytes past 16 are left untouched; fewer than 16 is EINVAL).
+// The kernel writes a single u64 cookie to the address buffer, so
+// the first 8 bytes are that cookie and the following 8 bytes are
+// zero padding today (unused; retained for the 16-byte wire layout;
+// callers must not rely on their contents).
+// A zero cookie means no cookie exists for that scope.
+uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
+                                   size_t out_len) {
+  if (scope >= SCHED_CORE_SCOPE_LIMIT) {
+    return as_errno(EINVAL);
+  }
+  if (out_len < 16 || out_cookie == NULL) {
+    return as_errno(EINVAL);
+  }
+  uint64_t cookie = 0;
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, 0,
+            (unsigned long)scope, (unsigned long)&cookie) != 0) {
+    return current_errno();
+  }
+  uint64_t cookie64[2] = {cookie, 0};
+  memcpy(out_cookie, cookie64, sizeof(cookie64));
+  return 0;
 }
 
 uint32_t yakuza_ffi_close(int32_t fd) {
