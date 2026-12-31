@@ -1952,9 +1952,13 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
         Ok(_) => {}
         Err(error) => return Err(io_fail(error)),
     }
+    // F-98: pin the store directory fd before any read under it, so a
+    // store (or, after this open, its path) swapped for a symlink cannot
+    // redirect the manifest/mirror reads outside the intended store.
+    let store_dir = open_root_dir(store)?;
     // Missing manifest classified as Refused by the read itself (F-110);
     // no second stat here, which could misclassify after a swap.
-    let bytes = read_regular(&store.join("manifest"))?;
+    let bytes = read_pinned_file(&store_dir, std::ffi::OsStr::new("manifest"), TOTAL_BOUND)?;
     if bytes.len() < snapshot::HEADER || (bytes.len() - snapshot::HEADER) % snapshot::ENTRY != 0 {
         return refused("the manifest is truncated or has trailing bytes");
     }
@@ -1974,7 +1978,9 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
         };
         manifest_items.extend_from_slice(&snapshot::item(&entry));
     }
-    let mirror = store.join("files");
+    // F-98: walk the mirror under the pinned store fd, never by the
+    // store's lexical path.
+    let mirror = proc_fd_path(&store_dir).join("files");
     // F-51: no zero-count exemption (replay above already refuses a
     // zero-entry manifest): a missing mirror is always a refusal,
     // classified from this stat alone.
@@ -1983,7 +1989,7 @@ fn load(store: &Path, at: &ledger::Checkpoint) -> Run<Loaded> {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return refused(format!(
                 "the store has no files/ mirror at {}",
-                mirror.display()
+                store.join("files").display()
             ));
         }
         Err(error) => return Err(io_fail(error)),
@@ -2060,6 +2066,27 @@ fn beside_lock_path(path: &Path) -> Run<PathBuf> {
     })
 }
 
+/// Restores owner-only mode on a just-created file whose `0600` mode a
+/// restrictive umask masked (e.g. umask `0o777` -> `0o000`), through the
+/// already-open handle, as `write_new` does for its files (F-95/F-96):
+/// the creating run holds the fd, but a mode-`0000` file would brick
+/// every later run that opens it by path.
+fn tighten_created_file_mode(file: &fs::File, path: &Path) -> Run<()> {
+    let mode = file.metadata().map_err(io_fail)?.permissions().mode();
+    if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(io_fail)?;
+        let mode = file.metadata().map_err(io_fail)?.permissions().mode();
+        if mode & 0o077 != 0 || mode & 0o600 != 0o600 {
+            return error(format!(
+                "{}: cannot restrict permissions to 0600",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Opens the lock file at `path`: read-only when one already exists
 /// (F-94: an exclusive `flock` works on an `O_RDONLY` fd, as in
 /// `acquire_existing_segment_lock`, F-148, so a mode-`0400` lock file
@@ -2099,7 +2126,15 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)
     {
-        Ok(file) => Ok(file),
+        Ok(file) => {
+            // F-95: repair a umask-masked creation mode through this
+            // handle, or a mode-`0000` lock bricks every later run.
+            if let Err(fail) = tighten_created_file_mode(&file, path) {
+                let _ = fs::remove_file(path);
+                return Err(fail);
+            }
+            Ok(file)
+        }
         Err(error) if error.raw_os_error() == Some(6) => {
             refused(format!("{} is not a regular file", path.display()))
         }
@@ -2607,6 +2642,7 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
             .read(true)
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .custom_flags(O_NOFOLLOW | O_NONBLOCK)
             .open(segment)
             .map_err(|error| {
@@ -2622,6 +2658,13 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
             .is_file()
         {
             return Err(format!("{} is not a regular file", segment.display()));
+        }
+        // F-96: owner-only creation, repaired through the handle, so
+        // umask 0 cannot leave it world-accessible and a restrictive
+        // umask cannot leave it mode `0000` (unreadable/unwritable next run).
+        if let Err(fail) = tighten_created_file_mode(&file, segment) {
+            let _ = fs::remove_file(segment);
+            return Err(fail_text(fail));
         }
         owned = Some(file);
     }
@@ -2799,6 +2842,22 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         return Err(format!(
             "{message}; the segment changed concurrently and was left as found ({len_now} bytes)"
         ));
+    }
+    // F-97: a segment this run created needs its parent directory synced
+    // (as `write_new`/`write_new_pinned` do for creations), or on power
+    // loss the directory entry can be lost while the record it holds is
+    // reported as recorded.
+    if owned.is_some() {
+        let parent = segment
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        sync_dir(parent).map_err(|fail| {
+            format!(
+                "syncing the segment's parent directory after creating it: {}",
+                fail_text(fail)
+            )
+        })?;
     }
     Ok(())
 }
@@ -4124,6 +4183,49 @@ mod tests {
             load(&area.0.join("absent"), &at),
             Err(Fail::Refused(_))
         ));
+    }
+
+    #[test]
+    fn a_created_lock_and_segment_are_owner_only_and_repaired() {
+        // F-95/F-96/F-97: a created lock/segment is `0600` (repaired
+        // through its handle from a umask-masked `0000`), and a segment
+        // created by an append re-preflights read-write afterwards.
+        use std::os::unix::fs::PermissionsExt as _;
+        let area = Scratch::new("created-modes");
+        let segment_path = area.0.join("segment");
+        let lock_path = beside_lock_path(&segment_path).unwrap();
+        let file = open_lock_file(&lock_path).unwrap();
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).unwrap();
+        tighten_created_file_mode(&file, &lock_path).unwrap();
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(file);
+        let mut sapp = preflight_segment(&segment_path).unwrap();
+        append_segment_record(&segment_path, &mut sapp).unwrap();
+        assert_eq!(
+            fs::metadata(&segment_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(preflight_segment(&segment_path).is_ok());
+        assert!(ledger::replay(ledger::start(), &fs::read(&segment_path).unwrap()).is_some());
+    }
+
+    #[test]
+    fn a_symlinked_mirror_is_refused_by_load() {
+        // F-98: the mirror is read under the pinned store fd; a symlink
+        // at `files/` is refused, never followed.
+        let (_area, _tree, store, at) = captured("load-pinned-mirror");
+        let mirror = store.join("files");
+        let real = store.join("real-files");
+        fs::rename(&mirror, &real).unwrap();
+        symlink(&real, &mirror).unwrap();
+        assert!(matches!(load(&store, &at), Err(Fail::Refused(_))));
     }
 
     #[test]
