@@ -102,8 +102,9 @@ assert verdict == 1, f"tail verdict {verdict}"
 PYEOF
 }
 
-build_tree() { # <tree>
-    mkdir -p "$1/sub/deep" "$1/emptydir"
+build_tree() { # <tree> -- files only: the snapshot model is a file
+    # list (plan section 2); directories are implied by file paths.
+    mkdir -p "$1/sub/deep"
     printf 'alpha\n' > "$1/top.txt"
     printf 'beta\n' > "$1/sub/mid.txt"
     printf 'gamma\n' > "$1/sub/deep/low.txt"
@@ -120,11 +121,10 @@ expect_ok "capture" "$tool" capture "$tree" "$store" "$count" "$head"
 expect_ok "verify of the fresh capture" "$tool" verify "$store" "$segment" "$count" "$head"
 captured_list=$(digest_list "$tree")
 
-# Mutate: modify one, delete one, add one, drop the empty directory.
+# Mutate the three ways plan section 4 names: modify, delete, add.
 printf 'tampered\n' > "$tree/sub/mid.txt"
 rm "$tree/top.txt"
 printf 'intruder\n' > "$tree/intruder.txt"
-rmdir "$tree/emptydir"
 [ "$(digest_list "$tree")" != "$captured_list" ] || fail "mutation did not change the tree"
 
 new_head=$(rollback_head "$count" "$head")
@@ -161,7 +161,10 @@ segment2="$work/segment2"; cp "$segment" "$segment2"
 read -r count2 head2x <<< "$(extend_segment "$segment2" "$count" "$head")"
 expect_refused "verify once the ledger has honestly moved on" \
     "$tool" verify "$store" "$segment2" "$count" "$head"
-expect_ok "verify against the extended checkpoint" "$tool" verify "$store" "$segment2" "$count2" "$head2x"
+# Plan section 4 item 3: a checkpoint from a longer, honestly
+# extended ledger differs from the bound one -- refusal, not a hold.
+expect_refused "verify against the extended checkpoint" \
+    "$tool" verify "$store" "$segment2" "$count2" "$head2x"
 
 # A segment that does not replay to the checkpoint: rollback must
 # refuse before touching anything -- tree and segment both unchanged.
