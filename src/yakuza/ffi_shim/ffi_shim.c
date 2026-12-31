@@ -585,7 +585,7 @@ uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
   if (scope >= SCHED_CORE_SCOPE_LIMIT) {
     return as_errno(EINVAL);
   }
-  if (out_len != 16) {
+  if (out_len != 16 || out_cookie == NULL) {
     return as_errno(EINVAL);
   }
   unsigned long cookie[2] = {0, 0};

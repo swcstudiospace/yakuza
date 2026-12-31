@@ -460,7 +460,7 @@ fn run() -> u32 {
                     is_success(ffi_shim::yakuza_ffi_sched_core_share_from(process::id(), 1)),
                 );
             }
-            ffi::Errno::Invalid | ffi::Errno::NoSys | ffi::Errno::NotSupported | ffi::Errno::Unknown(_) => {
+            ffi::Errno::Invalid | ffi::Errno::NoSys | ffi::Errno::NotSupported => {
                 cases.note(
                     "a created cookie reads back non-zero",
                     "the runner's kernel refuses core scheduling, decoded losslessly",
