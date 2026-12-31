@@ -330,6 +330,11 @@ baseline in the environment of §3.2.
 - **16-08 Signal a process by pidfd** (filed by 17-01, inventory §14 D2).
   `yakuza_ffi_pidfd_signal`: signal number in, lossless errno out, never
   a bare pid. Landed with its real-call cases in `ffi_selftest`.
+- **16-09 Core-scheduling prctl** (filed by 17-01, inventory §14 D3).
+  `yakuza_ffi_sched_core_create` / `yakuza_ffi_sched_core_share_from` /
+  `yakuza_ffi_sched_core_get`: PR_SCHED_CORE as three named operations,
+  scope words admitted by the shim. Landed with its real-call cases in
+  `ffi_selftest`.
 - **16-06 Evidence write-back and downstream freeze.** STATE.md and this
   plan updated with what the evidence shows; the boundary version (§6)
   frozen as v1 with its FFI-LIST hash; the ROADMAP Phase 16 criterion

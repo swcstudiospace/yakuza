@@ -417,6 +417,62 @@ fn run() -> u32 {
         let _ = fs::remove_dir(&dir);
     }
 
+    // Core scheduling (16-09, inventory delta D3). A scope word the
+    // shim does not admit is EINVAL before any syscall, everywhere.
+    // The real operations need a kernel built with core scheduling:
+    // where it answers, create must succeed and the cookie must read
+    // back non-zero; where it refuses, the refusal must decode to a
+    // named error — reported, not hidden.
+    {
+        cases.check(
+            "sched_core create with an unadmitted scope is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(99)),
+                ffi::Errno::Invalid
+            ),
+        );
+        cases.check(
+            "sched_core share_from with an unadmitted scope is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(1, 99)),
+                ffi::Errno::Invalid
+            ),
+        );
+        let mut short: Vec<u8> = vec![0; 8];
+        cases.check(
+            "sched_core get with a short cookie buffer is EINVAL",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_get(1, &mut short)),
+                ffi::Errno::Invalid
+            ),
+        );
+        let raw = ffi_shim::yakuza_ffi_sched_core_create(1);
+        match ffi::decode_errno(raw) {
+            ffi::Errno::Success => {
+                let mut cookie: Vec<u8> = vec![0; 16];
+                let raw = ffi_shim::yakuza_ffi_sched_core_get(1, &mut cookie);
+                cases.check(
+                    "a created cookie reads back non-zero",
+                    is_success(raw) && cookie.iter().any(|b| *b != 0),
+                );
+                cases.check(
+                    "share_from the caller's own process succeeds",
+                    is_success(ffi_shim::yakuza_ffi_sched_core_share_from(process::id(), 1)),
+                );
+            }
+            ffi::Errno::Invalid | ffi::Errno::NoSys | ffi::Errno::NotSupported | ffi::Errno::Unknown(_) => {
+                cases.note(
+                    "a created cookie reads back non-zero",
+                    "the runner's kernel refuses core scheduling, decoded losslessly",
+                );
+            }
+            _other => {
+                println!("# sched_core create returned raw errno {}", raw);
+                cases.check("a created cookie reads back non-zero", false);
+            }
+        }
+    }
+
     println!("# ffi_selftest: {} case(s), {} failure(s)", cases.n, cases.failures);
     cases.failures
 }

@@ -541,6 +541,63 @@ uint32_t yakuza_ffi_netns_persist(const uint8_t *source, size_t source_len,
   return 0;
 }
 
+// Core scheduling (16-09, filed by 17-01 as delta D3): the shim
+// daemon's core_sched.rs creates a core-scheduling cookie for its
+// thread group at startup and shares it with the processes it starts,
+// so a sandbox's threads are never scheduled onto a core beside
+// another tenant's. The pinned native prctl subset covers name,
+// dumpable and no-new-privs only, so PR_SCHED_CORE crosses here as
+// three named operations. The scope word is the kernel's pid_type:
+// 0 thread, 1 thread group, 2 process group; any other word is
+// refused by the shim before the syscall.
+#define SCHED_CORE_SCOPE_LIMIT 3u
+
+uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
+  if (scope >= SCHED_CORE_SCOPE_LIMIT) {
+    return as_errno(EINVAL);
+  }
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_CREATE, 0,
+            (unsigned long)scope, 0) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
+// Shares the caller's cookie FROM the process `pid` (the C call's
+// PR_SCHED_CORE_SHARE_FROM): the daemon adopts the cookie of the
+// process that created it.
+uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
+  if (scope >= SCHED_CORE_SCOPE_LIMIT) {
+    return as_errno(EINVAL);
+  }
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_SHARE_FROM, (unsigned long)pid,
+            (unsigned long)scope, 0) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
+// Reads the caller's cookie for `scope` into the 16 fixed bytes the
+// proved side treats as opaque (two u64 halves, as the kernel writes
+// them). A zero cookie means no cookie exists for that scope.
+uint32_t yakuza_ffi_sched_core_get(uint32_t scope, uint8_t *out_cookie,
+                                   size_t out_len) {
+  if (scope >= SCHED_CORE_SCOPE_LIMIT) {
+    return as_errno(EINVAL);
+  }
+  if (out_len != 16) {
+    return as_errno(EINVAL);
+  }
+  unsigned long cookie[2] = {0, 0};
+  if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_GET, 0, (unsigned long)scope,
+            (unsigned long)cookie) != 0) {
+    return current_errno();
+  }
+  memset(out_cookie, 0, 16);
+  memcpy(out_cookie, cookie, 16);
+  return 0;
+}
+
 uint32_t yakuza_ffi_close(int32_t fd) {
   if (close(fd) != 0) {
     return current_errno();

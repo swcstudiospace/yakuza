@@ -9,6 +9,9 @@ yakuza_ffi_version              lib.rt:yakuza_ffi_version        ffi_probe step 
 yakuza_ffi_spawn                lib.rt:yakuza_ffi_spawn          ffi_selftest spawn/wait, ffi_probe step 2
 yakuza_ffi_confine_and_exec     lib.rt:yakuza_ffi_confine_and_exec ffi_selftest confine flags 0
 yakuza_ffi_wait                 lib.rt:yakuza_ffi_wait           ffi_selftest spawn/wait
+yakuza_ffi_sched_core_create    lib.rt:yakuza_ffi_sched_core_create ffi_selftest core scheduling
+yakuza_ffi_sched_core_share_from lib.rt:yakuza_ffi_sched_core_share_from ffi_selftest core scheduling
+yakuza_ffi_sched_core_get       lib.rt:yakuza_ffi_sched_core_get  ffi_selftest core scheduling
 yakuza_ffi_mount                lib.rt:yakuza_ffi_mount          ffi_selftest mount operations
 yakuza_ffi_umount               lib.rt:yakuza_ffi_umount         ffi_selftest mount operations
 yakuza_ffi_setns                lib.rt:yakuza_ffi_setns          ffi_selftest namespace entry
