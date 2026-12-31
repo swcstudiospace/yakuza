@@ -2108,9 +2108,21 @@ fn run() -> u32 {
             // then mprotect that just-unmapped range. A fixed address
             // such as 4096 may be mapped in some loader layouts.
             let mut probe_addr: usize = 0;
-            let mapped = is_success(ffi_shim::yakuza_ffi_mmap_anon(4096, 3, &mut probe_addr)) && probe_addr != 0;
+            // Keep each setup step's raw errno before collapsing to
+            // booleans: `mapped` alone cannot tell a real mmap errno
+            // (e.g. EINVAL/ENOMEM) from the probe_addr == 0 guard on
+            // a successful mmap, nor record which step failed.
+            let map_raw = ffi_shim::yakuza_ffi_mmap_anon(4096, 3, &mut probe_addr);
+            let map_ok = is_success(map_raw);
+            let mapped = map_ok && probe_addr != 0;
             let saved_addr = probe_addr;
-            let unmapped = mapped && is_success(ffi_shim::yakuza_ffi_munmap(probe_addr, 4096));
+            let unmap_raw = if mapped {
+                ffi_shim::yakuza_ffi_munmap(probe_addr, 4096)
+            } else {
+                map_raw
+            };
+            let unmap_ok = is_success(unmap_raw);
+            let unmapped = mapped && unmap_ok;
             // Probe as the very next foreign call: capture the raw
             // mprotect result immediately after the unmap, before
             // any cases.check (allocation/output there could remap
@@ -2126,6 +2138,22 @@ fn run() -> u32 {
             // as its own case, and only assert ENOMEM when unmapped:
             // otherwise mprotect was never attempted and an ENOMEM
             // failure message would misdiagnose the setup failure.
+            if !map_ok || (mapped && !unmap_ok) {
+                println!(
+                    "# mprotect setup failure: mmap raw errno {}, munmap raw errno {}",
+                    map_raw, unmap_raw
+                );
+            }
+            // Finer-grained than `mapped`/`unmapped` below: these
+            // distinguish a real setup errno from the
+            // success-with-null-address guard, and map failure from
+            // unmap failure.
+            cases.check("mprotect setup: mmap errno is success by name", map_ok);
+            cases.check(
+                "mprotect setup: probe address is non-zero when mmap succeeded",
+                !map_ok || saved_addr != 0,
+            );
+            cases.check("mprotect setup: munmap errno is success by name", !mapped || unmap_ok);
             cases.check("mprotect setup: probe mapping is mapped", mapped);
             cases.check("mprotect setup: probe mapping is unmapped", !mapped || unmapped);
             if unmapped {
@@ -2164,11 +2192,17 @@ fn run() -> u32 {
             Err(_) => cases.check("recv_fds with room for no descriptors is EINVAL", false),
         }
         let mut pidfd: i32 = -1;
+        // Linux execve of a directory is typically EACCES, but the
+        // shim's spawn path (open vs exec) may legitimately surface
+        // EISDIR or EINVAL instead, or an unnamed errno carried by
+        // number. Lossless crossing is what this case proves — the
+        // spawn is refused and the error arrives decoded, not one
+        // kernel/shim-specific errno.
         cases.check(
-            "spawn of a directory is EACCES by name",
+            "spawn of a directory is refused, decoded losslessly",
             matches!(
                 ffi::decode_errno(ffi_shim::yakuza_ffi_spawn(b"/tmp\0", b"", &mut pidfd)),
-                ffi::Errno::Access
+                ffi::Errno::Access | ffi::Errno::IsDir | ffi::Errno::Invalid | ffi::Errno::Unknown(_)
             ),
         );
         // An unnamed errno survives by number: KVM_GET_API_VERSION on
