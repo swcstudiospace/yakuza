@@ -1672,7 +1672,24 @@ impl Drop for StagingArea {
         // name swapped for a symlink in the parent cannot redirect
         // deletion outside the staging directory.
         remove_contents_pinned(&self.handle);
-        let _ = fs::remove_dir(proc_fd_path(&self.parent).join(&self.name));
+        // F-133: rmdir only the inode this handle pins. If the named
+        // entry was removed and replaced (symlink or another directory)
+        // after creation, its dev/ino differ from the handle's (or it
+        // is not a real directory); skip the rmdir rather than delete
+        // a swapped-in empty victim directory.
+        let named = proc_fd_path(&self.parent).join(&self.name);
+        let ours = match (self.handle.metadata(), fs::symlink_metadata(&named)) {
+            (Ok(handle_meta), Ok(named_meta)) => {
+                !named_meta.file_type().is_symlink()
+                    && named_meta.is_dir()
+                    && named_meta.dev() == handle_meta.dev()
+                    && named_meta.ino() == handle_meta.ino()
+            }
+            _ => false,
+        };
+        if ours {
+            let _ = fs::remove_dir(&named);
+        }
     }
 }
 
@@ -2940,17 +2957,21 @@ fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     // or digests from it were validated without the lock, so a tree
     // mutated between that walk and lock acquisition must neither be
     // written stale nor silently change the captured set.
+    // F-135: keep only the pre-lock item list across the fresh walk;
+    // holding both record lists' bytes at once was up to 2x WALK_BOUND.
+    let pre_lock_items = items(&records);
+    drop(records);
     let fresh = recorded(tree_files(tree)?)?;
     if fresh.is_empty() {
         return refused("the tree is empty; there is nothing to capture".to_string());
     }
-    if items(&fresh) != items(&records) {
+    if items(&fresh) != pre_lock_items {
         return refused(
             "the tree changed while acquiring the capture lock; nothing was captured"
                 .to_string(),
         );
     }
-    records = fresh;
+    let mut records = fresh;
     // Ensure (creating if missing) and verify the store itself as a real
     // directory before probing store/manifest through it (F-135):
     // probing first would resolve the manifest path through a symlinked
@@ -3141,7 +3162,13 @@ fn open_lock_file_for_verify(path: &Path) -> Run<Option<fs::File>> {
                 _ => false,
             };
             if missing {
-                Ok(None)
+                // F-134: fail closed. Proceeding lock-free here would
+                // read segment+store unlocked and reintroduce the torn
+                // read; verify must not claim serialization it lacks.
+                refused(format!(
+                    "{}: cannot create the verify lock; refusing to read the segment and store unlocked",
+                    path.display()
+                ))
             } else {
                 Err(fail)
             }
@@ -4082,6 +4109,21 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         Err(fail) => return outcome_of(fail),
     };
     let _held = &lock;
+    // F-135: preflight (and checkpoint-check) the segment before load
+    // and the current-tree walk, then drop its bytes (up to
+    // TOTAL_BOUND) so they are never held alongside the loaded records
+    // (WALK_BOUND) and current records (WALK_BOUND).
+    let mut sapp = match preflight_segment(segment) {
+        Ok(sapp) => sapp,
+        Err(fail) => return outcome_of(fail),
+    };
+    if !checkpoint_on_segment(&sapp.bytes, at) {
+        return Outcome::Refused(
+            "the supplied checkpoint is not on the segment; nothing was restored".to_string(),
+        );
+    }
+    sapp.bytes.clear();
+    sapp.bytes.shrink_to_fit();
     let loaded = match load(store, at) {
         Ok(loaded) => loaded,
         Err(fail) => return outcome_of(fail),
@@ -4108,22 +4150,8 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         return Outcome::Refused("the core refused an item list".to_string());
     }
     let (restores, removes) = decide_merge(&loaded.records, &current);
-    // Preflight the segment before touching anything: replay it and
-    // build the record at its end. The lock itself was acquired before
-    // load/decide (F-65), so it is already held here.
-    let mut sapp = match preflight_segment(segment) {
-        Ok(sapp) => sapp,
-        Err(fail) => return outcome_of(fail),
-    };
-    // F-73: the supplied checkpoint must lie on the segment being
-    // appended to, not merely bind the manifest: a store captured at
-    // an old checkpoint must not roll back against a segment that
-    // checkpoint was never on.
-    if !checkpoint_on_segment(&sapp.bytes, at) {
-        return Outcome::Refused(
-            "the supplied checkpoint is not on the segment; nothing was restored".to_string(),
-        );
-    }
+    // Segment preflight + F-73 checkpoint check already done before
+    // load (F-135); sapp.bytes was dropped there.
     // Re-verify the mirror bytes to be restored against the manifest
     // digests before touching anything: a mirror file swapped after
     // `load` (same size, different bytes) is refused here, so rollback
@@ -4553,6 +4581,11 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         removed.push((record.rel.clone(), record.bytes.clone()));
         removed_set.insert(record.rel.clone());
     }
+    // F-135: applied/removed own cloned prior bytes and loaded/current
+    // are no longer needed; drop them before the final walk so the
+    // fresh records are not a third WALK_BOUND held alongside both.
+    drop(current);
+    drop(loaded);
     // F-116: final re-verification before recording. A Keep file modified
     // or a file planted during staging/apply must not survive behind a
     // "recorded" verdict: re-walk the whole tree and require it to equal
@@ -4611,7 +4644,18 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     }
     // Record last, through the preflighted handle, and verify it landed.
     match append_segment_record(segment, &mut sapp) {
-        Ok(()) => Outcome::Recorded(sapp.end.count.saturating_add(1)),
+        // F-136: the segment lock does not lock the tree, so a writer
+        // could change it between the final walk above and the append.
+        // Re-walk after appending; only claim Recorded if the tree
+        // still matches the manifest, else report the mismatch (the
+        // record is in the segment but does not describe the tree).
+        Ok(()) if tree_matches(tree, &manifest_items) => {
+            Outcome::Recorded(sapp.end.count.saturating_add(1))
+        }
+        Ok(()) => Outcome::NotRecorded(format!(
+            "the rollback record {} was appended but the tree changed after final verification and no longer matches the recorded state; the record does not guarantee the tree's current state",
+            sapp.end.count.saturating_add(1)
+        )),
         // F-156: the may-be-present distinction is the typed
         // `AppendFail` variant, never substring matching here.
         Err(AppendFail::MayBePresent(message)) => Outcome::NotRecorded(format!(
