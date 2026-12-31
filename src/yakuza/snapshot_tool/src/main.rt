@@ -722,13 +722,32 @@ fn prune_created_dirs(
             return failures;
         }
     };
-    let mut normalized_restored: HashSet<PathBuf> = HashSet::new();
+    // F-148: one canonical form only — the resolved path relative to
+    // the resolved tree, as a `/`-joined component string. Mixing
+    // lexical `tree.join(rel)` spellings with resolved spellings let
+    // a symlinked/`./`/`../` tree spelling mismatch (false failure)
+    // or collide by name in a different directory (false accept).
+    let rel_string_of = |path: &Path| -> Option<String> {
+        path.strip_prefix(&resolved_tree).ok().map(|rel| {
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+    };
+    let mut normalized_restored: HashSet<String> = HashSet::new();
     for path in restored_files {
-        normalized_restored.insert(path.clone());
         match resolved_path(path) {
-            Ok(resolved) => {
-                normalized_restored.insert(resolved);
-            }
+            Ok(resolved) => match rel_string_of(&resolved) {
+                Some(rel) if !rel.is_empty() => {
+                    normalized_restored.insert(rel);
+                }
+                _ => failures.push(format!(
+                    "{} is not under {}; not a restored file",
+                    path.display(),
+                    tree.display()
+                )),
+            },
             Err(fail) => failures.push(fail_text(fail)),
         }
     }
@@ -749,24 +768,20 @@ fn prune_created_dirs(
                 continue;
             }
         };
-        let is_restored =
-            restored_files.contains(dir) || normalized_restored.contains(&resolved_dir);
+        let _ = dir;
         // Pinned (F-31): remove through the pinned parent fd, never by
         // the tree's path name, so an ancestor swapped for a symlink
         // after creation cannot redirect the rmdir outside the tree.
         let (rel_path, base) = match resolved_dir.strip_prefix(&resolved_tree) {
             Ok(rel) => (rel.to_path_buf(), resolved_tree.as_path()),
-            Err(_) => match dir.strip_prefix(tree) {
-                Ok(rel) => (rel.to_path_buf(), tree),
-                Err(_) => {
-                    failures.push(format!(
-                        "{} is not under {}; not pruned",
-                        dir.display(),
-                        tree.display()
-                    ));
-                    continue;
-                }
-            },
+            Err(_) => {
+                failures.push(format!(
+                    "{} is not under {}; not pruned",
+                    dir.display(),
+                    tree.display()
+                ));
+                continue;
+            }
         };
         let rel_string = rel_path
             .components()
@@ -828,16 +843,17 @@ fn prune_created_dirs(
                                                     }
                                                     Err(_) => true,
                                                 };
-                                                let candidates =
-                                                    [resolved_dir.join(&name), dir.join(&name)];
-                                                let expected = candidates.iter().any(|cand| {
-                                                    normalized_restored.contains(cand)
-                                                        || restored_files.contains(cand)
-                                                        || normalized_restored
-                                                            .iter()
-                                                            .chain(restored_files.iter())
-                                                            .any(|r| r.starts_with(cand))
-                                                });
+                                                // F-148: compare in the one
+                                                // canonical relative form only.
+                                                let cand_rel = format!(
+                                                    "{rel_string}/{}",
+                                                    name.to_string_lossy()
+                                                );
+                                                let expected =
+                                                    normalized_restored.iter().any(|r| {
+                                                        r == &cand_rel
+                                                            || r.starts_with(&format!("{cand_rel}/"))
+                                                    });
                                                 if pinned_bad || !expected {
                                                     bad_entry = true;
                                                 }
@@ -866,7 +882,7 @@ fn prune_created_dirs(
                         )),
                     },
                     Err(_) => match fs::symlink_metadata(&target) {
-                        Ok(m) if m.is_file() && !m.file_type().is_symlink() && is_restored => {}
+                        Ok(m) if m.is_file() && !m.file_type().is_symlink() && normalized_restored.contains(&rel_string) => {}
                         Ok(_) => failures.push(format!("{} left behind by pruning is not a real directory", dir.display())),
                         Err(e) if e.kind() == ErrorKind::NotFound => {}
                         Err(e) => failures.push(format!("created directory {} was not removed: {e}", dir.display())),
@@ -2196,10 +2212,25 @@ fn tighten_created_file_mode(file: &fs::File, path: &Path) -> Run<()> {
 
 /// Opens the lock file at `path`: read-only when one already exists
 /// (F-94: an exclusive `flock` works on an `O_RDONLY` fd, as in
-/// `acquire_existing_segment_lock`, F-148, so a mode-`0400` lock file
+/// `acquire_blocking_segment_lock`, F-148, so a mode-`0400` lock file
 /// must not fail `EACCES`), write-access only when creating it
 /// (owner-only, F-96). A symlink or non-regular file there is refused.
 fn open_lock_file(path: &Path) -> Run<fs::File> {
+    // F-144: pin the parent directory first and do every check/open/
+    // create below through `/proc/self/fd/<pinned-parent>/<name>`, so
+    // a parent component swapped for a symlink after the caller's
+    // chain check cannot redirect creation outside the intended
+    // parent (which would lock a different inode than racers).
+    let parent_path = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent_fd = open_root_dir(parent_path)?;
+    let Some(lock_name) = path.file_name() else {
+        return refused(format!("{} has no file name for a lock file", path.display()));
+    };
+    let pinned_path = proc_fd_path(&parent_fd).join(lock_name);
+    let path = pinned_path.as_path();
     let existing = match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -2222,7 +2253,10 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
                 // tighten it to owner-only through this handle, or
                 // fail closed, rather than locking a world-accessible
                 // file any user could flock/DoS.
-                tighten_created_file_mode(&file, path)?;
+                // F-147: best-effort only for a pre-existing file: a
+                // lock planted/owned by another user must still lock
+                // (flock needs no ownership), never fail EPERM here.
+                let _ = tighten_created_file_mode(&file, path);
                 return Ok(file);
             }
             // ENXIO: a FIFO swapped in at the lock path.
@@ -2236,7 +2270,7 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
     }
     match fs::OpenOptions::new()
         .write(true)
-        .create(true)
+        .create_new(true)
         .mode(0o600)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)
@@ -2248,6 +2282,27 @@ fn open_lock_file(path: &Path) -> Run<fs::File> {
                 let _ = fs::remove_file(path);
                 return Err(fail);
             }
+            Ok(file)
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            // A racer created it through the pinned parent first:
+            // open that same inode read-only, never a second one.
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                .open(path)
+                .map_err(|error| {
+                    if matches!(error.raw_os_error(), Some(6) | Some(40)) {
+                        Fail::Refused(format!("{} is not a regular file", path.display()))
+                    } else {
+                        io_fail(error)
+                    }
+                })?;
+            if !file.metadata().map_err(io_fail)?.is_file() {
+                let _ = &parent_fd;
+                return refused(format!("{} is not a regular file", path.display()));
+            }
+            let _ = tighten_created_file_mode(&file, path);
             Ok(file)
         }
         Err(error) if error.raw_os_error() == Some(6) => {
@@ -2508,28 +2563,41 @@ fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
     }
 }
 
-/// `verify`'s read-only lock (F-141): lock the beside-segment file
-/// only when one already exists, blocking until a cooperating
-/// rollback releases it; never create it, so verify in a read-only
-/// directory (or before any rollback ever ran) proceeds unlocked
-/// instead of failing to create the lock file. A lock path planted
-/// as a symlink or non-regular file is still refused, never followed.
-fn acquire_existing_segment_lock(segment: &Path) -> Run<Option<SegmentLock>> {
+/// `verify`'s blocking segment lock (F-145, superseding F-141's
+/// existing-only lock): create the beside-segment file through the
+/// pinned parent when absent and block until a cooperating rollback
+/// releases it, so verify can never read unlocked in the window
+/// before a rollback creates the lock file. With a pre-existing lock
+/// file the open is read-only, so verify in a read-only directory
+/// still works. A lock path planted as a symlink or non-regular file
+/// is refused, never followed.
+fn acquire_blocking_segment_lock(segment: &Path) -> Run<SegmentLock> {
     check_parent_chain(segment)?;
     let path = beside_lock_path(segment)?;
+    check_parent_chain(&path)?;
     match fs::symlink_metadata(&path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return refused(format!("{} is not a regular file", path.display()));
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // F-145: never proceed unlocked when the lock file is absent:
+        // a rollback may be between starting and creating it, so
+        // create it through the pinned parent (open_lock_file) and
+        // block on that same inode, closing the TOCTOU window.
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let file = open_lock_file(&path)?;
+            if !file.metadata().map_err(io_fail)?.is_file() {
+                return refused(format!("{} is not a regular file", path.display()));
+            }
+            file.lock().map_err(io_fail)?;
+            return Ok(SegmentLock { file });
+        }
         Err(error) => return Err(io_fail(error)),
     }
     // F-148: read-only open only (an exclusive `flock` works on an
     // `O_RDONLY` fd): requiring write access would fail EACCES/EROFS
-    // on a mode-0400 lock file or read-only filesystem, defeating
-    // F-141's read-only verify when the lock file already exists.
+    // on a mode-0400 lock file or read-only filesystem.
     let file = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -2539,32 +2607,50 @@ fn acquire_existing_segment_lock(segment: &Path) -> Run<Option<SegmentLock>> {
         Err(error) if error.raw_os_error() == Some(6) => {
             return refused(format!("{} is not a regular file", path.display()));
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // F-145: raced deletion — create and block, never unlocked.
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let file = open_lock_file(&path)?;
+            if !file.metadata().map_err(io_fail)?.is_file() {
+                return refused(format!("{} is not a regular file", path.display()));
+            }
+            file.lock().map_err(io_fail)?;
+            return Ok(SegmentLock { file });
+        }
         Err(error) => return Err(io_fail(error)),
     };
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
     file.lock().map_err(io_fail)?;
-    Ok(Some(SegmentLock { file }))
+    Ok(SegmentLock { file })
 }
 
-/// `verify`'s existing-only capture lock (F-118): like
-/// `acquire_existing_segment_lock`, but for the beside-store lock a
-/// `capture` holds while writing the mirror and manifest. Blocking
-/// on it (when the lock file already exists) serializes verify's
+/// `verify`'s blocking capture lock (F-118/F-145): like
+/// `acquire_blocking_segment_lock`, but for the beside-store lock a
+/// `capture` holds while writing the mirror and manifest. Creating
+/// it when absent and blocking on it serializes verify's
 /// manifest/mirror reads against a concurrent capture or its
-/// failure cleanup swapping mirror contents; never creates the lock
-/// file, so read-only verify still proceeds when there is none.
-fn acquire_existing_capture_lock(store: &Path) -> Run<Option<SegmentLock>> {
+/// failure cleanup swapping mirror contents; a pre-existing lock
+/// file opens read-only, so read-only verify still proceeds then.
+fn acquire_blocking_capture_lock(store: &Path) -> Run<SegmentLock> {
     let path = beside_lock_path(store)?;
+    check_parent_chain(&path)?;
     match fs::symlink_metadata(&path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_file() {
                 return refused(format!("{} is not a regular file", path.display()));
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        // F-145: as for the segment lock, create (pinned) and block
+        // rather than reading the store unlocked mid-capture.
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let file = open_lock_file(&path)?;
+            if !file.metadata().map_err(io_fail)?.is_file() {
+                return refused(format!("{} is not a regular file", path.display()));
+            }
+            file.lock().map_err(io_fail)?;
+            return Ok(SegmentLock { file });
+        }
         Err(error) => return Err(io_fail(error)),
     }
     let file = match fs::OpenOptions::new()
@@ -2576,14 +2662,21 @@ fn acquire_existing_capture_lock(store: &Path) -> Run<Option<SegmentLock>> {
         Err(error) if error.raw_os_error() == Some(6) => {
             return refused(format!("{} is not a regular file", path.display()));
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let file = open_lock_file(&path)?;
+            if !file.metadata().map_err(io_fail)?.is_file() {
+                return refused(format!("{} is not a regular file", path.display()));
+            }
+            file.lock().map_err(io_fail)?;
+            return Ok(SegmentLock { file });
+        }
         Err(error) => return Err(io_fail(error)),
     };
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
     file.lock().map_err(io_fail)?;
-    Ok(Some(SegmentLock { file }))
+    Ok(SegmentLock { file })
 }
 
 /// A segment preflighted for appending: for an existing segment the very
@@ -2653,10 +2746,14 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             let mut file = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                // No `O_APPEND` (F-97): the append writes at the
-                // preflighted `end_len` positionally, so a concurrent
-                // non-locking writer's record cannot push ours past it
-                // and leave a permanently non-replaying tail.
+                // F-146: `O_APPEND`, so the kernel atomically places
+                // at the then-current end: a concurrent non-locking
+                // append in the revalidation window can never be
+                // positionally overwritten by our write. The
+                // revalidation in `append_segment_record` (length,
+                // inode, replay) still chains the record, and its
+                // post-write verification detects any such race.
+                .append(true)
                 // O_NONBLOCK: a FIFO swapped in after the metadata check
                 // must fail the fstat below, never block the open (F-74).
                 .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -2807,6 +2904,7 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
+            .append(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -2886,12 +2984,10 @@ fn append_segment_record(segment: &Path, sapp: &mut SegmentAppend) -> Result<(),
             );
         }
     }
-    // Positional write at the preflighted end (F-97): the handles are
-    // not `O_APPEND`, so the kernel cannot move this write past a
-    // record a concurrent non-locking writer appended after the
-    // re-check above; verification below reports any such overlap.
-    file.seek(SeekFrom::Start(sapp.end_len))
-        .map_err(|error| error.to_string())?;
+    // F-146: `O_APPEND` handles position this write at the current
+    // end atomically (no seek to the preflighted end), so a record
+    // appended by a non-locking writer after the revalidation above
+    // is never overwritten; verification below detects the race.
     if let Err(error) = file.write_all(&sapp.record) {
         // `write_all` may have written partially before failing; put the
         // segment back only when what follows the preflighted length is
@@ -3729,16 +3825,16 @@ fn verify_holds(store: &Path, segment: &Path, at: &ledger::Checkpoint) -> Run<St
     ] {
         check_disjoint(first, first_name, second, second_name)?;
     }
-    // F-141: verify is read-only, so it never creates the lock file:
-    // lock the beside-segment file only when one already exists
-    // (blocking until a cooperating rollback releases it, as F-91
-    // requires), and proceed unlocked when there is none, so a
-    // read-only segment directory still verifies instead of exiting 2.
-    let _held = acquire_existing_segment_lock(segment)?;
+    // F-145: lock the beside-segment file blocking, creating it
+    // through the pinned parent when absent (F-91 serialization):
+    // verify never reads unlocked in the window before a rollback
+    // creates the lock file. A pre-existing lock opens read-only,
+    // so a read-only segment directory still verifies then.
+    let _held = acquire_blocking_segment_lock(segment)?;
     // F-118: also hold the existing capture lock across both reads
     // below (segment bytes and `load`'s manifest/mirror), so a
     // concurrent capture cannot swap the mirror mid-load.
-    let _held_capture = acquire_existing_capture_lock(store)?;
+    let _held_capture = acquire_blocking_capture_lock(store)?;
     // F-130/F-141: a missing segment in verify is could-not-check
     // (exit 2), classified at this single open, not by a second stat
     // after `read_regular` already classified it (which a swap between
@@ -5166,19 +5262,28 @@ mod tests {
 
     #[test]
     fn verify_holds_in_a_readonly_directory_creates_no_lock() {
-        // F-141: verify is read-only; with no lock file beside the
-        // segment it proceeds unlocked instead of failing to create
-        // one in a read-only directory.
+        // F-145 (superseding F-141): verify creates and blocks on the
+        // beside-segment lock when absent, so it never reads unlocked;
+        // with a pre-existing lock file it opens read-only, so a
+        // read-only segment directory still verifies and creates none.
         let (area, _tree, store, at) = captured("verify-readonly");
         let segdir = area.0.join("segdir");
         fs::create_dir(&segdir).unwrap();
         let segment_path = segdir.join("segment");
         fs::write(&segment_path, &segment().0).unwrap();
+        let lock_path = segdir.join("segment.snapshot-lock");
+        drop(acquire_segment_lock(&segment_path).unwrap());
+        assert!(lock_path.exists());
         fs::set_permissions(&segdir, fs::Permissions::from_mode(0o500)).unwrap();
         let result = verify_holds(&store, &segment_path, &at);
         fs::set_permissions(&segdir, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(result.is_ok());
-        assert!(!segdir.join("segment.snapshot-lock").exists());
+        assert!(lock_path.exists());
+        // Absent lock: verify creates it (pinned) and blocks on it
+        // rather than proceeding unlocked (F-145).
+        fs::remove_file(&lock_path).unwrap();
+        assert!(verify_holds(&store, &segment_path, &at).is_ok());
+        assert!(lock_path.exists());
     }
 
     #[test]
