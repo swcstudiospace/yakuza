@@ -2814,6 +2814,18 @@ fn open_lock_file_inner(path: &Path, repair_existing: bool) -> Run<fs::File> {
                 // `lock_for_verify` instead of mutating the lock path.
                 if !repair_existing {
                     let mode = file.metadata().map_err(io_fail)?.permissions().mode();
+                    // F-121: a write-only (or mode-`0000`) lock passes
+                    // the loose check below yet is not a readable lock;
+                    // refuse it explicitly here rather than relying on
+                    // the read-only open having failed `EACCES` first
+                    // (a privileged opener could still have got a
+                    // handle), and never chmod it in verify.
+                    if mode & 0o400 == 0 {
+                        return refused(format!(
+                            "{} is not a readable lock file; refusing to lock it",
+                            path.display()
+                        ));
+                    }
                     if mode & 0o077 != 0 {
                         return refused(format!(
                             "{} is a loose lock file; refusing to lock it",
@@ -2887,8 +2899,16 @@ fn open_lock_file_inner(path: &Path, repair_existing: bool) -> Run<fs::File> {
                 return refused(format!("{} is not a regular file", path.display()));
             }
             // F-127 (verify): as above, never chmod a racer's lock.
+            // F-121: as above, a write-only racer lock is refused for
+            // lacking owner-read, not only for looseness.
             if !repair_existing {
                 let mode = file.metadata().map_err(io_fail)?.permissions().mode();
+                if mode & 0o400 == 0 {
+                    return refused(format!(
+                        "{} is not a readable lock file; refusing to lock it",
+                        path.display()
+                    ));
+                }
                 if mode & 0o077 != 0 {
                     return refused(format!(
                         "{} is a loose lock file; refusing to lock it",
@@ -6586,6 +6606,20 @@ mod tests {
         assert_eq!(
             fs::metadata(&segment_lock).unwrap().permissions().mode() & 0o777,
             0o644
+        );
+        // F-121: a write-only lock passes the loose check (`0o077` is
+        // clear) but is not readable, so verify refuses it as-is
+        // (via `EACCES` on the read-only open, or the explicit
+        // owner-read check where a privileged open succeeded) and
+        // never chmods it readable.
+        fs::set_permissions(&segment_lock, fs::Permissions::from_mode(0o200)).unwrap();
+        assert!(matches!(
+            verify_holds(&store, &segment_path, &at),
+            Err(Fail::Refused(_))
+        ));
+        assert_eq!(
+            fs::metadata(&segment_lock).unwrap().permissions().mode() & 0o777,
+            0o200
         );
         fs::set_permissions(&segment_lock, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(
