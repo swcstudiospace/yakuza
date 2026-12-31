@@ -609,7 +609,11 @@ fn collect_pinned(
     out: &mut Vec<PathBuf>,
     depth: usize,
 ) -> Result<(), String> {
-    if depth > MAX_DEPTH {
+    // `remove_empty_dir_tree` enters at depth 0 for a target one level
+    // below the tree root, so depth here is one less than `walk`'s for
+    // the same directory: refusing at `depth >= MAX_DEPTH` keeps the
+    // removals to the same MAX_DEPTH levels `walk` would record (F-21).
+    if depth >= MAX_DEPTH {
         return Err(format!("{} exceeds the depth bound", real.display()));
     }
     for entry in fs::read_dir(proc_fd_path(dir)).map_err(|e| format!("{}: {e}", real.display()))? {
@@ -908,6 +912,16 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
     // No world-writable temp-dir fallback: staged restore bytes must not
     // sit at a predictable path in a shared directory. A tree with no
     // parent/file name (e.g. `/`) is refused instead.
+    // `.`/`..` have no file name but are valid trees for capture/verify:
+    // stage beside their resolved (absolute) directory instead of
+    // refusing rollback of such a tree outright (F-23).
+    let effective;
+    let tree: &Path = if tree.file_name().is_some() {
+        tree
+    } else {
+        effective = resolved_path(tree).map_err(fail_text)?;
+        &effective
+    };
     let (Some(parent), Some(name)) = (tree.parent(), tree.file_name()) else {
         return Err(format!(
             "staging beside {}: tree has no parent directory",
@@ -1080,7 +1094,28 @@ fn write_new_pinned(base: &Path, rel: &str, bytes: &[u8]) -> Run<()> {
     write_new(&proc_fd_path(&parent).join(base_name), bytes)?;
     // Sync the pinned parent (every files/ subdirectory included), not
     // only the store root, so mirror creations are durable (F-69).
-    parent.sync_all().map_err(io_fail)
+    // The pinned fd is read-only (a directory cannot be opened for
+    // writing) and `fsync` on such an fd fails EINVAL on some
+    // filesystems: fall back to syncing the parent by its real path,
+    // and treat EINVAL there too as "this filesystem does not sync
+    // directories through a read-only fd" (the file's own bytes were
+    // already synced by `write_new`) rather than failing the capture
+    // after writing the file (F-20).
+    match parent.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(22) => {
+            let fallback = match Path::new(rel).parent() {
+                Some(parent_rel) => base.join(parent_rel),
+                None => base.to_path_buf(),
+            };
+            match sync_dir(&fallback) {
+                Ok(()) => Ok(()),
+                Err(Fail::Error(message)) if message.contains("Invalid argument") => Ok(()),
+                other => other,
+            }
+        }
+        Err(error) => Err(io_fail(error)),
+    }
 }
 
 /// Syncs a directory so a creation directly under it is durable.
@@ -1374,6 +1409,10 @@ fn acquire_capture_lock(store: &Path) -> Run<SegmentLock> {
     }
     check_parent_chain(store)?;
     let path = beside_lock_path(store);
+    // The lock path itself (not only the store) must have a real parent
+    // chain: a `..` in the spelling is resolved by the kernel through
+    // its preceding components when the lock is created (F-24).
+    check_parent_chain(&path)?;
     if let Ok(metadata) = fs::symlink_metadata(&path) {
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return refused(format!("{} is not a regular file", path.display()));
@@ -1403,6 +1442,9 @@ fn acquire_capture_lock(store: &Path) -> Run<SegmentLock> {
 
 fn capture(tree: &Path, store: &Path, at: &ledger::Checkpoint) -> Run<String> {
     check_disjoint(tree, "tree", store, "store")?;
+    // The lock file beside the store is created inside its parent:
+    // disjointness against the store alone does not cover it (F-17).
+    check_disjoint(tree, "tree", &beside_lock_path(store), "store lock")?;
     let _held = acquire_capture_lock(store)?;
     // Ensure (creating if missing) and verify the store itself as a real
     // directory before probing store/manifest through it (F-135):
@@ -1486,6 +1528,9 @@ impl Drop for SegmentLock {
 fn acquire_segment_lock(segment: &Path) -> Run<SegmentLock> {
     check_parent_chain(segment)?;
     let path = beside_lock_path(segment);
+    // As for the capture lock: validate the lock path's own parent
+    // chain, whose `..` components the kernel resolves at creation (F-24).
+    check_parent_chain(&path)?;
     // Refuse a planted symlink or non-regular file at the lock path
     // before opening it (as `preflight_segment` does for the segment);
     // `O_NONBLOCK` plus the `fstat` check below cover a FIFO swapped in
@@ -1870,10 +1915,17 @@ fn outcome_of(fail: Fail) -> Outcome {
 fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) -> Outcome {
     // Disjointness first: a store or segment under the tree would be
     // walked as recorded files and removed by the rollback itself.
+    // Lock files beside the store/segment are created in their parents
+    // and must be disjoint from the tree (and the store) too (F-17).
+    let store_lock = beside_lock_path(store);
+    let segment_lock = beside_lock_path(segment);
     for (first, first_name, second, second_name) in [
         (tree, "tree", store, "store"),
         (tree, "tree", segment, "segment"),
         (store, "store", segment, "segment"),
+        (tree, "tree", store_lock.as_path(), "store lock"),
+        (tree, "tree", segment_lock.as_path(), "segment lock"),
+        (store, "store", segment_lock.as_path(), "segment lock"),
     ] {
         if let Err(fail) = check_disjoint(first, first_name, second, second_name) {
             return outcome_of(fail);
@@ -2843,11 +2895,16 @@ mod tests {
     fn a_fifo_segment_is_refused_promptly() {
         let area = Scratch::new("fifo-segment");
         let fifo = area.0.join("segment");
-        let status = process::Command::new("mkfifo")
+        // `mkfifo` may be absent, or the scratch dir read-only, in a
+        // sandboxed test harness: skip rather than panic (F-26).
+        let made = process::Command::new("mkfifo")
             .arg(&fifo)
             .status()
-            .expect("mkfifo must be available to exercise the FIFO preflight path");
-        assert!(status.success(), "mkfifo failed to create the test FIFO");
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
         assert!(matches!(preflight_segment(&fifo), Err(Fail::Refused(_))));
     }
 
