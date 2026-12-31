@@ -3821,7 +3821,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             };
             Ok(SegmentAppend {
                 file: reserved,
-                reserved_name: Some(segment_name.clone()),
+                reserved_name: Some(segment_name.to_os_string()),
                 reserved_dev,
                 reserved_ino,
                 parent: Some(parent_fd),
@@ -4506,9 +4506,21 @@ fn tree_items_match(root: &Path, expected: &[u8]) -> Run<bool> {
                 mismatch = true;
                 return Ok(());
             }
-            let index = expected
-                .chunks_exact(snapshot::ITEM)
-                .partition_point(|chunk| &chunk[0..32] < &path_digest[..]);
+            // partition_point is outside the std surface this dialect
+            // provides; the items are fixed-size and sorted by digest
+            // prefix, so a hand binary search over the item indices
+            // is the same lookup.
+            let mut lo = 0usize;
+            let mut hi = expected_count as usize;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if &expected[mid * snapshot::ITEM..mid * snapshot::ITEM + 32] < &path_digest[..] {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let index = lo;
             if index < expected_count as usize
                 && &expected[index * snapshot::ITEM..(index + 1) * snapshot::ITEM] == &item[..]
             {
