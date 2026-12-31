@@ -891,8 +891,7 @@ fn run() -> u32 {
                     "sched_core get into a wider-than-16 buffer succeeds",
                     is_success(raw_wide)
                         && (0..8).all(|i| wide[i] == cookie[i])
-                        && (16..32).all(|i| wide[i] == 0xA5),
-                , no_cookie);
+                        && (16..32).all(|i| wide[i] == 0xA5), no_cookie);
                 // SHARE_FROM only succeeds when the caller has no
                 // cookie yet; this group already created one above,
                 // so sched_core_set_own_cookie returns EBUSY even
@@ -902,8 +901,7 @@ fn run() -> u32 {
                     matches!(
                         ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(process::id(), 1)),
                         ffi::Errno::Busy
-                    ),
-                , no_cookie);
+                    ), no_cookie);
                 // share_from SUCCESS needs a caller with no
                 // cookie yet, which this process no longer is:
                 // a fresh re-execed child (zero cookie) adopts
@@ -918,8 +916,7 @@ fn run() -> u32 {
                         "--sched-core-fresh-share",
                         &format!("{}", process::id()),
                         &format!("{}", cookie_u64(&cookie)),
-                    ),
-                , no_cookie);
+                    ), no_cookie);
                 // Scopes 0, 2 (PGID) and 3 (SID) likewise run in
                 // a fresh process per scope with no cookie: on
                 // this thread create would only answer EBUSY
@@ -930,16 +927,13 @@ fn run() -> u32 {
                 // sched_core_fresh_scope_probe).
                 cases.check_unless_skip(
                     "sched_core create/get at scope 0 via pid 0 acts on the caller",
-                    sched_core_fresh_probe("--sched-core-fresh-scope", "0", ""),
-                , no_cookie);
+                    sched_core_fresh_probe("--sched-core-fresh-scope", "0", ""), no_cookie);
                 cases.check_unless_skip(
                     "sched_core create/get at scope 2 (PGID) via pid 0 acts on the caller",
-                    sched_core_fresh_probe("--sched-core-fresh-scope", "2", ""),
-                , no_cookie);
+                    sched_core_fresh_probe("--sched-core-fresh-scope", "2", ""), no_cookie);
                 cases.check_unless_skip(
                     "sched_core create/get at scope 3 (SID) via pid 0 acts on the caller",
-                    sched_core_fresh_probe("--sched-core-fresh-scope", "3", ""),
-                , no_cookie);
+                    sched_core_fresh_probe("--sched-core-fresh-scope", "3", ""), no_cookie);
             }
             // ENOSYS/EOPNOTSUPP/ENODEV mean "no core scheduling here"
             // (a kernel built without CONFIG_SCHED_CORE answers
