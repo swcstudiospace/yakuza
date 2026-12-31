@@ -489,7 +489,7 @@ fn repair_created_dir_mode(path: &Path) -> Run<()> {
         return refused(format!("{} is not a real directory", path.display()));
     }
     if stat.permissions().mode() & 0o700 != 0o700 {
-        if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o700)) {
+        if let Err(chmod_error) = file.set_permissions(fs::Permissions::from_mode(0o700)) {
             // F-154: an `O_PATH` handle cannot be `fchmod`ed, and a
             // bare path chmod could follow a swapped-in link. The
             // `/proc/self/fd/<fd>` name is used only while `file` is
@@ -499,16 +499,16 @@ fn repair_created_dir_mode(path: &Path) -> Run<()> {
             // any mismatch or chmod failure fails closed.
             let pinned = file.metadata().map_err(io_fail)?;
             let proc_path = proc_fd_path(&file);
-            let target = fs::metadata(&proc_path).map_err(|_| io_fail(error))?;
+            let target = fs::metadata(&proc_path)
+                .map_err(|_| Fail::Error(chmod_error.to_string()))?;
             if target.dev() != pinned.dev() || target.ino() != pinned.ino() || !target.is_dir() {
-                let _ = &error;
                 return error(format!(
                     "{}: cannot restore owner permissions to 0700",
                     path.display()
                 ));
             }
             fs::set_permissions(&proc_path, fs::Permissions::from_mode(0o700))
-                .map_err(|_| io_fail(error))?;
+                .map_err(|_| Fail::Error(chmod_error.to_string()))?;
         }
         let stat = file.metadata().map_err(io_fail)?;
         if !stat.is_dir() || stat.permissions().mode() & 0o700 != 0o700 {
@@ -2719,13 +2719,10 @@ fn acquire_blocking_segment_lock(segment: &Path) -> Run<SegmentLock> {
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
-    match file.try_lock() {
-        Ok(()) => Ok(SegmentLock { file }),
-        Err(fs::TryLockError::WouldBlock) => {
-            refused("another rollback holds the segment lock; verify did not wait".to_string())
-        }
-        Err(fs::TryLockError::Error(error)) => Err(io_fail(error)),
-    }
+    // F-113: block until any rollback/capture holding the lock releases
+    // it, so verify serializes its reads instead of spuriously refusing.
+    file.lock().map_err(io_fail)?;
+    Ok(SegmentLock { file })
 }
 
 /// `verify`'s capture lock (F-118/F-145): like
@@ -2743,13 +2740,9 @@ fn acquire_blocking_capture_lock(store: &Path) -> Run<SegmentLock> {
     if !file.metadata().map_err(io_fail)?.is_file() {
         return refused(format!("{} is not a regular file", path.display()));
     }
-    match file.try_lock() {
-        Ok(()) => Ok(SegmentLock { file }),
-        Err(fs::TryLockError::WouldBlock) => {
-            refused("another capture holds the store lock; verify did not wait".to_string())
-        }
-        Err(fs::TryLockError::Error(error)) => Err(io_fail(error)),
-    }
+    // F-113: block (see `acquire_blocking_segment_lock`).
+    file.lock().map_err(io_fail)?;
+    Ok(SegmentLock { file })
 }
 
 /// A segment preflighted for appending: for an existing segment the very
@@ -2890,7 +2883,65 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                 record,
             })
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+        Err(missing_error) if missing_error.kind() == ErrorKind::NotFound => {
+            // F-114: a missing segment is created in its parent at append
+            // time, so prove that parent writable now (probe-create +
+            // pinned unlink) instead of restoring the whole tree first
+            // and only then failing to create the segment.
+            let parent_path = segment
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let parent_fd = open_root_dir(parent_path)?;
+            let mut probe_checked = false;
+            for _ in 0..64 {
+                let attempt = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let probe_name =
+                    format!(".snapshot-preflight-{}-{attempt}", process::id());
+                let probe_path = proc_fd_path(&parent_fd).join(&probe_name);
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+                    .open(&probe_path)
+                {
+                    Ok(probe) => {
+                        let created = probe.metadata().map_err(io_fail)?;
+                        drop(probe);
+                        // Unlink only the inode just created, via the pinned parent.
+                        if fs::symlink_metadata(&probe_path)
+                            .map(|m| {
+                                !m.file_type().is_symlink()
+                                    && m.is_file()
+                                    && m.dev() == created.dev()
+                                    && m.ino() == created.ino()
+                            })
+                            .unwrap_or(false)
+                        {
+                            let _ = fs::remove_file(&probe_path);
+                        }
+                        probe_checked = true;
+                        break;
+                    }
+                    Err(probe_error) if probe_error.kind() == ErrorKind::AlreadyExists => {
+                        continue;
+                    }
+                    Err(probe_error) if is_not_writable(&probe_error) => {
+                        return refused(format!(
+                            "{} is not writable; nothing was restored",
+                            parent_path.display()
+                        ));
+                    }
+                    Err(probe_error) => return Err(io_fail(probe_error)),
+                }
+            }
+            if !probe_checked {
+                return error(format!(
+                    "{}: cannot prove the parent directory is writable; nothing was restored",
+                    parent_path.display()
+                ));
+            }
             let end = ledger::start();
             let Some(record) = ledger::write(&end, ROLLBACK_METHOD, ROLLBACK_VERDICT) else {
                 return refused(
@@ -3000,7 +3051,30 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
         // umask 0 cannot leave it world-accessible and a restrictive
         // umask cannot leave it mode `0000` (unreadable/unwritable next run).
         if let Err(fail) = tighten_created_file_mode(&file, segment) {
-            let _ = fs::remove_file(segment);
+            // F-115: unlink only the inode just created, through the pinned
+            // parent and after a dev/ino check (as `write_new`'s F-162
+            // cleanup), never by lexical path — a swapped-in file at the
+            // segment path must not be deleted.
+            if let (Ok(created), Some(name)) = (file.metadata(), segment.file_name()) {
+                let parent_path = segment
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                if let Ok(parent_fd) = open_root_dir(parent_path) {
+                    let pinned = proc_fd_path(&parent_fd).join(name);
+                    if fs::symlink_metadata(&pinned)
+                        .map(|m| {
+                            !m.file_type().is_symlink()
+                                && m.is_file()
+                                && m.dev() == created.dev()
+                                && m.ino() == created.ino()
+                        })
+                        .unwrap_or(false)
+                    {
+                        let _ = fs::remove_file(&pinned);
+                    }
+                }
+            }
             return Err(fail_text(fail));
         }
         owned = Some(file);
@@ -3872,6 +3946,38 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         }
         removed.push((record.rel.clone(), record.bytes.clone()));
         removed_set.insert(record.rel.clone());
+    }
+    // F-116: final re-verification before recording. A Keep file modified
+    // or a file planted during staging/apply must not survive behind a
+    // "recorded" verdict: re-walk the whole tree and require it to equal
+    // the manifest items, undoing on any mismatch (or walk failure).
+    let final_mismatch: Option<String> = match tree_files(tree).and_then(recorded) {
+        Ok(final_records) if items(&final_records) == manifest_items => None,
+        Ok(_) => Some(
+            "the tree changed during the rollback; refusing to record a state the tree is not in"
+                .to_string(),
+        ),
+        Err(fail) => Some(fail_text(fail)),
+    };
+    if let Some(message) = final_mismatch {
+        return match undo_applied(tree, &applied, &removed, &removed_dirs, &created_dirs) {
+            Ok(()) => Outcome::Error(format!(
+                "{message}; earlier changes were rolled back, the tree is as it was"
+            )),
+            Err(undo) => Outcome::NotRecorded(format!(
+                "{message}; partially restored (applied: {}; removed: {}); undo failed: {undo}",
+                applied
+                    .iter()
+                    .map(|(rel, _)| rel.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                removed
+                    .iter()
+                    .map(|(rel, _)| rel.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        };
     }
     // Record last, through the preflighted handle, and verify it landed.
     match append_segment_record(segment, &mut sapp) {
