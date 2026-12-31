@@ -141,14 +141,18 @@ unsafe extern "C" {
         ensures { result < 4096 };
 
     /// Creates a core-scheduling cookie for the caller's `scope`
-    /// (16-09, inventory delta D3; 0 thread, 1 thread group, 2
-    /// process group — the kernel's pid_type words).
+    /// (16-09, inventory delta D3; 0 thread, 1 thread group — the
+    /// kernel's pid_type words). Scope 2 (process group) is refused
+    /// EINVAL: naming the caller itself, it would still act on every
+    /// sibling process in the caller's group.
     #[total]
     pub safe fn yakuza_ffi_sched_core_create(scope: u32) -> u32
         ensures { result < 4096 };
 
     /// Adopts the core-scheduling cookie of the process `pid` for
-    /// the caller's `scope` (16-09; PR_SCHED_CORE_SHARE_FROM). `pid`
+    /// the caller's `scope` (16-09; PR_SCHED_CORE_SHARE_FROM; scope
+    /// 2 refused EINVAL as for create, being process-group-wide).
+    /// `pid`
     /// must be an explicit non-zero process id: 0 is rejected EINVAL
     /// by the shim rather than forwarded, where the kernel would
     /// read it as the caller's own process/thread for `scope` — so
@@ -160,7 +164,8 @@ unsafe extern "C" {
         ensures { result < 4096 };
 
     /// Reads the caller's core-scheduling cookie for `scope` into
-    /// the 16 opaque bytes of `out_cookie` (16-09; a zero cookie
+    /// the 16 opaque bytes of `out_cookie` (16-09; scope 2 refused
+    /// EINVAL as for create; a zero cookie
     /// means none exists): the shim asks the kernel into an aligned
     /// `unsigned long[2]`, copies `min(sizeof(cookie), 16)` bytes
     /// and zero-pads any tail (the upper half on ILP32).

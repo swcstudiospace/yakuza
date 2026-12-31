@@ -137,10 +137,6 @@ fn spawn_true_pidfd() -> i32 {
     }
 }
 
-/// Signalling through the handle: the live process is found, a bad
-/// signal and a bad descriptor are named errors, SIGKILL ends it, and
-/// the reaped process is gone.
-
 fn run() -> u32 {
     let mut cases = Cases { n: 0, failures: 0 };
 
@@ -726,6 +722,32 @@ fn run() -> u32 {
                 ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(1, 99)),
                 ffi::Errno::Invalid
             ),
+        );
+        // Scope 2 (process group) is refused before any syscall in
+        // all three operations: it would act on sibling processes
+        // sharing the caller's group, which the caller-scoped shim
+        // never named (no real call is made at scope 2).
+        cases.check(
+            "sched_core create with process-group scope is EINVAL in the shim",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_create(2)),
+                ffi::Errno::Invalid
+            ),
+        );
+        cases.check(
+            "sched_core share_from with process-group scope is EINVAL in the shim",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_sched_core_share_from(process::id(), 2)),
+                ffi::Errno::Invalid
+            ),
+        );
+        let mut group_cookie: Vec<u8> = vec![0xcc; 16];
+        let group_raw = ffi_shim::yakuza_ffi_sched_core_get(2, &mut group_cookie);
+        cases.check(
+            "sched_core get with process-group scope is EINVAL in the shim and writes nothing",
+            group_raw == 22
+                && matches!(ffi::decode_errno(group_raw), ffi::Errno::Invalid)
+                && group_cookie.iter().all(|b| *b == 0xcc),
         );
         // pid==0 is rejected by the shim (EINVAL) before any syscall,
         // never forwarded as the kernel's implicit "caller" pid.
