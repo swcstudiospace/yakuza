@@ -699,12 +699,16 @@ uint32_t yakuza_ffi_sched_core_create(uint32_t scope) {
 // process that created it. `pid` 0 denotes the calling process
 // itself and is passed to the kernel as a literal 0, which
 // find_task_by_pid_type() resolves to current at every scope (see
-// CREATE above). Any other `pid` is passed through as given, not
-// rejected. A pid naming no process (ESRCH) or one the caller may
-// not share from (EPERM) is returned as that raw errno, like every
-// other failure here.
+// CREATE above). `pid` values above INT32_MAX (2147483647) are
+// EINVAL from the shim before any syscall: the kernel's pid is a
+// signed pid_t, so a u32 >= 2^31 would wrap to a negative pid_t
+// (4294967295 -> -1), which find_task_by_pid_type may treat as
+// current rather than ESRCH — never a source process to share
+// from. Any other `pid` is passed through as given. A pid naming
+// no process (ESRCH) or one the caller may not share from (EPERM)
+// is returned as that raw errno, like every other failure here.
 uint32_t yakuza_ffi_sched_core_share_from(uint32_t pid, uint32_t scope) {
-  if (scope >= SCHED_CORE_SCOPE_LIMIT) {
+  if (scope >= SCHED_CORE_SCOPE_LIMIT || pid > 2147483647u) {
     return as_errno(EINVAL);
   }
   if (prctl(PR_SCHED_CORE, PR_SCHED_CORE_SHARE_FROM, (unsigned long)pid,

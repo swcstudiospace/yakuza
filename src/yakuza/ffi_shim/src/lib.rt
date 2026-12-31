@@ -161,7 +161,11 @@ unsafe extern "C" {
     /// Adopts the core-scheduling cookie of the process `pid` for
     /// the caller's `scope` (16-09; PR_SCHED_CORE_SHARE_FROM; the
     /// same pinned scope subset as create).
-    /// `pid` 0 denotes the calling process itself; a pid naming no
+    /// `pid` 0 denotes the calling process itself; a `pid` above
+    /// 2147483647 (INT32_MAX) is EINVAL from the shim before any
+    /// syscall, since the kernel pid_t is signed and such a u32
+    /// would wrap negative (4294967295 -> -1, which the kernel may
+    /// resolve to current rather than ESRCH). A pid naming no
     /// process (ESRCH) or one the caller may not share from (EPERM)
     /// is returned as that raw errno value.
     #[total]
