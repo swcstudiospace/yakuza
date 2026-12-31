@@ -638,9 +638,22 @@ fn ensure_dir_path(path: &Path) -> Run<()> {
 /// a real directory. Missing components are allowed (the caller creates
 /// them at apply time); anything below the first missing one is missing.
 fn check_dir_chain(base: &Path, dir: &Path) -> Run<()> {
+    use std::path::Component;
     let Ok(rel) = dir.strip_prefix(base) else {
         return refused(format!("{} is not under {}", dir.display(), base.display()));
     };
+    // F-118 (as F-117 in `ensure_dir_chain_tracked`): refuse `.`/`..`
+    // relative components: `open_child` on `..` through
+    // `/proc/self/fd/<pinned>/..` resolves to the pinned directory's
+    // parent, letting this helper check outside `base`.
+    if rel.components().any(|component| {
+        matches!(component, Component::CurDir | Component::ParentDir)
+    }) {
+        return refused(format!(
+            "{} has a component that may not be traversed",
+            dir.display()
+        ));
+    }
     // Pinned walk: each component is opened relative to the previous
     // directory fd (via /proc/self/fd), so a swap in the tree's path
     // namespace after a component is opened cannot redirect the rest
@@ -1152,8 +1165,32 @@ fn is_mutated_but_unsynced(message: &str) -> bool {
 }
 
 /// Renames `staged` onto `tree/rel` through the pinned parent fd.
-fn rename_pinned(staged: &Path, tree: &Path, rel: &str) -> Result<(), String> {
+/// `expected` is the `(dev, ino)` of the regular file `apply_existing_mode`
+/// just chmodded through its handle (F-119): verified against the staged
+/// name immediately before the rename, so a symlink (or other file)
+/// swapped in at the staged slot after that handle was closed is refused
+/// instead of being renamed over the target.
+fn rename_pinned(
+    staged: &Path,
+    tree: &Path,
+    rel: &str,
+    expected: (u64, u64),
+) -> Result<(), String> {
     let (parent, base_name) = pinned_parent(tree, rel).map_err(fail_text)?;
+    match fs::symlink_metadata(staged) {
+        Ok(metadata)
+            if !metadata.file_type().is_symlink()
+                && metadata.is_file()
+                && metadata.dev() == expected.0
+                && metadata.ino() == expected.1 => {}
+        Ok(_) => {
+            return Err(format!(
+                "restoring {rel}: {} is not the regular file that was staged",
+                staged.display()
+            ));
+        }
+        Err(error) => return Err(format!("restoring {rel}: {error}")),
+    }
     fs::rename(staged, proc_fd_path(&parent).join(&base_name))
         .map_err(|error| format!("restoring {rel}: {error}"))?;
     sync_pinned_dir(&parent).map_err(|error| {
@@ -1801,7 +1838,7 @@ fn staging_area(tree: &Path) -> Result<StagingArea, String> {
 /// pre-existing target (F-120, narrowing F-169): recorded bytes are
 /// always restored owner-only, never widened to e.g. `0700` by an
 /// untrusted current-tree file.
-fn apply_existing_mode(staged: &Path, tree: &Path, rel: &str) -> Result<(), String> {
+fn apply_existing_mode(staged: &Path, tree: &Path, rel: &str) -> Result<(u64, u64), String> {
     let target = tree.join(rel);
     // chmod through a pinned handle, never by the staged path
     // (F-92): `O_NOFOLLOW` refuses a symlink swapped in at the
@@ -1813,16 +1850,18 @@ fn apply_existing_mode(staged: &Path, tree: &Path, rel: &str) -> Result<(), Stri
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(staged)
         .map_err(|error| format!("restoring {}: {error}", target.display()))?;
-    if !staged_file
+    let metadata = staged_file
         .metadata()
-        .map_err(|error| format!("restoring {}: {error}", target.display()))?
-        .is_file()
-    {
+        .map_err(|error| format!("restoring {}: {error}", target.display()))?;
+    if !metadata.is_file() {
         return Err(format!("{} is not a regular file", staged.display()));
     }
     staged_file
         .set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|error| format!("restoring {}: {error}", target.display()))
+        .map_err(|error| format!("restoring {}: {error}", target.display()))?;
+    // F-119: the chmodded inode's identity, for `rename_pinned` to
+    // verify the staged slot still holds this regular file at rename time.
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 /// F-152: refuses when `rel`'s target parent is on a different
@@ -1908,8 +1947,8 @@ fn restore_bytes_with_area(
     if let Err(fail) = revalidate_target(tree, &target, true) {
         return Err(fail_text(fail));
     }
-    apply_existing_mode(&staged, tree, rel)?;
-    rename_pinned(&staged, tree, rel)
+    let staged_identity = apply_existing_mode(&staged, tree, rel)?;
+    rename_pinned(&staged, tree, rel, staged_identity)
 }
 
 /// Unlinks `path` only if it still names the `(dev, ino)` inode just
@@ -3082,6 +3121,12 @@ fn acquire_blocking_capture_lock(store: &Path) -> Run<SegmentLock> {
 /// written positionally at `end_len`, never `O_APPEND`, F-97).
 struct SegmentAppend {
     file: Option<fs::File>,
+    /// F-120: for a missing segment, the parent directory fd pinned at
+    /// preflight (when the probe proved it writable) and held through
+    /// append creation, so append never reopens the parent by path: a
+    /// parent swapped between preflight and append cannot redirect or
+    /// fail the creation after the tree has been restored.
+    parent: Option<fs::File>,
     /// The segment bytes replayed at preflight, so the caller can check
     /// a supplied checkpoint lies on this chain (F-73).
     bytes: Vec<u8>,
@@ -3207,6 +3252,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             }
             Ok(SegmentAppend {
                 file: Some(file),
+                parent: None,
                 bytes,
                 end,
                 end_len,
@@ -3251,6 +3297,11 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
                         {
                             let _ = fs::remove_file(&probe_path);
                         }
+                        // F-120: sync the pinned parent after the probe
+                        // unlink, so the probe's create/unlink pair is
+                        // durable and a successful probe is fully synced
+                        // before the tree is touched.
+                        sync_pinned_dir(&parent_fd).map_err(Fail::Error)?;
                         probe_checked = true;
                         break;
                     }
@@ -3280,6 +3331,7 @@ fn preflight_segment(segment: &Path) -> Run<SegmentAppend> {
             };
             Ok(SegmentAppend {
                 file: None,
+                parent: Some(parent_fd),
                 bytes: Vec::new(),
                 end,
                 end_len: 0,
@@ -3360,7 +3412,14 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
                 &parent_path_owned
             }
         };
-        let parent_fd = walk_dir_chain_pinned(parent_path, false).map_err(fail_text)?;
+        // F-120: create through the parent pinned at preflight when
+        // held, never by reopening it by path, so a parent swapped
+        // between preflight and append cannot redirect or fail the
+        // creation after the tree has been restored.
+        let parent_fd = match sapp.parent.take() {
+            Some(parent_fd) => parent_fd,
+            None => walk_dir_chain_pinned(parent_path, false).map_err(fail_text)?,
+        };
         let Some(segment_name) = segment.file_name() else {
             return Err(format!("{} has no file name", segment.display()));
         };
@@ -3403,11 +3462,9 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
             // cleanup), never by lexical path — a swapped-in file at the
             // segment path must not be deleted.
             if let (Ok(created), Some(name)) = (file.metadata(), segment.file_name()) {
-                let parent_path = segment
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                if let Ok(parent_fd) = open_root_dir(parent_path) {
+                // F-120: unlink through the pinned parent held since
+                // preflight, never a parent reopened by path.
+                {
                     let pinned = proc_fd_path(&parent_fd).join(name);
                     if fs::symlink_metadata(&pinned)
                         .map(|m| {
@@ -3436,7 +3493,14 @@ fn append_segment_record_inner(segment: &Path, sapp: &mut SegmentAppend) -> Resu
     // since, appending the stale-chained record would corrupt it, so
     // write nothing and report the change instead.
     let pinned = file.metadata().map_err(|error| error.to_string())?;
-    let named = fs::symlink_metadata(segment).map_err(|_| {
+    // F-120: for a segment created at append, resolve its name through
+    // the pinned parent held since preflight, not the lexical path (a
+    // swapped parent must not fail this check after creation).
+    let named_path = match (&owned_parent, segment.file_name()) {
+        (Some(parent_fd), Some(name)) => proc_fd_path(parent_fd).join(name),
+        _ => segment.to_path_buf(),
+    };
+    let named = fs::symlink_metadata(&named_path).map_err(|_| {
         "the segment changed since it was preflighted; the record was not appended".to_string()
     })?;
     if named.file_type().is_symlink()
@@ -4033,18 +4097,27 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
     // store/segment/locks before any staging directory is created —
     // this also covers `undo_applied`'s lazy staging below, which
     // stages beside the same tree parent during this rollback.
-    if let Ok(resolved_tree) = resolved_path(tree) {
-        if let Some(parent) = resolved_tree.parent() {
-            for (second, second_name) in [
-                (store, "store"),
-                (segment, "segment"),
-                (store_lock.as_path(), "store lock"),
-                (segment_lock.as_path(), "segment lock"),
-            ] {
-                if let Err(fail) = check_not_inside(parent, "staging parent", second, second_name) {
-                    return outcome_of(fail);
-                }
-            }
+    // F-121: fail closed on resolution failure: silently skipping the
+    // staging-parent disjointness checks would stage without proving
+    // the parent disjoint from store/segment/locks.
+    let resolved_tree = match resolved_path(tree) {
+        Ok(resolved) => resolved,
+        Err(fail) => return outcome_of(fail),
+    };
+    let Some(parent) = resolved_tree.parent() else {
+        return outcome_of(Fail::Refused(format!(
+            "{} has no parent directory; cannot prove the staging parent is disjoint from the store and segment",
+            tree.display()
+        )));
+    };
+    for (second, second_name) in [
+        (store, "store"),
+        (segment, "segment"),
+        (store_lock.as_path(), "store lock"),
+        (segment_lock.as_path(), "segment lock"),
+    ] {
+        if let Err(fail) = check_not_inside(parent, "staging parent", second, second_name) {
+            return outcome_of(fail);
         }
     }
     // F-116: create staging only when a restore will use it. A
@@ -4253,7 +4326,9 @@ fn rollback(tree: &Path, store: &Path, at: &ledger::Checkpoint, segment: &Path) 
         let failure = revalidate_target(tree, &target, true)
             .map_err(fail_text)
             .and_then(|()| apply_existing_mode(&staged, tree, &record.rel))
-            .and_then(|()| rename_pinned(&staged, tree, &record.rel));
+            .and_then(|staged_identity| {
+                rename_pinned(&staged, tree, &record.rel, staged_identity)
+            });
         if let Err(message) = failure {
             // F-121: a sync failure after a successful rename still
             // restored the file; record it (with its prior bytes) so
@@ -6001,6 +6076,54 @@ mod tests {
             fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn check_dir_chain_refuses_dotdot_components() {
+        // F-118: `..` through the pinned fd would resolve to the
+        // pinned parent's parent, outside `base`.
+        let area = Scratch::new("check-dir-chain-dotdot");
+        let base = area.0.join("base");
+        fs::create_dir(&base).unwrap();
+        assert!(check_dir_chain(&base, &base.join("../base")).is_err());
+        assert!(check_dir_chain(&base, &base.join("..")).is_err());
+        assert!(check_dir_chain(&base, &base.join("sub")).is_ok());
+    }
+
+    #[test]
+    fn rename_pinned_refuses_a_staged_path_swapped_for_a_symlink() {
+        // F-119: a symlink swapped in at the staged slot after
+        // `apply_existing_mode` closed its handle must not be renamed
+        // over the target.
+        let area = Scratch::new("rename-swapped-staged");
+        let victim = area.write("victim", b"victim\n");
+        let staged = area.write("staged", b"y");
+        let identity = apply_existing_mode(&staged, &area.0, "target").unwrap();
+        fs::remove_file(&staged).unwrap();
+        symlink(&victim, &staged).unwrap();
+        assert!(rename_pinned(&staged, &area.0, "target", identity).is_err());
+        assert!(fs::symlink_metadata(area.0.join("target")).is_err());
+        assert!(fs::symlink_metadata(&staged).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&victim).unwrap(), b"victim\n");
+    }
+
+    #[test]
+    fn a_missing_segment_appends_through_the_preflight_pinned_parent() {
+        // F-120: the parent pinned (and probe-synced) at preflight is
+        // the one append creates in, even if the path is swapped since.
+        let area = Scratch::new("segment-pinned-parent");
+        let sub = area.0.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let segment_path = sub.join("segment");
+        let mut sapp = preflight_segment(&segment_path).unwrap();
+        let moved = area.0.join("moved");
+        fs::rename(&sub, &moved).unwrap();
+        let elsewhere = area.0.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, &sub).unwrap();
+        append_segment_record(&segment_path, &mut sapp).unwrap();
+        assert!(moved.join("segment").is_file());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     #[test]
