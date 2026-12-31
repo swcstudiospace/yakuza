@@ -213,6 +213,22 @@ fn kernel_has_sched_core() -> Option<bool> {
     corroborated_config(&evidence)
 }
 
+/// Whether SMT topology is present, from sysfs
+/// (`/sys/devices/system/cpu/smt/active`: "1" present, "0" absent),
+/// independent of any PR_SCHED_CORE answer: the kernel enables core
+/// scheduling only when it is built in and SMT is present, so this
+/// plus `kernel_has_sched_core` is independent applied/not-applied
+/// evidence. `None` when sysfs states nothing usable.
+fn smt_active() -> Option<bool> {
+    let (text, _, _) =
+        read_regular_text(std::path::Path::new("/sys/devices/system/cpu/smt/active"))?;
+    match text.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// Decimal text to a number, by hand (no parse dependency in
 /// this dialect's std surface): None on any non-digit, and None
 /// on overflow (checked arithmetic, never a wrap or a panic), so
@@ -448,6 +464,26 @@ fn sched_core_fresh_probe(mode: &str, first: &str, second: &str) -> bool {
     args.push(0);
     match spawn_and_wait(&path, &args) {
         Ok(ffi::ExitState::Exited(0)) => true,
+        _ => false,
+    }
+}
+
+/// Whether re-execing this binary with probe `mode` alone (no
+/// operands) exits non-zero: missing-argument dispatch must fail
+/// closed, never fall through to the full case list.
+fn sched_core_probe_missing_args_fails(mode: &str) -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => return false,
+    };
+    let mut path: Vec<u8> = exe.into_bytes();
+    path.push(0);
+    let mut args: Vec<u8> = Vec::new();
+    args.extend_from_slice(mode.as_bytes());
+    args.push(0);
+    args.push(0);
+    match spawn_and_wait(&path, &args) {
+        Ok(ffi::ExitState::Exited(code)) => code != 0,
         _ => false,
     }
 }
@@ -1101,6 +1137,12 @@ fn run() -> u32 {
             "a fresh-share probe with an oversized pid fails closed",
             !sched_core_fresh_probe("--sched-core-fresh-share", "18446744073709551616", "1"),
         );
+        cases.check(
+            "a probe mode with missing arguments fails closed",
+            sched_core_probe_missing_args_fails("--sched-core-fresh-scope")
+                && sched_core_probe_missing_args_fails("--sched-core-fresh-scope-member")
+                && sched_core_probe_missing_args_fails("--sched-core-fresh-share"),
+        );
         // A non-leader thread creates the TGID cookie, so scope
         // dispatch is actually distinguished: main is the thread-
         // group leader, the creator is not. If create(1) were
@@ -1143,8 +1185,19 @@ fn run() -> u32 {
                 // fact in the other shape. Either shape SKIPs the
                 // seven cases below; a kernel that applies a cookie
                 // runs every assertion for real.
-                let no_cookie = (is_success(raw) && (0..8).all(|i| cookie[i] == 0))
+                let no_cookie_shape = (is_success(raw) && (0..8).all(|i| cookie[i] == 0))
                     || matches!(ffi::decode_errno(raw), ffi::Errno::Invalid);
+                // SKIP only with independent not-applied evidence
+                // (kernel config states CONFIG_SCHED_CORE unset, or
+                // sysfs states no SMT topology): where the kernel is
+                // built with core scheduling and SMT is present a
+                // created cookie must materialise, so the no-cookie
+                // shape FAILs rather than masking a shim get/create
+                // scope misdispatch as SKIP. With no such evidence
+                // it likewise FAILs (fail-closed).
+                let not_applied = matches!(kernel_has_sched_core(), Some(false))
+                    || matches!(smt_active(), Some(false));
+                let no_cookie = no_cookie_shape && not_applied;
                 // Only the wire contract is asserted: the cookie
                 // reads back non-zero in its first 8 bytes (the
                 // kernel's current single-u64 cookie) and the
@@ -1278,11 +1331,14 @@ fn run() -> u32 {
                 // treating it as unavailable would mask the bug as a
                 // SKIP. Only authoritative kernel-config evidence
                 // (Some(false): a source states CONFIG_SCHED_CORE is
-                // unset) SKIPs; with no evidence (None) EINVAL FAILs
-                // regardless of probe results -- both get probes
-                // returning ENOSYS/EOPNOTSUPP/ENODEV must not mask a
-                // create-only EINVAL bug as SKIP. The probes above
-                // are diagnostic only (printed on failure).
+                // unset) SKIPs outright; Some(true) FAILs and never
+                // falls back to the all-EINVAL pattern below (a
+                // shared shim prctl-argument bug could produce it).
+                // With no evidence (None) only that pattern SKIPs --
+                // both get probes returning ENOSYS/EOPNOTSUPP/ENODEV
+                // must not mask a create-only EINVAL bug as SKIP. The
+                // probes above are diagnostic only (printed on
+                // failure).
                 // Full-family EINVAL is also kernel evidence: the
                 // no-CONFIG_SCHED_CORE kernel stub answers EINVAL to
                 // every PR_SCHED_CORE command, so create(1), get(1)
@@ -1301,7 +1357,8 @@ fn run() -> u32 {
                 );
                 let kernel_without = match kernel_has_sched_core() {
                     Some(false) => true,
-                    _ => full_family_einval,
+                    Some(true) => false,
+                    None => full_family_einval,
                 };
                 if !creator_panicked && kernel_without {
                     cases.note(
@@ -1357,6 +1414,15 @@ fn main() {
     // exit with its verdict instead of the case list. A probe
     // child inherits no cookie from the parent that created one.
     let argv: Vec<String> = std::env::args().collect();
+    if argv.len() >= 2 && argv[1] == "--sched-core-fresh-scope" && argv.len() < 3 {
+        process::exit(1);
+    }
+    if argv.len() >= 2 && argv[1] == "--sched-core-fresh-scope-member" && argv.len() < 4 {
+        process::exit(1);
+    }
+    if argv.len() >= 2 && argv[1] == "--sched-core-fresh-share" && argv.len() < 4 {
+        process::exit(1);
+    }
     if argv.len() >= 3 && argv[1] == "--sched-core-fresh-scope" {
         let scope: u32 = match argv[2].as_str() {
             "0" => 0,
