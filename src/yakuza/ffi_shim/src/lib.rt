@@ -96,6 +96,14 @@ unsafe extern "C" {
     pub safe fn yakuza_ffi_setns(fd: i32, nstype: u32) -> u32
         ensures { result < 4096 };
 
+    /// Creates a new session (setsid(2)) in the calling process:
+    /// the caller becomes session and process-group leader, in a
+    /// group/session no other process belongs to. Fails (EPERM)
+    /// when the caller is already a process-group leader.
+    #[total]
+    pub safe fn yakuza_ffi_setsid() -> u32
+        ensures { result < 4096 };
+
     /// Persists a namespace by bind-mounting its file `source` onto
     /// the existing file `target` (16-07), so it outlives its process
     /// and can be re-entered by name.

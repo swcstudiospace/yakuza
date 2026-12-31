@@ -15,6 +15,7 @@ yakuza_ffi_sched_core_get       lib.rt:yakuza_ffi_sched_core_get  ffi_selftest c
 yakuza_ffi_mount                lib.rt:yakuza_ffi_mount          ffi_selftest mount operations
 yakuza_ffi_umount               lib.rt:yakuza_ffi_umount         ffi_selftest mount operations
 yakuza_ffi_setns                lib.rt:yakuza_ffi_setns          ffi_selftest namespace entry
+yakuza_ffi_setsid               lib.rt:yakuza_ffi_setsid         ffi_selftest fresh scope isolation
 yakuza_ffi_netns_persist        lib.rt:yakuza_ffi_netns_persist  ffi_selftest netns persist
 yakuza_ffi_close                lib.rt:yakuza_ffi_close          ffi_selftest, ffi_probe
 yakuza_ffi_pidfd_signal         lib.rt:yakuza_ffi_pidfd_signal   ffi_selftest signal by pidfd

@@ -525,6 +525,16 @@ uint32_t yakuza_ffi_setns(int32_t fd, uint32_t nstype) {
   return 0;
 }
 
+// setsid(2): the calling process becomes leader of a new session
+// (and process group) containing no other process. A one-way act on
+// the caller's own process, like setns above.
+uint32_t yakuza_ffi_setsid(void) {
+  if (setsid() == (pid_t)-1) {
+    return current_errno();
+  }
+  return 0;
+}
+
 // The persist half of the netns lifecycle: bind-mounts the namespace
 // file `source` (a /proc/<pid>/ns/net path, or a persisted path) onto
 // the existing file `target`, so the namespace outlives its process

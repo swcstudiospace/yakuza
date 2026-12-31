@@ -186,14 +186,23 @@ fn kernel_has_sched_core() -> Option<bool> {
 }
 
 /// Decimal text to a number, by hand (no parse dependency in
-/// this dialect's std surface): None on any non-digit.
+/// this dialect's std surface): None on any non-digit, and None
+/// on overflow (checked arithmetic, never a wrap or a panic), so
+/// an oversized crafted value fails closed instead of comparing
+/// against a wrapped pid/cookie.
 fn parse_decimal_u64(text: &str) -> Option<u64> {
     let mut value: u64 = 0;
     for byte in text.bytes() {
         if !(48..=57).contains(&byte) {
             return None;
         }
-        value = value * 10 + (byte - 48) as u64;
+        value = match value
+            .checked_mul(10)
+            .and_then(|value| value.checked_add((byte - 48) as u64))
+        {
+            Some(next) => next,
+            None => return None,
+        };
     }
     Some(value)
 }
@@ -208,7 +217,14 @@ fn cookie_u64(bytes: &[u8]) -> u64 {
 }
 
 /// Fresh-process probe for `scope` (0, 2 or 3), run in a
-/// re-execed child of this binary (see main): get(scope) must
+/// re-execed child of this binary (see main). For the PGID (2)
+/// and SID (3) scopes the child first creates its own session
+/// (setsid: a new session and process group, both named by the
+/// child's pid), so create(scope) targets a group/session no
+/// other process — least of all the cookie-holding parent, whose
+/// group/session a shared-group create would hit (EBUSY, or
+/// retargeting the parent's cookie) — belongs to; a setsid
+/// failure fails closed. get(scope) must
 /// succeed with a zero cookie (a fresh process has none, and
 /// pid 0 resolves to the caller at every scope), create(scope)
 /// must SUCCEED — never merely EBUSY, which on this parent
@@ -219,6 +235,11 @@ fn cookie_u64(bytes: &[u8]) -> u64 {
 /// words, or resolved pid 0 to a named pid/PGID/SID fails here.
 /// Returns the child's exit code: 0 is pass, anything else fail.
 fn sched_core_fresh_scope_probe(scope: u32) -> i32 {
+    if scope == 2 || scope == 3 {
+        if !is_success(ffi_shim::yakuza_ffi_setsid()) {
+            return 1;
+        }
+    }
     let mut before: Vec<u8> = vec![0; 16];
     if !is_success(ffi_shim::yakuza_ffi_sched_core_get(scope, &mut before)) {
         return 1;
@@ -696,6 +717,19 @@ fn run() -> u32 {
                 ffi::Errno::Invalid
             ),
         );
+        // Fail-closed probe dispatch: an unknown fresh-scope argv
+        // must exit non-zero (never silently probe scope 1), and an
+        // oversized fresh-share pid must exit non-zero (never wrap
+        // onto a real pid/cookie). Both exit before any sched_core
+        // syscall, so they are deterministic on every kernel.
+        cases.check(
+            "a fresh-scope probe with an unknown scope fails closed",
+            !sched_core_fresh_probe("--sched-core-fresh-scope", "99", ""),
+        );
+        cases.check(
+            "a fresh-share probe with an oversized pid fails closed",
+            !sched_core_fresh_probe("--sched-core-fresh-share", "18446744073709551616", "1"),
+        );
         // A non-leader thread creates the TGID cookie, so scope
         // dispatch is actually distinguished: main is the thread-
         // group leader, the creator is not. If create(1) were
@@ -936,7 +970,7 @@ fn main() {
             "0" => 0,
             "2" => 2,
             "3" => 3,
-            _ => 1,
+            _ => process::exit(1),
         };
         process::exit(sched_core_fresh_scope_probe(scope));
     }
