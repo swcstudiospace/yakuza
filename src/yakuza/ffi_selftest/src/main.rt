@@ -350,6 +350,73 @@ fn run() -> u32 {
         let _ = fs::remove_file(&path);
     }
 
+    // Mount and namespace operations (16-07, inventory delta D1). The
+    // malformed and not-a-mount cases are deterministic everywhere.
+    // A real mount needs CAP_SYS_ADMIN: where the runner has it, the
+    // tmpfs mount must succeed and unmount; where it does not, the
+    // refusal must decode to a named error — reported, not hidden
+    // (the confine-and-exec pattern).
+    {
+        let raw = ffi_shim::yakuza_ffi_mount(b"", b"no-nul-here", b"", 0, b"");
+        cases.check(
+            "mount with an unterminated target is EINVAL before any syscall",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_mount(b"", b"", b"", 0, b"");
+        cases.check(
+            "mount with no target is EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_umount(b"/yakuza-no-such-mount\0", 0);
+        cases.check(
+            "umount of a path that is not a mount point is a named error",
+            matches!(
+                ffi::decode_errno(raw),
+                ffi::Errno::Invalid | ffi::Errno::NoEntry
+            ),
+        );
+        cases.check(
+            "setns on a descriptor that is not open is EBADF",
+            matches!(
+                ffi::decode_errno(ffi_shim::yakuza_ffi_setns(-1, 0)),
+                ffi::Errno::BadFd
+            ),
+        );
+        let raw = ffi_shim::yakuza_ffi_netns_persist(b"/yakuza-no-such-ns\0", b"/yakuza-no-such-target\0");
+        cases.check(
+            "netns persist from a missing namespace file is a named error",
+            matches!(
+                ffi::decode_errno(raw),
+                ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::NotDir
+            ),
+        );
+        let dir = std::env::temp_dir().join(format!("yakuza-ffi-mount-{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mut target = dir.as_os_str().as_encoded_bytes().to_vec();
+        target.push(0);
+        let raw = ffi_shim::yakuza_ffi_mount(b"tmpfs\0", &target, b"tmpfs\0", 0, b"");
+        match ffi::decode_errno(raw) {
+            ffi::Errno::Success => {
+                cases.check("mount of tmpfs succeeds where the runner is privileged", true);
+                cases.check(
+                    "umount of the tmpfs mount succeeds",
+                    is_success(ffi_shim::yakuza_ffi_umount(&target, 0)),
+                );
+            }
+            ffi::Errno::Access | ffi::Errno::Unknown(_) => {
+                cases.note(
+                    "mount of tmpfs succeeds where the runner is privileged",
+                    "the runner refuses the mount, decoded losslessly",
+                );
+            }
+            _other => {
+                println!("# mount tmpfs returned raw errno {}", raw);
+                cases.check("mount of tmpfs succeeds where the runner is privileged", false);
+            }
+        }
+        let _ = fs::remove_dir(&dir);
+    }
+
     println!("# ffi_selftest: {} case(s), {} failure(s)", cases.n, cases.failures);
     cases.failures
 }

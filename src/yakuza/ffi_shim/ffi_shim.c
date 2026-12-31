@@ -407,6 +407,140 @@ uint32_t yakuza_ffi_pidfd_signal(int32_t pidfd, uint32_t signal) {
   return 0;
 }
 
+// Mount and namespace operations (16-07, filed by 17-01 as delta
+// D1): the runtime's own resource acts — rootfs assembly, share-fs and
+// volume mounts, hugepages, sandbox bind mounts — and the netns
+// lifecycle (create/persist/enter) that netns-rs performs for the
+// manager. These are not the confinement set of a container start
+// (that is confine_and_exec); they are named operations of their own,
+// under the same rules: strings cross in the layer's wire form (a
+// NUL-terminated byte string; an empty buffer where the C call takes
+// NULL), every failure is the raw errno, and nothing is retried.
+//
+// Reads the wire length of one string argument: the index of its NUL,
+// or -1 when the buffer holds no NUL (the proved side checks the form
+// before the call; the shim refuses a malformed buffer rather than
+// reading past it).
+static int wire_len(const uint8_t *bytes, size_t len, size_t *out) {
+  for (size_t i = 0; i < len; i++) {
+    if (bytes[i] == '\0') {
+      *out = i;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+// Copies one wire-form string into a NUL-terminated buffer. An empty
+// buffer yields NULL (the C call's "no string" case) when allow_empty
+// is set, and is EINVAL otherwise.
+static uint32_t wire_copy(const uint8_t *bytes, size_t len, int allow_empty,
+                          char *buf, size_t buf_len) {
+  if (len == 0) {
+    if (allow_empty) {
+      buf[0] = '\0';
+      return 0;
+    }
+    return as_errno(EINVAL);
+  }
+  size_t n = 0;
+  if (wire_len(bytes, len, &n) != 0 || n + 1 > buf_len) {
+    return as_errno(EINVAL);
+  }
+  memcpy(buf, bytes, n);
+  buf[n] = '\0';
+  return 0;
+}
+
+// mount(2): attaches the filesystem `source` names (or, with an empty
+// source, the filesystem type alone) at `target`, with the caller's
+// MS_* flag word and the filesystem's own data bytes (an empty data
+// buffer is NULL; otherwise the data is the NUL-terminated string the
+// filesystem expects).
+uint32_t yakuza_ffi_mount(const uint8_t *source, size_t source_len,
+                          const uint8_t *target, size_t target_len,
+                          const uint8_t *fstype, size_t fstype_len,
+                          uint32_t flags, const uint8_t *data,
+                          size_t data_len) {
+  char source_buf[4096];
+  char target_buf[4096];
+  char fstype_buf[256];
+  char data_buf[4096];
+  uint32_t err = wire_copy(source, source_len, 1, source_buf, sizeof(source_buf));
+  if (err != 0) {
+    return err;
+  }
+  err = wire_copy(target, target_len, 0, target_buf, sizeof(target_buf));
+  if (err != 0) {
+    return err;
+  }
+  err = wire_copy(fstype, fstype_len, 1, fstype_buf, sizeof(fstype_buf));
+  if (err != 0) {
+    return err;
+  }
+  err = wire_copy(data, data_len, 1, data_buf, sizeof(data_buf));
+  if (err != 0) {
+    return err;
+  }
+  if (mount(source_len == 0 ? NULL : source_buf, target_buf,
+            fstype_len == 0 ? NULL : fstype_buf, (unsigned long)flags,
+            data_len == 0 ? NULL : data_buf) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
+// umount2(2): detaches the mount at `target` with the caller's flag
+// word (0, or MNT_DETACH / MNT_EXPIRE / UMOUNT_NOFOLLOW as the caller
+// states them).
+uint32_t yakuza_ffi_umount(const uint8_t *target, size_t target_len,
+                           uint32_t flags) {
+  char target_buf[4096];
+  uint32_t err = wire_copy(target, target_len, 0, target_buf, sizeof(target_buf));
+  if (err != 0) {
+    return err;
+  }
+  if (umount2(target_buf, (int)flags) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
+// setns(2): the calling process enters the namespace the descriptor
+// names (nstype 0 lets the descriptor's own type decide, as the C
+// call allows). This is the enter half of the netns lifecycle;
+// entering is a one-way act on the caller's own process, which is
+// why it is a named operation and never folded into a spawn.
+uint32_t yakuza_ffi_setns(int32_t fd, uint32_t nstype) {
+  if (syscall(SYS_setns, fd, (int)nstype) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
+// The persist half of the netns lifecycle: bind-mounts the namespace
+// file `source` (a /proc/<pid>/ns/net path, or a persisted path) onto
+// the existing file `target`, so the namespace outlives its process
+// and can be re-entered by name — the act netns-rs performs for the
+// manager's sandbox netns creation.
+uint32_t yakuza_ffi_netns_persist(const uint8_t *source, size_t source_len,
+                                  const uint8_t *target, size_t target_len) {
+  char source_buf[4096];
+  char target_buf[4096];
+  uint32_t err = wire_copy(source, source_len, 0, source_buf, sizeof(source_buf));
+  if (err != 0) {
+    return err;
+  }
+  err = wire_copy(target, target_len, 0, target_buf, sizeof(target_buf));
+  if (err != 0) {
+    return err;
+  }
+  if (mount(source_buf, target_buf, NULL, MS_BIND, NULL) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
 uint32_t yakuza_ffi_close(int32_t fd) {
   if (close(fd) != 0) {
     return current_errno();

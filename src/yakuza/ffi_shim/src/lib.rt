@@ -73,6 +73,33 @@ unsafe extern "C" {
     pub safe fn yakuza_ffi_pidfd_signal(pidfd: i32, signal: u32) -> u32
         ensures { result < 4096 };
 
+    /// Mounts a filesystem (16-07, inventory delta D1): `source`,
+    /// `fstype` and `data` cross in the layer's wire form and may be
+    /// empty where the C call takes NULL; `target` must name a path.
+    /// `flags` is the caller's MS_* word, passed through uninterpreted.
+    #[total]
+    pub safe fn yakuza_ffi_mount(source: &[u8], target: &[u8], fstype: &[u8], flags: u32, data: &[u8]) -> u32
+        ensures { result < 4096 };
+
+    /// Detaches the mount at `target` (16-07); `flags` is the
+    /// caller's umount2 flag word.
+    #[total]
+    pub safe fn yakuza_ffi_umount(target: &[u8], flags: u32) -> u32
+        ensures { result < 4096 };
+
+    /// Enters the namespace the descriptor names, in the calling
+    /// process (16-07). `nstype` 0 lets the descriptor's type decide.
+    #[total]
+    pub safe fn yakuza_ffi_setns(fd: i32, nstype: u32) -> u32
+        ensures { result < 4096 };
+
+    /// Persists a namespace by bind-mounting its file `source` onto
+    /// the existing file `target` (16-07), so it outlives its process
+    /// and can be re-entered by name.
+    #[total]
+    pub safe fn yakuza_ffi_netns_persist(source: &[u8], target: &[u8]) -> u32
+        ensures { result < 4096 };
+
     /// The one listed close for every handle the layer hands out.
     #[total]
     pub safe fn yakuza_ffi_close(fd: i32) -> u32
