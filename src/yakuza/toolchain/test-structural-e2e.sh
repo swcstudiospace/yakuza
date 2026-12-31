@@ -96,6 +96,13 @@ cleanup() {
 		sleep 1
 		waited=$((waited+1))
 	done
+	# A daemon that ignored SIGTERM does not get to outlive the run on
+	# a reused runner: escalate, then remove the tree.
+	if pgrep -f "${WORK}" >/dev/null 2>&1; then
+		pkill -9 -f "dockerd --config-file ${DOCKER_CFG}" 2>/dev/null || true
+		pkill -9 -f "containerd --config ${CTRD_CFG}" 2>/dev/null || true
+		sleep 1
+	fi
 	# The daemons ran privileged, so parts of the tree are root-owned.
 	"${PRIV[@]}" rm -rf "${WORK}"
 }
@@ -193,9 +200,16 @@ if command -v dockerd >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
 		bad "throwaway Docker daemon config validates with the ${RUNTIME_NAME} runtime registered"
 	fi
 	"${PRIV[@]}" dockerd --config-file "${DOCKER_CFG}" >"${DOCKER_DIR}/dockerd.log" 2>&1 &
+	# The daemon creates its socket root-owned (0660, docker group);
+	# the client checks and the suite below run as the caller, so the
+	# throwaway socket — in this run's own temporary tree, removed on
+	# exit — is opened to them once it exists.
+	if wait_for "throwaway dockerd socket" test -S "${DOCKER_SOCK}"; then
+		"${PRIV[@]}" chmod 0666 "${DOCKER_SOCK}" || true
+	fi
 	if wait_for "throwaway dockerd" docker -H "unix://${DOCKER_SOCK}" info; then
 		runtimes="$(docker -H "unix://${DOCKER_SOCK}" info --format '{{json .Runtimes}}' 2>/dev/null || true)"
-		if grep -q "\"${RUNTIME_NAME}\":" <<<"${runtimes}"; then
+		if grep -q "\"${RUNTIME_NAME}\":{" <<<"${runtimes}"; then
 			ok "throwaway Docker daemon lists the ${RUNTIME_NAME} runtime"
 			docker_ok=1
 		else

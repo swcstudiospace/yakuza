@@ -177,6 +177,11 @@ jobs:
   structural-e2e:
     name: Structural end-to-end registration
     needs: rattle
+    # The script starts throwaway daemons with sudo and registers the
+    # PR-built shim as a container runtime: never run it for a fork,
+    # whose code this repository does not control. The gate treats a
+    # fork's skipped structural leg like a fork's skipped Rattle job.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -189,6 +194,7 @@ jobs:
         with:
           name: yakuza-shimd-x86_64
           path: ${{ runner.temp }}/shimd
+          if-no-files-found: error
       - name: Register the built shim in a throwaway configuration and run the checks
         run: |
           set -euo pipefail
@@ -483,7 +489,7 @@ jobs:
             [[ "$ICP" == success ]] || fail "The ICP anchor test did not pass: $ICP"
             [[ "$EVM" == success ]] || fail "The EXPchain witness test did not pass: $EVM"
             [[ "$SHIM" == success ]] || fail "The Phase 17 shim protocol fixtures did not pass: $SHIM"
-            [[ "$STRUCTURAL" == success ]] || fail "The Phase 17 structural registration check did not pass: $STRUCTURAL"
+            [[ "$STRUCTURAL" == success || ( "$FORK" == true && "$STRUCTURAL" == skipped ) ]] || fail "The Phase 17 structural registration check did not pass: $STRUCTURAL"
             exit 0
           fi
           # Only a fork may go without the Rattle job, and only if it leaves the security core alone.
