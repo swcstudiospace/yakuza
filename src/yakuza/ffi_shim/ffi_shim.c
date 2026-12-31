@@ -40,12 +40,19 @@ extern char **environ;
 uint32_t yakuza_ffi_version(void) { return 1; }
 
 // Every operation returns the raw errno value, which is a small
-// positive number on Linux; the contracts bound it by 4096.
+// positive number on Linux; the contracts in src/lib.rt bound it by
+// `result < 4096`. That bound is enforced here, not assumed of the
+// kernel: as_errno (and current_errno, which goes through it) clamps
+// any value >= 4096 -- an unknown, future or arch-specific errno --
+// to ENOSYS, so every wrapper returning through these helpers,
+// sched_core_create/get/share_from included, satisfies < 4096 by
+// construction on any kernel/architecture.
+#define ERRNO_RESULT_LIMIT 4096
 static uint32_t as_errno(int value) {
   if (value <= 0) {
     return 0;
   }
-  return value < 4096 ? (uint32_t)value : (uint32_t)ENOSYS;
+  return value < ERRNO_RESULT_LIMIT ? (uint32_t)value : (uint32_t)ENOSYS;
 }
 
 static uint32_t current_errno(void) { return as_errno(errno); }

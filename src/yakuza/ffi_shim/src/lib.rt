@@ -11,8 +11,11 @@
 //!
 //! - The result is the raw `errno` value of the operation, as a `u32`:
 //!   0 is success and any other value is the error itself, unmapped.
-//!   Linux errno values are small; the bound `result < 4096` is the
-//!   shim's own guarantee, and the proved side (`ffi::decode_errno`)
+//!   The bound `result < 4096` is enforced by the shim, not assumed
+//!   of the kernel: `ffi_shim.c`'s `as_errno`/`current_errno` clamp
+//!   any errno >= 4096 (unknown, future or arch-specific) to
+//!   `ENOSYS`, so the bound holds by construction on any
+//!   kernel/architecture. The proved side (`ffi::decode_errno`)
 //!   decodes every value in that range losslessly, named or `Unknown`.
 //! - An output parameter is written only on success (result 0). On an
 //!   error the caller's value is unchanged, so a caller can preset a

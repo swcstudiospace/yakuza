@@ -643,13 +643,13 @@ fn run() -> u32 {
             // ambiguous: a genuine bug (e.g. transposed prctl
             // arguments) on a kernel built with it also answers EINVAL.
             // Distinguish with independent evidence, not EINVAL
-            // probes alone: kernel_has_sched_core (/proc/config,
-            // /boot/config-<release>, /proc/config.gz) is
-            // authoritative when it states CONFIG_SCHED_CORE, and
-            // otherwise the known-good get(0) probe (successful on a
-            // core-scheduling kernel even before any cookie exists)
-            // decides; EINVAL from get(1)/get(0) is not treated as
-            // unavailable, so it cannot mask a create bug as SKIP.
+            // probes alone: only kernel_has_sched_core (/proc/config,
+            // /boot/config-<release>, /proc/config.gz) stating
+            // CONFIG_SCHED_CORE is unset (Some(false)) SKIPs an
+            // EINVAL create. With no such evidence EINVAL FAILs
+            // regardless of get-probe results, so a create-only bug
+            // returning EINVAL while get returns ENOSYS/EOPNOTSUPP/
+            // ENODEV cannot be masked as SKIP.
             // The unadmitted-scope EINVAL checks
             // above are shim-side and unaffected. The checks below
             // are registered as SKIP so the case count matches the
@@ -684,24 +684,16 @@ fn run() -> u32 {
                 // EINVAL is deliberately not an "unavailable" answer
                 // here: a shim create/get argument bug returns it, so
                 // treating it as unavailable would mask the bug as a
-                // SKIP. Kernel-config evidence is authoritative when a
-                // source states it; with none, only
-                // ENOSYS/EOPNOTSUPP/ENODEV on both probes SKIPs (a
-                // kernel without CONFIG_SCHED_CORE answers ENODEV),
-                // and a successful known-good get(0) probe (pid 0,
-                // calling thread) proves a core-scheduling kernel, so
-                // EINVAL on create FAILs. EINVAL probes with no config
-                // evidence therefore FAIL closed.
-                let unavailable = |raw: u32| {
-                    matches!(
-                        ffi::decode_errno(raw),
-                        ffi::Errno::NoSys | ffi::Errno::NotSupported | ffi::Errno::NoDevice
-                    )
-                };
+                // SKIP. Only authoritative kernel-config evidence
+                // (Some(false): a source states CONFIG_SCHED_CORE is
+                // unset) SKIPs; with no evidence (None) EINVAL FAILs
+                // regardless of probe results -- both get probes
+                // returning ENOSYS/EOPNOTSUPP/ENODEV must not mask a
+                // create-only EINVAL bug as SKIP. The probes above
+                // are diagnostic only (printed on failure).
                 let kernel_without = match kernel_has_sched_core() {
                     Some(false) => true,
-                    Some(true) => false,
-                    None => unavailable(probe_raw) && unavailable(probe0_raw),
+                    _ => false,
                 };
                 if !creator_panicked && kernel_without {
                     cases.note(
