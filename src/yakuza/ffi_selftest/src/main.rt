@@ -614,13 +614,17 @@ fn run() -> u32 {
         // Empty source/fstype cross as "" and the kernel decides:
         // its precedence is MS_REMOUNT, then MS_BIND, then MS_MOVE,
         // else fresh mount. MS_BIND is 4096, MS_REMOUNT is 32.
+        // Privileged, the kernel's get_fs_type("") lookup fails
+        // ENODEV (19, decoded NoDevice): the refusal still proves
+        // "" reached the kernel, so do not fail the privileged case.
         let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 0, b"");
         cases.check(
             "mount with an empty fstype on a fresh mount reaches the kernel, which refuses it",
             matches!(
                 ffi::decode_errno(raw),
-                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access
-            ) || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1))),
+                ffi::Errno::Invalid | ffi::Errno::NoEntry | ffi::Errno::Access | ffi::Errno::NoDevice
+            ) || (cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(1)))
+                || (!cap_absent && matches!(ffi::decode_errno(raw), ffi::Errno::Unknown(19))),
         );
         let raw = ffi_shim::yakuza_ffi_mount(b"", &target, b"", 4096, b"");
         cases.check(
