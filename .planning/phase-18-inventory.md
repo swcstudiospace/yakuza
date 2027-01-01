@@ -557,7 +557,7 @@ necessary and far from enough; the plan gives the rest its own evidence.
 
 ### 14.1 Already in v1
 
-Of 29 calls, this phase uses eight: `wait`, `mount`, `umount`, `setns`,
+Of 29 calls, this phase uses nine: `wait`, `mount`, `umount`, `setns`,
 `setsid`, `netns_persist`, `close`, `pidfd_signal`, plus `version`.
 `spawn` suits only a program that needs no streams, and no site in §11
 is one. `confine_and_exec`, the three core-scheduling calls, the four

@@ -175,7 +175,7 @@ that "one substitution" is not read as "one file".
 
 ## 4. The boundary grows
 
-Inventory §14: eight of v1's calls are used, sixteen new ones are
+Inventory §14: nine of v1's calls are used, sixteen new ones are
 needed, and ten more have to be looked up. By phase-16-plan §6 a new
 call enters through a Phase 16 unit, never in the consumer. 18-02 files
 these, and they are listed here because this phase waits on them:
