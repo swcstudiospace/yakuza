@@ -17,11 +17,19 @@
 //!     loader drives;
 //!   - run: serves the socket (a containerd-provided descriptor in
 //!     `ENV_KATA_RUNTIME_BIND_FD` when one is inherited, else the
-//!     `-address` path bound here), reads ttrpc frames, hands each
-//!     request to the core's `dispatch`, writes the reply, forwards
-//!     the outcome's event envelopes to the events address in
-//!     `TTRPC_ADDRESS`, and persists the core's state record after
-//!     every dispatch;
+//!     `-address` path bound here), one thread per connection, over
+//!     one machine behind one lock: reads ttrpc frames, hands each
+//!     request to the core's `dispatch`, forwards the outcome's event
+//!     envelopes to the events address in `TTRPC_ADDRESS` and persists
+//!     the core's state record while it holds the lock (so events and
+//!     the record follow the order the machine changed), then writes
+//!     the replies; replies on different streams may cross. A parked
+//!     Wait belongs to its connection and is answered when a request
+//!     on any connection brings the exit. Open connections and parked
+//!     waits are both bounded;
+//!   - diagnostics: Start gives the daemon null standard streams, so
+//!     the daemon writes to systemd's journal under the identifier the
+//!     current runtime uses, and to stderr when there is no journal;
 //!   - `delete`: the current code's Delete action — reads the
 //!     persisted record, lets the core plan the response, removes
 //!     the record, and writes the response protobuf raw to stdout.
@@ -47,8 +55,11 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::FromRawFd;
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -71,6 +82,24 @@ const ANNOTATION_VALUE: &[u8] = b"mkdir/*,format/*,erofs";
 const FIRST_PID: u32 = 5000;
 /// The events method name.
 const METHOD_FORWARD: &[u8] = b"Forward";
+/// The journal's native-protocol socket.
+const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
+/// The identifier the current runtime logs under.
+const JOURNAL_IDENTIFIER: &str = "kata";
+/// How long one reply may take to write before its connection is given up.
+const REPLY_TIMEOUT_SECS: u64 = 5;
+/// The most connections served at once.
+const MAX_CONNECTIONS: u32 = 64;
+/// The most waits parked at once, over all connections.
+const MAX_PARKED_WAITS: usize = 1024;
+/// How long the accept loop rests after a failed accept.
+const ACCEPT_RETRY_MILLIS: u64 = 100;
+/// The gRPC status for a refused wait.
+const CODE_RESOURCE_EXHAUSTED: u32 = 8;
+/// Syslog priorities.
+const LOG_ERROR: u8 = 3;
+const LOG_INFO: u8 = 6;
+const LOG_DEBUG: u8 = 7;
 
 /// The parsed command line.
 struct Args {
@@ -261,6 +290,69 @@ fn inherited_listener_fd(raw: &str) -> Option<i32> {
     }
 }
 
+/// The daemon's diagnostics: one journal datagram a message, never
+/// blocking the daemon, with stderr when the journal does not take it.
+struct Journal {
+    /// The sending socket, absent when none could be made.
+    socket: Option<UnixDatagram>,
+    /// The journal's socket path.
+    path: String,
+    /// The sandbox the messages are about.
+    sandbox: String,
+    /// Whether debug messages are sent (`-debug`).
+    debug: bool,
+}
+
+/// The text with every control character as a space, so that one
+/// message cannot add a journal field of its own.
+fn one_line(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+impl Journal {
+    /// The journal for a sandbox. `YAKUZA_JOURNAL_SOCKET` names
+    /// another socket, which the fixtures use.
+    fn open(sandbox: &str, debug: bool) -> Journal {
+        let path =
+            std::env::var("YAKUZA_JOURNAL_SOCKET").unwrap_or_else(|_| JOURNAL_SOCKET.to_string());
+        let socket = match UnixDatagram::unbound() {
+            Ok(socket) => {
+                if socket.set_nonblocking(true).is_ok() {
+                    Some(socket)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+        Journal {
+            socket,
+            path,
+            sandbox: one_line(sandbox),
+            debug,
+        }
+    }
+
+    /// Sends one message.
+    fn log(&self, priority: u8, message: &str) {
+        if priority == LOG_DEBUG && !self.debug {
+            return;
+        }
+        let text = one_line(message);
+        let datagram = format!(
+            "SYSLOG_IDENTIFIER={}\nPRIORITY={}\nSANDBOX_ID={}\nMESSAGE={}\n",
+            JOURNAL_IDENTIFIER, priority, self.sandbox, text
+        );
+        let sent = match &self.socket {
+            Some(socket) => socket.send_to(datagram.as_bytes(), &self.path).is_ok(),
+            None => false,
+        };
+        if !sent {
+            eprintln!("{}", text);
+        }
+    }
+}
+
 /// Replaces `dir/state.json` in one step, readable by the daemon's user
 /// only, so a crash never leaves Delete a half-written record.
 fn write_state(dir: &str, bytes: &[u8]) -> std::io::Result<()> {
@@ -386,32 +478,77 @@ impl Conn {
             }
         }
     }
+}
 
-    /// Writes one frame.
-    fn write_frame(&mut self, stream_id: u32, kind: u8, payload: &[u8]) -> bool {
-        let mut frame = shim::header_bytes(payload.len() as u32, stream_id, kind, 0);
-        frame.extend_from_slice(payload);
-        self.stream.write_all(&frame).is_ok()
-    }
+/// A connection's write side, shared by its reader thread and by
+/// whoever answers a Wait it parked.
+struct Peer {
+    /// The connection's number, by which its parked waits are dropped.
+    number: u64,
+    /// The stream, written one whole frame at a time.
+    stream: Mutex<UnixStream>,
+}
 
-    /// Writes one ttrpc Response frame.
-    fn write_response(&mut self, stream_id: u32, code: u32, message: &[u8], payload: &[u8]) -> bool {
+impl Peer {
+    /// Writes one ttrpc Response frame. A connection that does not
+    /// take it in time is shut down: half a frame cannot be resumed.
+    fn write_response(&self, stream_id: u32, code: u32, message: &[u8], payload: &[u8]) {
         let body = shim::encode_response(code, message, payload);
-        self.write_frame(stream_id, shim::TYPE_RESPONSE, &body)
+        let mut frame = shim::header_bytes(body.len() as u32, stream_id, shim::TYPE_RESPONSE, 0);
+        frame.extend_from_slice(&body);
+        let mut stream = self.stream.lock().unwrap();
+        if stream.write_all(&frame).is_err() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
+/// A reply decided under the machine's lock, to be written after it.
+struct Answer {
+    /// Whose request it answers.
+    peer: Arc<Peer>,
+    /// The request's stream.
+    stream_id: u32,
+    /// The ttrpc status code.
+    code: u32,
+    /// The status message.
+    message: Vec<u8>,
+    /// The response payload.
+    payload: Vec<u8>,
+}
+
+/// Writes the decided replies, in order.
+fn send_answers(answers: &[Answer]) {
+    for answer in answers {
+        answer
+            .peer
+            .write_response(answer.stream_id, answer.code, &answer.message, &answer.payload);
+    }
+}
+
+/// A Wait whose exit has not happened yet.
+struct Parked {
+    /// Who asked.
+    peer: Arc<Peer>,
+    /// The request's stream.
+    stream_id: u32,
+    /// The request to ask again.
+    request: shim::Request,
+}
+
 /// The daemon: the core's machine, the structural pid counter, and
-/// the waits parked on the current connection.
+/// the parked waits of every connection. One lock guards it.
 struct Daemon {
     /// The core's state.
     machine: shim::Machine,
     /// The next structural pid.
     next_pid: u32,
-    /// Parked waits: stream id and the request to ask again.
-    waits: Vec<(u32, shim::Request)>,
+    /// Parked waits.
+    waits: Vec<Parked>,
     /// The sandbox id (the state directory's name).
     id: String,
+    /// The diagnostics.
+    journal: Arc<Journal>,
 }
 
 impl Daemon {
@@ -427,13 +564,30 @@ impl Daemon {
         }
     }
 
+    /// Drops the waits of a closed connection.
+    fn forget(&mut self, number: u64) {
+        let mut parked = std::mem::take(&mut self.waits);
+        let mut i = 0;
+        while i < parked.len() {
+            if parked[i].peer.number == number {
+                parked.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.waits = parked;
+    }
+
     /// Persists the core's state record; failures are logged, never
     /// fatal (the current code logs and continues the same way).
     fn persist(&self) {
         let dir = state_dir(&self.id);
         let bytes = shim::encode_state(&self.machine);
         if let Err(e) = write_state(&dir, &bytes) {
-            eprintln!("persist: cannot write {}/state.json: {}", dir, e);
+            self.journal.log(
+                LOG_ERROR,
+                &format!("persist: cannot write {}/state.json: {}", dir, e),
+            );
         }
     }
 
@@ -443,25 +597,30 @@ impl Daemon {
     fn forward_event(&self, envelope: &[u8]) {
         let address = std::env::var("TTRPC_ADDRESS").unwrap_or_default();
         if address.is_empty() {
-            eprintln!("event (no TTRPC_ADDRESS, logged): {} bytes", envelope.len());
+            self.journal.log(
+                LOG_INFO,
+                &format!("event (no TTRPC_ADDRESS, logged): {} bytes", envelope.len()),
+            );
             return;
         }
         let path = socket_path(&address);
         let mut stream = match UnixStream::connect(&path) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("event forward: cannot connect {}: {}", path, e);
+                self.journal
+                    .log(LOG_ERROR, &format!("event forward: cannot connect {}: {}", path, e));
                 return;
             }
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let mut payload = Vec::new();
         payload = shim::put_bytes_field(payload, 1, envelope);
         let body = shim::encode_request(shim::SERVICE_EVENTS, METHOD_FORWARD, &payload);
         let mut frame = shim::header_bytes(body.len() as u32, 1, shim::TYPE_REQUEST, 0);
         frame.extend_from_slice(&body);
         if stream.write_all(&frame).is_err() {
-            eprintln!("event forward: write failed");
+            self.journal.log(LOG_ERROR, "event forward: write failed");
             return;
         }
         let mut sink = [0u8; 4096];
@@ -469,39 +628,52 @@ impl Daemon {
     }
 
     /// Applies an outcome: adopts the machine, forwards its events,
-    /// persists, and answers its reply on the connection. Returns
-    /// true when the daemon should shut down.
-    fn apply(&mut self, conn: &mut Conn, stream_id: u32, outcome: shim::Outcome) -> bool {
+    /// persists, and records its reply for the caller. Returns true
+    /// when the daemon should shut down.
+    fn apply(
+        &mut self,
+        peer: &Arc<Peer>,
+        stream_id: u32,
+        outcome: shim::Outcome,
+        answers: &mut Vec<Answer>,
+    ) -> bool {
         self.machine = outcome.machine;
         for envelope in &outcome.events {
             self.forward_event(envelope);
         }
         self.persist();
-        match outcome.reply {
-            shim::Reply::Payload(payload) => {
-                conn.write_response(stream_id, shim::CODE_OK, b"", &payload);
-                false
-            }
-            shim::Reply::Refused(code, message) => {
-                conn.write_response(stream_id, code, &message, b"");
-                false
-            }
-            shim::Reply::Wait => {
-                // apply() is only called for requests the caller has
-                // decided not to park; a Wait here answers nothing.
-                false
-            }
-            shim::Reply::Shutdown(payload) => {
-                conn.write_response(stream_id, shim::CODE_OK, b"", &payload);
-                true
-            }
-        }
+        let (code, message, payload, shutdown) = match outcome.reply {
+            shim::Reply::Payload(payload) => (shim::CODE_OK, Vec::new(), payload, false),
+            shim::Reply::Refused(code, message) => (code, message, Vec::new(), false),
+            // apply() is only called for requests the caller has
+            // decided not to park; a Wait here answers nothing.
+            shim::Reply::Wait => return false,
+            shim::Reply::Shutdown(payload) => (shim::CODE_OK, Vec::new(), payload, true),
+        };
+        answers.push(Answer {
+            peer: peer.clone(),
+            stream_id,
+            code,
+            message,
+            payload,
+        });
+        shutdown
     }
 
     /// Dispatches one request through the core. Handles parking,
     /// the kill-driven exit synthesis, and parked-wait retries.
     /// Returns true when the daemon should shut down.
-    fn dispatch(&mut self, conn: &mut Conn, stream_id: u32, request: shim::Request) -> bool {
+    fn dispatch(
+        &mut self,
+        peer: &Arc<Peer>,
+        stream_id: u32,
+        request: shim::Request,
+        answers: &mut Vec<Answer>,
+    ) -> bool {
+        self.journal.log(
+            LOG_DEBUG,
+            &format!("request: {}", String::from_utf8_lossy(&request.method)),
+        );
         let kill = kill_target(&request);
         let facts = self.facts();
         let outcome = shim::dispatch(std::mem::replace(&mut self.machine, empty_machine()), request.clone(), facts);
@@ -509,10 +681,25 @@ impl Daemon {
         let refused = matches!(outcome.reply, shim::Reply::Refused(..));
         if reply_is_wait {
             self.machine = outcome.machine;
-            self.waits.push((stream_id, request));
+            if self.waits.len() >= MAX_PARKED_WAITS {
+                self.journal.log(LOG_ERROR, "too many parked waits");
+                answers.push(Answer {
+                    peer: peer.clone(),
+                    stream_id,
+                    code: CODE_RESOURCE_EXHAUSTED,
+                    message: b"too many parked waits".to_vec(),
+                    payload: Vec::new(),
+                });
+                return false;
+            }
+            self.waits.push(Parked {
+                peer: peer.clone(),
+                stream_id,
+                request,
+            });
             return false;
         }
-        if self.apply(conn, stream_id, outcome) {
+        if self.apply(peer, stream_id, outcome, answers) {
             return true;
         }
         // The kill synthesis: an accepted Kill ends the process in
@@ -535,7 +722,7 @@ impl Daemon {
                 }
             }
         }
-        self.retry_waits(conn)
+        self.retry_waits(answers)
     }
 
     /// The pid the core currently records for a container or exec
@@ -561,13 +748,15 @@ impl Daemon {
         None
     }
 
-    /// Asks every parked wait again; answers the ones that now
-    /// complete. Returns true on a shutdown reply.
-    fn retry_waits(&mut self, conn: &mut Conn) -> bool {
+    /// Asks every parked wait again; records answers for the ones
+    /// that now complete. Returns true on a shutdown reply.
+    fn retry_waits(&mut self, answers: &mut Vec<Answer>) -> bool {
         let mut parked = std::mem::take(&mut self.waits);
         let mut i = 0;
         while i < parked.len() {
-            let (stream_id, request) = parked[i].clone();
+            let peer = parked[i].peer.clone();
+            let stream_id = parked[i].stream_id;
+            let request = parked[i].request.clone();
             let facts = self.facts();
             let outcome = shim::dispatch(
                 std::mem::replace(&mut self.machine, empty_machine()),
@@ -580,7 +769,7 @@ impl Daemon {
                 continue;
             }
             parked.remove(i);
-            if self.apply(conn, stream_id, outcome) {
+            if self.apply(&peer, stream_id, outcome, answers) {
                 self.waits = parked;
                 return true;
             }
@@ -588,34 +777,43 @@ impl Daemon {
         self.waits = parked;
         false
     }
+}
 
-    /// Serves one connection until it closes or a Shutdown lands.
-    /// Returns true when the daemon should exit.
-    fn serve(&mut self, stream: UnixStream) -> bool {
-        let mut conn = Conn {
-            stream,
-            buffer: Vec::new(),
+/// Serves one connection until it closes. A Shutdown from any
+/// connection ends the process.
+fn serve(daemon: &Mutex<Daemon>, peer: Arc<Peer>, stream: UnixStream) {
+    let mut conn = Conn {
+        stream,
+        buffer: Vec::new(),
+    };
+    loop {
+        let (header, payload) = match conn.next_frame() {
+            Some(frame) => frame,
+            None => break,
         };
-        loop {
-            let (header, payload) = match conn.next_frame() {
-                Some(frame) => frame,
-                None => return false,
-            };
-            if header.kind != shim::TYPE_REQUEST {
+        if header.kind != shim::TYPE_REQUEST {
+            continue;
+        }
+        let request = match shim::decode_request(&payload) {
+            Some(r) => r,
+            None => {
+                peer.write_response(header.stream_id, shim::CODE_UNKNOWN, b"malformed request", b"");
                 continue;
             }
-            let request = match shim::decode_request(&payload) {
-                Some(r) => r,
-                None => {
-                    conn.write_response(header.stream_id, shim::CODE_UNKNOWN, b"malformed request", b"");
-                    continue;
-                }
-            };
-            if self.dispatch(&mut conn, header.stream_id, request) {
-                return true;
-            }
+        };
+        let mut answers: Vec<Answer> = Vec::new();
+        let mut state = daemon.lock().unwrap();
+        if state.dispatch(&peer, header.stream_id, request, &mut answers) {
+            // The lock is kept to the end: nothing may change the
+            // machine once the reply that ends the daemon is out.
+            state.journal.log(LOG_INFO, "shutting down");
+            send_answers(&answers);
+            std::process::exit(0);
         }
+        drop(state);
+        send_answers(&answers);
     }
+    daemon.lock().unwrap().forget(peer.number);
 }
 
 /// A placeholder machine for the by-value hand-off; never observed,
@@ -654,6 +852,7 @@ fn kill_target(request: &shim::Request) -> Option<(Vec<u8>, Vec<u8>, u32)> {
 /// The run action: bind (or adopt the inherited descriptor) and
 /// serve connections until a Shutdown lands.
 fn run(args: &Args) -> i32 {
+    let journal = Arc::new(Journal::open(&args.id, args.debug));
     let listener = match std::env::var("ENV_KATA_RUNTIME_BIND_FD") {
         Ok(raw) => match inherited_listener_fd(&raw) {
             // SAFETY: the descriptor is open, is a socket and is not a
@@ -661,7 +860,10 @@ fn run(args: &Args) -> i32 {
             // so the listener takes its only ownership.
             Some(fd) => unsafe { UnixListener::from_raw_fd(fd) },
             None => {
-                eprintln!("ENV_KATA_RUNTIME_BIND_FD is not a socket descriptor: {}", raw);
+                journal.log(
+                    LOG_ERROR,
+                    &format!("ENV_KATA_RUNTIME_BIND_FD is not a socket descriptor: {}", raw),
+                );
                 return 1;
             }
         },
@@ -672,19 +874,19 @@ fn run(args: &Args) -> i32 {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Err(e) = claim_socket_path(&path) {
-                eprintln!("{}", e);
+                journal.log(LOG_ERROR, &e);
                 return 1;
             }
             match UnixListener::bind(&path) {
                 Ok(l) => l,
                 Err(e) => {
-                    eprintln!("cannot bind {}: {}", path, e);
+                    journal.log(LOG_ERROR, &format!("cannot bind {}: {}", path, e));
                     return 1;
                 }
             }
         }
     };
-    let mut daemon = Daemon {
+    let daemon = Arc::new(Mutex::new(Daemon {
         machine: shim::Machine {
             namespace: args.namespace.clone().into_bytes(),
             shim_pid: std::process::id(),
@@ -699,21 +901,56 @@ fn run(args: &Args) -> i32 {
         next_pid: FIRST_PID,
         waits: Vec::new(),
         id: args.id.clone(),
-    };
+        journal: journal.clone(),
+    }));
+    journal.log(LOG_INFO, &format!("serving, pid {}", std::process::id()));
+    let mut connections: u64 = 0;
+    let open = Arc::new(Mutex::new(0u32));
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
-                if daemon.serve(stream) {
-                    return 0;
+                connections += 1;
+                let writer = match stream.try_clone() {
+                    Ok(writer) => writer,
+                    Err(e) => {
+                        journal.log(LOG_ERROR, &format!("cannot share a connection: {}", e));
+                        continue;
+                    }
+                };
+                // Without the timeout, a client that stops reading
+                // would hold its writer for ever.
+                if let Err(e) = writer.set_write_timeout(Some(Duration::from_secs(REPLY_TIMEOUT_SECS))) {
+                    journal.log(LOG_ERROR, &format!("cannot bound a connection's writes: {}", e));
+                    continue;
                 }
-                // Parked waits belonged to that connection; they
-                // die with it, as the current code's stream state
-                // does.
-                daemon.waits.clear();
+                {
+                    let mut count = open.lock().unwrap();
+                    if *count >= MAX_CONNECTIONS {
+                        journal.log(LOG_ERROR, "too many connections; one is closed");
+                        continue;
+                    }
+                    *count += 1;
+                }
+                let peer = Arc::new(Peer {
+                    number: connections,
+                    stream: Mutex::new(writer),
+                });
+                let shared = daemon.clone();
+                let still_open = open.clone();
+                let spawned = std::thread::Builder::new().spawn(move || {
+                    serve(&shared, peer, stream);
+                    *still_open.lock().unwrap() -= 1;
+                });
+                if let Err(e) = spawned {
+                    journal.log(LOG_ERROR, &format!("cannot serve a connection: {}", e));
+                    *open.lock().unwrap() -= 1;
+                }
             }
             Err(e) => {
-                eprintln!("accept failed: {}", e);
-                return 1;
+                // Running out of descriptors passes; the daemon must
+                // outlive it.
+                journal.log(LOG_ERROR, &format!("accept failed: {}", e));
+                std::thread::sleep(Duration::from_millis(ACCEPT_RETRY_MILLIS));
             }
         }
     }
