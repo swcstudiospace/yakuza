@@ -124,6 +124,8 @@ def get_varint(fields, number, default=0):
 class Ttrpc:
     def __init__(self, path):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # A daemon that does not answer fails the leg instead of hanging it.
+        self.sock.settimeout(20)
         self.sock.connect(path)
         self.buffer = bytearray()
         self.next_stream = 1
@@ -246,12 +248,30 @@ class EventsSink:
             return [topic for topic, _, _ in self.events]
 
 
+# --- the journal sink: a fake systemd journal ---
+
+class JournalSink:
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.sock.bind(path)
+        self.sock.setblocking(False)
+
+    def messages(self):
+        out = []
+        while True:
+            try:
+                out.append(self.sock.recv(65536))
+            except BlockingIOError:
+                return out
+
+
 def start_shim(binary, work, name, bundle_name):
     bundle = os.path.join(work, bundle_name)
     os.makedirs(bundle, exist_ok=True)
     env = dict(os.environ)
     env["TTRPC_ADDRESS"] = os.path.join(work, "events.sock")
     env["KATA_PATH"] = os.path.join(work, "kata")
+    env["YAKUZA_JOURNAL_SOCKET"] = os.path.join(work, "journal.sock")
     result = subprocess.run(
         [binary, "-namespace", "default", "-id", name, "-bundle", bundle, "start"],
         capture_output=True, env=env, timeout=30,
@@ -264,6 +284,7 @@ def main():
     binary, work = sys.argv[1], sys.argv[2]
     os.makedirs(work, exist_ok=True)
     sink = EventsSink(os.path.join(work, "events.sock"))
+    journal = JournalSink(os.path.join(work, "journal.sock"))
 
     # --- the first daemon: the recorded conversation ---
     result, address, bundle = start_shim(binary, work, "sandbox-1", "bundle-1")
@@ -381,6 +402,40 @@ def main():
     code, _, _ = client.call_sync(TASK, b"State", id_only)
     check("State of a deleted container is NOT_FOUND", code == CODE_NOT_FOUND, f"code={code}")
 
+    # Two connections at once: a Wait parked on one is answered by a
+    # Kill on the other.
+    second = field_bytes(1, b"container-2") + field_bytes(2, bundle.encode())
+    second_id = field_bytes(1, b"container-2")
+    client.call_sync(TASK, b"Create", second)
+    client.call_sync(TASK, b"Start", second_id)
+    wait_stream = client.call(TASK, b"Wait", second_id)
+    other = Ttrpc(os.path.join(bundle, "shim.sock"))
+    code, _, _ = other.call_sync(TASK, b"State", second_id)
+    check("a second connection is served while the first holds a parked Wait", code == CODE_OK,
+          f"code={code}")
+    code, _, _ = other.call_sync(TASK, b"Kill", second_id + field_varint(3, 9))
+    check("Kill on the second connection answers OK", code == CODE_OK, f"code={code}")
+    _, code, _, body = client.await_response(wait_stream)
+    check("the Wait parked on the first connection answers 137",
+          code == CODE_OK and get_varint(parse_fields(body), 1) == 137,
+          f"code={code} body={body!r}")
+    code, _, _ = client.call_sync(TASK, b"Delete", second_id)
+    check("Delete of the second container answers OK", code == CODE_OK, f"code={code}")
+
+    # A connection that leaves with a Wait parked takes only its own
+    # wait with it.
+    third = field_bytes(1, b"container-3") + field_bytes(2, bundle.encode())
+    third_id = field_bytes(1, b"container-3")
+    client.call_sync(TASK, b"Create", third)
+    client.call_sync(TASK, b"Start", third_id)
+    other.call(TASK, b"Wait", third_id)
+    other.close()
+    time.sleep(0.3)
+    code, _, _ = client.call_sync(TASK, b"Kill", third_id + field_varint(3, 9))
+    check("Kill answers OK after a connection left a Wait behind", code == CODE_OK, f"code={code}")
+    code, _, body = client.call_sync(TASK, b"Delete", third_id)
+    check("the daemon still serves after that connection closed", code == CODE_OK, f"code={code}")
+
     # A parked sandbox Wait, answered by StopSandbox.
     wait_stream = client.call(SANDBOX, b"WaitSandbox", sid)
     code, _, _ = client.call_sync(SANDBOX, b"StopSandbox", sid)
@@ -396,6 +451,12 @@ def main():
     check("ShutdownSandbox answers OK and ends the daemon", code == CODE_OK, f"code={code}")
     client.close()
     time.sleep(0.5)
+
+    messages = journal.messages()
+    check("the daemon logs to the journal under the current runtime's identifier",
+          any(m.startswith(b"SYSLOG_IDENTIFIER=kata\n") and b"\nSANDBOX_ID=sandbox-1\n" in m
+              and b"\nMESSAGE=serving" in m for m in messages),
+          f"messages={messages!r}")
 
     state_path = os.path.join(work, "kata", "sandbox-1", "state.json")
     check("the daemon persisted its state in the kept format",
