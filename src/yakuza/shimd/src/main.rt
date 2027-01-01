@@ -85,7 +85,7 @@ const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
 /// The identifier the current runtime logs under.
 const JOURNAL_IDENTIFIER: &str = "kata";
 /// How long one reply may take to write before its connection is given up.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLY_TIMEOUT_SECS: u64 = 5;
 /// Syslog priorities.
 const LOG_ERROR: u8 = 3;
 const LOG_INFO: u8 = 6;
@@ -895,7 +895,7 @@ fn run(args: &Args) -> i32 {
                         continue;
                     }
                 };
-                let _ = writer.set_write_timeout(Some(REPLY_TIMEOUT));
+                let _ = writer.set_write_timeout(Some(Duration::from_secs(REPLY_TIMEOUT_SECS)));
                 let peer = Arc::new(Peer {
                     number: connections,
                     stream: Mutex::new(writer),
