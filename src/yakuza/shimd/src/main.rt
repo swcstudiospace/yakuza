@@ -21,10 +21,12 @@
 //!     one machine behind one lock: reads ttrpc frames, hands each
 //!     request to the core's `dispatch`, forwards the outcome's event
 //!     envelopes to the events address in `TTRPC_ADDRESS` and persists
-//!     the core's state record while it holds the lock (so events
-//!     leave in the order the machine changed), then writes the
-//!     replies. A parked Wait belongs to its connection and is
-//!     answered when a request on any connection brings the exit;
+//!     the core's state record while it holds the lock (so events and
+//!     the record follow the order the machine changed), then writes
+//!     the replies; replies on different streams may cross. A parked
+//!     Wait belongs to its connection and is answered when a request
+//!     on any connection brings the exit. Open connections and parked
+//!     waits are both bounded;
 //!   - diagnostics: Start gives the daemon null standard streams, so
 //!     the daemon writes to systemd's journal under the identifier the
 //!     current runtime uses, and to stderr when there is no journal;
@@ -86,6 +88,14 @@ const JOURNAL_SOCKET: &str = "/run/systemd/journal/socket";
 const JOURNAL_IDENTIFIER: &str = "kata";
 /// How long one reply may take to write before its connection is given up.
 const REPLY_TIMEOUT_SECS: u64 = 5;
+/// The most connections served at once.
+const MAX_CONNECTIONS: u32 = 64;
+/// The most waits parked at once, over all connections.
+const MAX_PARKED_WAITS: usize = 1024;
+/// How long the accept loop rests after a failed accept.
+const ACCEPT_RETRY_MILLIS: u64 = 100;
+/// The gRPC status for a refused wait.
+const CODE_RESOURCE_EXHAUSTED: u32 = 8;
 /// Syslog priorities.
 const LOG_ERROR: u8 = 3;
 const LOG_INFO: u8 = 6;
@@ -671,6 +681,17 @@ impl Daemon {
         let refused = matches!(outcome.reply, shim::Reply::Refused(..));
         if reply_is_wait {
             self.machine = outcome.machine;
+            if self.waits.len() >= MAX_PARKED_WAITS {
+                self.journal.log(LOG_ERROR, "too many parked waits");
+                answers.push(Answer {
+                    peer: peer.clone(),
+                    stream_id,
+                    code: CODE_RESOURCE_EXHAUSTED,
+                    message: b"too many parked waits".to_vec(),
+                    payload: Vec::new(),
+                });
+                return false;
+            }
             self.waits.push(Parked {
                 peer: peer.clone(),
                 stream_id,
@@ -884,6 +905,7 @@ fn run(args: &Args) -> i32 {
     }));
     journal.log(LOG_INFO, &format!("serving, pid {}", std::process::id()));
     let mut connections: u64 = 0;
+    let open = Arc::new(Mutex::new(0u32));
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -895,20 +917,40 @@ fn run(args: &Args) -> i32 {
                         continue;
                     }
                 };
-                let _ = writer.set_write_timeout(Some(Duration::from_secs(REPLY_TIMEOUT_SECS)));
+                // Without the timeout, a client that stops reading
+                // would hold its writer for ever.
+                if let Err(e) = writer.set_write_timeout(Some(Duration::from_secs(REPLY_TIMEOUT_SECS))) {
+                    journal.log(LOG_ERROR, &format!("cannot bound a connection's writes: {}", e));
+                    continue;
+                }
+                {
+                    let mut count = open.lock().unwrap();
+                    if *count >= MAX_CONNECTIONS {
+                        journal.log(LOG_ERROR, "too many connections; one is closed");
+                        continue;
+                    }
+                    *count += 1;
+                }
                 let peer = Arc::new(Peer {
                     number: connections,
                     stream: Mutex::new(writer),
                 });
                 let shared = daemon.clone();
-                let spawned = std::thread::Builder::new().spawn(move || serve(&shared, peer, stream));
+                let still_open = open.clone();
+                let spawned = std::thread::Builder::new().spawn(move || {
+                    serve(&shared, peer, stream);
+                    *still_open.lock().unwrap() -= 1;
+                });
                 if let Err(e) = spawned {
                     journal.log(LOG_ERROR, &format!("cannot serve a connection: {}", e));
+                    *open.lock().unwrap() -= 1;
                 }
             }
             Err(e) => {
+                // Running out of descriptors passes; the daemon must
+                // outlive it.
                 journal.log(LOG_ERROR, &format!("accept failed: {}", e));
-                return 1;
+                std::thread::sleep(Duration::from_millis(ACCEPT_RETRY_MILLIS));
             }
         }
     }

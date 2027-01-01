@@ -436,6 +436,21 @@ def main():
     code, _, body = client.call_sync(TASK, b"Delete", third_id)
     check("the daemon still serves after that connection closed", code == CODE_OK, f"code={code}")
 
+    # Connections are bounded: past the limit one is closed at once,
+    # and the ones already open keep working.
+    held = []
+    for _ in range(80):
+        extra = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        extra.connect(os.path.join(bundle, "shim.sock"))
+        held.append(extra)
+    held[-1].settimeout(10)
+    check("a connection past the limit is closed", held[-1].recv(1) == b"")
+    code, _, _ = client.call_sync(SANDBOX, b"PingSandbox", sid)
+    check("an open connection still answers at the limit", code == CODE_OK, f"code={code}")
+    for extra in held:
+        extra.close()
+    time.sleep(0.5)
+
     # A parked sandbox Wait, answered by StopSandbox.
     wait_stream = client.call(SANDBOX, b"WaitSandbox", sid)
     code, _, _ = client.call_sync(SANDBOX, b"StopSandbox", sid)
