@@ -701,3 +701,17 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
 - 16-06 is Gate B for 17-06: Gate B is satisfied by this
   landing. 17-06 remains gated on Gate A (the FND-05
   host-load proof) - this landing does not open it.
+
+## W6 plan-first: Phase 18 unit 18-01 (2027-01-01, Kata-in-Rattle continuation)
+
+- Unit 18-01 (Plane YAKUZA-47 and YAKUZA-49, this pull request):
+  `.planning/phase-18-inventory.md` and `.planning/phase-18-plan.md`
+  (19 units in waves; the first wave needs no gate). Documents only: no
+  agent code was written, built or run, and the plan's defaults are
+  unconfirmed.
+- The plan's 18-18 waits on three gates: a recorded baseline (D-C was
+  carried out on 2026-12-31; FND-05 is still missing), boundary v2, and
+  a parity host the Rattle agent can run on.
+- The daemon follow-up of Phase 17 (YAKUZA-30) is split: concurrent
+  connections and journal logging are pull request #69; the process
+  reaper waits for the runtime core to be wired into the daemon.

@@ -295,7 +295,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Requirements**: [RW-01, RW-02]
 **Success Criteria** (what must be TRUE):
   1. The baseline suite passes with the Rust agent removed
-**Plans**: TBD
+**Plans**: 19 (`.planning/phase-18-plan.md`): 18-01 (inventory and this plan, `.planning/phase-18-inventory.md`), 18-02 (capability check, and the new foreign calls filed as Phase 16 units 16-10 to 16-14), 18-03 (wire core), 18-04 (sandbox core), 18-05 (OCI and settings core), 18-06 (container start plan core), 18-07 (network and event core), 18-08 (storage and path core), 18-09 (cgroup and metrics core), 18-10 (policy helper), 18-11 (daemon shell), 18-12 (containers and processes), 18-13 (storages and devices), 18-14 (network), 18-15 (guest machine), 18-16 (PID 1 mode), 18-17 (guest image and structural end-to-end), 18-18 (parity execution and Rust agent removal, behind the plan's three gates), 18-19 (evidence write-back and freeze)
 
 #### Phase 19: Hypervisor control
 **Goal**: VM lifecycle and devices are driven from Rattle
