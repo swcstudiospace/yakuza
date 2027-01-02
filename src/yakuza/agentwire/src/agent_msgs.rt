@@ -1,0 +1,2248 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The typed messages from agent.proto (inventory §2.7: 67 shapes).
+
+use crate::common_msgs::{
+    decode_interface, decode_route, encode_interface, encode_route, ARPNeighbor, Interface, Route,
+};
+use crate::oci_msgs::{
+    decode_linux_resources, decode_process, decode_spec, encode_linux_resources, encode_process,
+    encode_spec, LinuxResources, Process, Spec,
+};
+use crate::{
+    bool_field, decode_schema, decode_uint64_pairs, encode_uint64_pairs, field_bytes,
+    int32_field, int64_field, parse_fields, put_bytes_field, put_field_bool, put_field_bytes,
+    put_field_i32, put_field_i64, put_field_string, put_field_u32, put_field_uint,
+    put_repeated_strings, put_repeated_u32, put_repeated_varints, repeated_bytes,
+    repeated_u32_field, repeated_varints, text_field, u32_field, varint_field, Uint64Pair,
+    MSG_ADD_ARP_NEIGHBORS_REQUEST, MSG_ADD_SWAP_PATH_REQUEST, MSG_ADD_SWAP_REQUEST,
+    MSG_AGENT_DETAILS, MSG_ARP_NEIGHBORS, MSG_BLKIO_STATS, MSG_BLKIO_STATS_ENTRY,
+    MSG_CGROUP_STATS, MSG_CLOSE_STDIN_REQUEST, MSG_COPY_FILE_REQUEST, MSG_CPU_STATS, MSG_CPU_USAGE,
+    MSG_CREATE_CONTAINER_REQUEST, MSG_CREATE_SANDBOX_REQUEST, MSG_DESTROY_SANDBOX_REQUEST,
+    MSG_DEVICE, MSG_EXEC_PROCESS_REQUEST, MSG_FS_GROUP, MSG_GET_DIAGNOSTIC_DATA_REQUEST,
+    MSG_GET_DIAGNOSTIC_DATA_RESPONSE, MSG_GET_IP_TABLES_REQUEST, MSG_GET_IP_TABLES_RESPONSE,
+    MSG_GET_METRICS_REQUEST, MSG_GET_OOM_EVENT_REQUEST, MSG_GUEST_DETAILS_REQUEST,
+    MSG_GUEST_DETAILS_RESPONSE, MSG_HUGETLB_STATS, MSG_INTERFACES, MSG_KERNEL_MODULE,
+    MSG_LIST_INTERFACES_REQUEST, MSG_LIST_ROUTES_REQUEST, MSG_MEMORY_DATA, MSG_MEMORY_STATS,
+    MSG_METRICS, MSG_NETWORK_STATS, MSG_OOM_EVENT, MSG_ONLINE_CPU_MEM_REQUEST,
+    MSG_PAUSE_CONTAINER_REQUEST, MSG_PIDS_STATS, MSG_READ_STREAM_REQUEST, MSG_READ_STREAM_RESPONSE,
+    MSG_REMOVE_CONTAINER_REQUEST, MSG_RESEED_RANDOM_DEV_REQUEST, MSG_RESIZE_VOLUME_REQUEST,
+    MSG_RESUME_CONTAINER_REQUEST, MSG_ROUTES, MSG_SET_GUEST_DATE_TIME_REQUEST,
+    MSG_SET_IP_TABLES_REQUEST, MSG_SET_IP_TABLES_RESPONSE, MSG_SET_POLICY_REQUEST,
+    MSG_SHARED_MOUNT, MSG_SIGNAL_PROCESS_REQUEST, MSG_START_CONTAINER_REQUEST,
+    MSG_STATS_CONTAINER_REQUEST, MSG_STATS_CONTAINER_RESPONSE, MSG_STORAGE, MSG_STRING_USER,
+    MSG_THROTTLING_DATA, MSG_TTY_WIN_RESIZE_REQUEST, MSG_UPDATE_CONTAINER_REQUEST,
+    MSG_UPDATE_INTERFACE_REQUEST, MSG_UPDATE_ROUTES_REQUEST, MSG_VOLUME_STATS_REQUEST,
+    MSG_WAIT_PROCESS_REQUEST, MSG_WAIT_PROCESS_RESPONSE, MSG_WRITE_STREAM_REQUEST,
+    MSG_WRITE_STREAM_RESPONSE,
+};
+
+/// `CreateContainerRequest`.
+#[derive(Clone, Drop)]
+pub struct CreateContainerRequest {
+    pub container_id: Vec<u8>,
+    pub exec_id: Vec<u8>,
+    pub string_user: Option<StringUser>,
+    pub devices: Vec<Device>,
+    pub storages: Vec<Storage>,
+    pub spec: Option<Spec>,
+    pub sandbox_pidns: bool,
+    pub shared_mounts: Vec<SharedMount>,
+    pub stdin_port: u32,
+    pub stdout_port: u32,
+    pub stderr_port: u32,
+}
+
+pub fn decode_create_container_request(bytes: &[u8]) -> Option<CreateContainerRequest> {
+    let fields = match decode_schema(MSG_CREATE_CONTAINER_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let string_user = match field_bytes(&fields, 3) {
+        Some(data) => match decode_string_user(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let mut devices = Vec::new();
+    let encoded_devices = repeated_bytes(&fields, 4);
+    for i in 0..encoded_devices.len() {
+        match decode_device(encoded_devices[i].as_slice()) {
+            Some(value) => devices.push(value),
+            None => return None,
+        }
+    }
+    let mut storages = Vec::new();
+    let encoded_storages = repeated_bytes(&fields, 5);
+    for i in 0..encoded_storages.len() {
+        match decode_storage(encoded_storages[i].as_slice()) {
+            Some(value) => storages.push(value),
+            None => return None,
+        }
+    }
+    let spec = match field_bytes(&fields, 6) {
+        Some(data) => match decode_spec(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let mut shared_mounts = Vec::new();
+    let encoded_mounts = repeated_bytes(&fields, 8);
+    for i in 0..encoded_mounts.len() {
+        match decode_shared_mount(encoded_mounts[i].as_slice()) {
+            Some(value) => shared_mounts.push(value),
+            None => return None,
+        }
+    }
+    Some(CreateContainerRequest {
+        container_id: text_field(&fields, 1),
+        exec_id: text_field(&fields, 2),
+        string_user: string_user,
+        devices: devices,
+        storages: storages,
+        spec: spec,
+        sandbox_pidns: bool_field(&fields, 7),
+        shared_mounts: shared_mounts,
+        stdin_port: u32_field(&fields, 9),
+        stdout_port: u32_field(&fields, 10),
+        stderr_port: u32_field(&fields, 11),
+    })
+}
+
+pub fn encode_create_container_request(message: &CreateContainerRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out = put_field_string(out, 2, &message.exec_id);
+    if let Some(inner) = &message.string_user {
+        let body = encode_string_user(inner);
+        out = put_bytes_field(out, 3, &body);
+    }
+    for i in 0..message.devices.len() {
+        let body = encode_device(&message.devices[i]);
+        out = put_bytes_field(out, 4, &body);
+    }
+    for i in 0..message.storages.len() {
+        let body = encode_storage(&message.storages[i]);
+        out = put_bytes_field(out, 5, &body);
+    }
+    if let Some(inner) = &message.spec {
+        let body = encode_spec(inner);
+        out = put_bytes_field(out, 6, &body);
+    }
+    out = put_field_bool(out, 7, message.sandbox_pidns);
+    for i in 0..message.shared_mounts.len() {
+        let body = encode_shared_mount(&message.shared_mounts[i]);
+        out = put_bytes_field(out, 8, &body);
+    }
+    out = put_field_u32(out, 9, message.stdin_port);
+    out = put_field_u32(out, 10, message.stdout_port);
+    out = put_field_u32(out, 11, message.stderr_port);
+    out
+}
+
+/// `StartContainerRequest`.
+#[derive(Clone, Drop)]
+pub struct StartContainerRequest {
+    pub container_id: Vec<u8>,
+}
+
+pub fn decode_start_container_request(bytes: &[u8]) -> Option<StartContainerRequest> {
+    let fields = match decode_schema(MSG_START_CONTAINER_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(StartContainerRequest {
+        container_id: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_start_container_request(message: &StartContainerRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out
+}
+
+/// `RemoveContainerRequest`.
+#[derive(Clone, Drop)]
+pub struct RemoveContainerRequest {
+    pub container_id: Vec<u8>,
+}
+
+pub fn decode_remove_container_request(bytes: &[u8]) -> Option<RemoveContainerRequest> {
+    let fields = match decode_schema(MSG_REMOVE_CONTAINER_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(RemoveContainerRequest {
+        container_id: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_remove_container_request(message: &RemoveContainerRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out
+}
+
+/// `ExecProcessRequest`.
+#[derive(Clone, Drop)]
+pub struct ExecProcessRequest {
+    pub container_id: Vec<u8>,
+    pub exec_id: Vec<u8>,
+    pub string_user: Option<StringUser>,
+    pub process: Option<Process>,
+    pub stdin_port: u32,
+    pub stdout_port: u32,
+    pub stderr_port: u32,
+}
+
+pub fn decode_exec_process_request(bytes: &[u8]) -> Option<ExecProcessRequest> {
+    let fields = match decode_schema(MSG_EXEC_PROCESS_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let string_user = match field_bytes(&fields, 3) {
+        Some(data) => match decode_string_user(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let process = match field_bytes(&fields, 4) {
+        Some(data) => match decode_process(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(ExecProcessRequest {
+        container_id: text_field(&fields, 1),
+        exec_id: text_field(&fields, 2),
+        string_user: string_user,
+        process: process,
+        stdin_port: u32_field(&fields, 5),
+        stdout_port: u32_field(&fields, 6),
+        stderr_port: u32_field(&fields, 7),
+    })
+}
+
+pub fn encode_exec_process_request(message: &ExecProcessRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out = put_field_string(out, 2, &message.exec_id);
+    if let Some(inner) = &message.string_user {
+        let body = encode_string_user(inner);
+        out = put_bytes_field(out, 3, &body);
+    }
+    if let Some(inner) = &message.process {
+        let body = encode_process(inner);
+        out = put_bytes_field(out, 4, &body);
+    }
+    out = put_field_u32(out, 5, message.stdin_port);
+    out = put_field_u32(out, 6, message.stdout_port);
+    out = put_field_u32(out, 7, message.stderr_port);
+    out
+}
+
+/// `SignalProcessRequest`.
+#[derive(Clone, Drop)]
+pub struct SignalProcessRequest {
+    pub container_id: Vec<u8>,
+    pub exec_id: Vec<u8>,
+    pub signal: u32,
+}
+
+pub fn decode_signal_process_request(bytes: &[u8]) -> Option<SignalProcessRequest> {
+    let fields = match decode_schema(MSG_SIGNAL_PROCESS_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(SignalProcessRequest {
+        container_id: text_field(&fields, 1),
+        exec_id: text_field(&fields, 2),
+        signal: u32_field(&fields, 3),
+    })
+}
+
+pub fn encode_signal_process_request(message: &SignalProcessRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out = put_field_string(out, 2, &message.exec_id);
+    out = put_field_u32(out, 3, message.signal);
+    out
+}
+
+/// `WaitProcessRequest`.
+#[derive(Clone, Drop)]
+pub struct WaitProcessRequest {
+    pub container_id: Vec<u8>,
+    pub exec_id: Vec<u8>,
+}
+
+pub fn decode_wait_process_request(bytes: &[u8]) -> Option<WaitProcessRequest> {
+    let fields = match decode_schema(MSG_WAIT_PROCESS_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(WaitProcessRequest {
+        container_id: text_field(&fields, 1),
+        exec_id: text_field(&fields, 2),
+    })
+}
+
+pub fn encode_wait_process_request(message: &WaitProcessRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out = put_field_string(out, 2, &message.exec_id);
+    out
+}
+
+/// `WaitProcessResponse`.
+#[derive(Clone, Drop)]
+pub struct WaitProcessResponse {
+    pub status: i32,
+}
+
+pub fn decode_wait_process_response(bytes: &[u8]) -> Option<WaitProcessResponse> {
+    let fields = match decode_schema(MSG_WAIT_PROCESS_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(WaitProcessResponse {
+        status: int32_field(&fields, 1),
+    })
+}
+
+pub fn encode_wait_process_response(message: &WaitProcessResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_i32(out, 1, message.status);
+    out
+}
+
+/// `UpdateContainerRequest`.
+#[derive(Clone, Drop)]
+pub struct UpdateContainerRequest {
+    pub container_id: Vec<u8>,
+    pub resources: Option<LinuxResources>,
+}
+
+pub fn decode_update_container_request(bytes: &[u8]) -> Option<UpdateContainerRequest> {
+    let fields = match decode_schema(MSG_UPDATE_CONTAINER_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let resources = match field_bytes(&fields, 2) {
+        Some(data) => match decode_linux_resources(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(UpdateContainerRequest {
+        container_id: text_field(&fields, 1),
+        resources: resources,
+    })
+}
+
+pub fn encode_update_container_request(message: &UpdateContainerRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    if let Some(inner) = &message.resources {
+        let body = encode_linux_resources(inner);
+        out = put_bytes_field(out, 2, &body);
+    }
+    out
+}
+
+/// `StatsContainerRequest`.
+#[derive(Clone, Drop)]
+pub struct StatsContainerRequest {
+    pub container_id: Vec<u8>,
+}
+
+pub fn decode_stats_container_request(bytes: &[u8]) -> Option<StatsContainerRequest> {
+    let fields = match decode_schema(MSG_STATS_CONTAINER_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(StatsContainerRequest {
+        container_id: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_stats_container_request(message: &StatsContainerRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out
+}
+
+/// `PauseContainerRequest`.
+#[derive(Clone, Drop)]
+pub struct PauseContainerRequest {
+    pub container_id: Vec<u8>,
+}
+
+pub fn decode_pause_container_request(bytes: &[u8]) -> Option<PauseContainerRequest> {
+    let fields = match decode_schema(MSG_PAUSE_CONTAINER_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(PauseContainerRequest {
+        container_id: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_pause_container_request(message: &PauseContainerRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out
+}
+
+/// `ResumeContainerRequest`.
+#[derive(Clone, Drop)]
+pub struct ResumeContainerRequest {
+    pub container_id: Vec<u8>,
+}
+
+pub fn decode_resume_container_request(bytes: &[u8]) -> Option<ResumeContainerRequest> {
+    let fields = match decode_schema(MSG_RESUME_CONTAINER_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(ResumeContainerRequest {
+        container_id: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_resume_container_request(message: &ResumeContainerRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out
+}
+
+/// `CpuUsage`.
+#[derive(Clone, Drop)]
+pub struct CpuUsage {
+    pub total_usage: u64,
+    pub percpu_usage: Vec<u64>,
+    pub usage_in_kernelmode: u64,
+    pub usage_in_usermode: u64,
+}
+
+pub fn decode_cpu_usage(bytes: &[u8]) -> Option<CpuUsage> {
+    let fields = match decode_schema(MSG_CPU_USAGE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let percpu_usage = match repeated_varints(&fields, 2) {
+        Some(values) => values,
+        None => return None,
+    };
+    Some(CpuUsage {
+        total_usage: varint_field(&fields, 1),
+        percpu_usage: percpu_usage,
+        usage_in_kernelmode: varint_field(&fields, 3),
+        usage_in_usermode: varint_field(&fields, 4),
+    })
+}
+
+pub fn encode_cpu_usage(message: &CpuUsage) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_uint(out, 1, message.total_usage);
+    out = put_repeated_varints(out, 2, &message.percpu_usage);
+    out = put_field_uint(out, 3, message.usage_in_kernelmode);
+    out = put_field_uint(out, 4, message.usage_in_usermode);
+    out
+}
+
+/// `ThrottlingData`.
+#[derive(Clone, Drop)]
+pub struct ThrottlingData {
+    pub periods: u64,
+    pub throttled_periods: u64,
+    pub throttled_time: u64,
+}
+
+pub fn decode_throttling_data(bytes: &[u8]) -> Option<ThrottlingData> {
+    let fields = match decode_schema(MSG_THROTTLING_DATA, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(ThrottlingData {
+        periods: varint_field(&fields, 1),
+        throttled_periods: varint_field(&fields, 2),
+        throttled_time: varint_field(&fields, 3),
+    })
+}
+
+pub fn encode_throttling_data(message: &ThrottlingData) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_uint(out, 1, message.periods);
+    out = put_field_uint(out, 2, message.throttled_periods);
+    out = put_field_uint(out, 3, message.throttled_time);
+    out
+}
+
+/// `CpuStats`.
+#[derive(Clone, Drop)]
+pub struct CpuStats {
+    pub cpu_usage: Option<CpuUsage>,
+    pub throttling_data: Option<ThrottlingData>,
+}
+
+pub fn decode_cpu_stats(bytes: &[u8]) -> Option<CpuStats> {
+    let fields = match decode_schema(MSG_CPU_STATS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let cpu_usage = match field_bytes(&fields, 1) {
+        Some(data) => match decode_cpu_usage(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let throttling_data = match field_bytes(&fields, 2) {
+        Some(data) => match decode_throttling_data(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(CpuStats {
+        cpu_usage: cpu_usage,
+        throttling_data: throttling_data,
+    })
+}
+
+pub fn encode_cpu_stats(message: &CpuStats) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(inner) = &message.cpu_usage {
+        let body = encode_cpu_usage(inner);
+        out = put_bytes_field(out, 1, &body);
+    }
+    if let Some(inner) = &message.throttling_data {
+        let body = encode_throttling_data(inner);
+        out = put_bytes_field(out, 2, &body);
+    }
+    out
+}
+
+/// `PidsStats`.
+#[derive(Clone, Drop)]
+pub struct PidsStats {
+    pub current: u64,
+    pub limit: u64,
+}
+
+pub fn decode_pids_stats(bytes: &[u8]) -> Option<PidsStats> {
+    let fields = match decode_schema(MSG_PIDS_STATS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(PidsStats {
+        current: varint_field(&fields, 1),
+        limit: varint_field(&fields, 2),
+    })
+}
+
+pub fn encode_pids_stats(message: &PidsStats) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_uint(out, 1, message.current);
+    out = put_field_uint(out, 2, message.limit);
+    out
+}
+
+/// `MemoryData`.
+#[derive(Clone, Drop)]
+pub struct MemoryData {
+    pub usage: u64,
+    pub max_usage: u64,
+    pub failcnt: u64,
+    pub limit: u64,
+}
+
+pub fn decode_memory_data(bytes: &[u8]) -> Option<MemoryData> {
+    let fields = match decode_schema(MSG_MEMORY_DATA, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(MemoryData {
+        usage: varint_field(&fields, 1),
+        max_usage: varint_field(&fields, 2),
+        failcnt: varint_field(&fields, 3),
+        limit: varint_field(&fields, 4),
+    })
+}
+
+pub fn encode_memory_data(message: &MemoryData) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_uint(out, 1, message.usage);
+    out = put_field_uint(out, 2, message.max_usage);
+    out = put_field_uint(out, 3, message.failcnt);
+    out = put_field_uint(out, 4, message.limit);
+    out
+}
+
+/// `MemoryStats`.
+#[derive(Clone, Drop)]
+pub struct MemoryStats {
+    pub cache: u64,
+    pub usage: Option<MemoryData>,
+    pub swap_usage: Option<MemoryData>,
+    pub kernel_usage: Option<MemoryData>,
+    pub use_hierarchy: bool,
+    pub stats: Vec<Uint64Pair>,
+}
+
+pub fn decode_memory_stats(bytes: &[u8]) -> Option<MemoryStats> {
+    let fields = match decode_schema(MSG_MEMORY_STATS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let usage = match field_bytes(&fields, 2) {
+        Some(data) => match decode_memory_data(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let swap_usage = match field_bytes(&fields, 3) {
+        Some(data) => match decode_memory_data(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let kernel_usage = match field_bytes(&fields, 4) {
+        Some(data) => match decode_memory_data(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let stats = match decode_uint64_pairs(&fields, 6) {
+        Some(pairs) => pairs,
+        None => return None,
+    };
+    Some(MemoryStats {
+        cache: varint_field(&fields, 1),
+        usage: usage,
+        swap_usage: swap_usage,
+        kernel_usage: kernel_usage,
+        use_hierarchy: bool_field(&fields, 5),
+        stats: stats,
+    })
+}
+
+pub fn encode_memory_stats(message: &MemoryStats) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_uint(out, 1, message.cache);
+    if let Some(inner) = &message.usage {
+        let body = encode_memory_data(inner);
+        out = put_bytes_field(out, 2, &body);
+    }
+    if let Some(inner) = &message.swap_usage {
+        let body = encode_memory_data(inner);
+        out = put_bytes_field(out, 3, &body);
+    }
+    if let Some(inner) = &message.kernel_usage {
+        let body = encode_memory_data(inner);
+        out = put_bytes_field(out, 4, &body);
+    }
+    out = put_field_bool(out, 5, message.use_hierarchy);
+    out = encode_uint64_pairs(out, 6, &message.stats);
+    out
+}
+
+/// `BlkioStatsEntry`.
+#[derive(Clone, Drop)]
+pub struct BlkioStatsEntry {
+    pub major: u64,
+    pub minor: u64,
+    pub op: Vec<u8>,
+    pub value: u64,
+}
+
+pub fn decode_blkio_stats_entry(bytes: &[u8]) -> Option<BlkioStatsEntry> {
+    let fields = match decode_schema(MSG_BLKIO_STATS_ENTRY, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(BlkioStatsEntry {
+        major: varint_field(&fields, 1),
+        minor: varint_field(&fields, 2),
+        op: text_field(&fields, 3),
+        value: varint_field(&fields, 4),
+    })
+}
+
+pub fn encode_blkio_stats_entry(message: &BlkioStatsEntry) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_uint(out, 1, message.major);
+    out = put_field_uint(out, 2, message.minor);
+    out = put_field_string(out, 3, &message.op);
+    out = put_field_uint(out, 4, message.value);
+    out
+}
+
+/// `BlkioStats`.
+#[derive(Clone, Drop)]
+pub struct BlkioStats {
+    pub io_service_bytes_recursive: Vec<BlkioStatsEntry>,
+    pub io_serviced_recursive: Vec<BlkioStatsEntry>,
+    pub io_queued_recursive: Vec<BlkioStatsEntry>,
+    pub io_service_time_recursive: Vec<BlkioStatsEntry>,
+    pub io_wait_time_recursive: Vec<BlkioStatsEntry>,
+    pub io_merged_recursive: Vec<BlkioStatsEntry>,
+    pub io_time_recursive: Vec<BlkioStatsEntry>,
+    pub sectors_recursive: Vec<BlkioStatsEntry>,
+}
+
+pub fn decode_blkio_stats(bytes: &[u8]) -> Option<BlkioStats> {
+    let fields = match decode_schema(MSG_BLKIO_STATS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut io_service_bytes_recursive = Vec::new();
+    let encoded1 = repeated_bytes(&fields, 1);
+    for i in 0..encoded1.len() {
+        match decode_blkio_stats_entry(encoded1[i].as_slice()) {
+            Some(value) => io_service_bytes_recursive.push(value),
+            None => return None,
+        }
+    }
+    let mut io_serviced_recursive = Vec::new();
+    let encoded2 = repeated_bytes(&fields, 2);
+    for i in 0..encoded2.len() {
+        match decode_blkio_stats_entry(encoded2[i].as_slice()) {
+            Some(value) => io_serviced_recursive.push(value),
+            None => return None,
+        }
+    }
+    let mut io_queued_recursive = Vec::new();
+    let encoded3 = repeated_bytes(&fields, 3);
+    for i in 0..encoded3.len() {
+        match decode_blkio_stats_entry(encoded3[i].as_slice()) {
+            Some(value) => io_queued_recursive.push(value),
+            None => return None,
+        }
+    }
+    let mut io_service_time_recursive = Vec::new();
+    let encoded4 = repeated_bytes(&fields, 4);
+    for i in 0..encoded4.len() {
+        match decode_blkio_stats_entry(encoded4[i].as_slice()) {
+            Some(value) => io_service_time_recursive.push(value),
+            None => return None,
+        }
+    }
+    let mut io_wait_time_recursive = Vec::new();
+    let encoded5 = repeated_bytes(&fields, 5);
+    for i in 0..encoded5.len() {
+        match decode_blkio_stats_entry(encoded5[i].as_slice()) {
+            Some(value) => io_wait_time_recursive.push(value),
+            None => return None,
+        }
+    }
+    let mut io_merged_recursive = Vec::new();
+    let encoded6 = repeated_bytes(&fields, 6);
+    for i in 0..encoded6.len() {
+        match decode_blkio_stats_entry(encoded6[i].as_slice()) {
+            Some(value) => io_merged_recursive.push(value),
+            None => return None,
+        }
+    }
+    let mut io_time_recursive = Vec::new();
+    let encoded7 = repeated_bytes(&fields, 7);
+    for i in 0..encoded7.len() {
+        match decode_blkio_stats_entry(encoded7[i].as_slice()) {
+            Some(value) => io_time_recursive.push(value),
+            None => return None,
+        }
+    }
+    let mut sectors_recursive = Vec::new();
+    let encoded8 = repeated_bytes(&fields, 8);
+    for i in 0..encoded8.len() {
+        match decode_blkio_stats_entry(encoded8[i].as_slice()) {
+            Some(value) => sectors_recursive.push(value),
+            None => return None,
+        }
+    }
+    Some(BlkioStats {
+        io_service_bytes_recursive: io_service_bytes_recursive,
+        io_serviced_recursive: io_serviced_recursive,
+        io_queued_recursive: io_queued_recursive,
+        io_service_time_recursive: io_service_time_recursive,
+        io_wait_time_recursive: io_wait_time_recursive,
+        io_merged_recursive: io_merged_recursive,
+        io_time_recursive: io_time_recursive,
+        sectors_recursive: sectors_recursive,
+    })
+}
+
+pub fn encode_blkio_stats(message: &BlkioStats) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..message.io_service_bytes_recursive.len() {
+        let body = encode_blkio_stats_entry(&message.io_service_bytes_recursive[i]);
+        out = put_bytes_field(out, 1, &body);
+    }
+    for i in 0..message.io_serviced_recursive.len() {
+        let body = encode_blkio_stats_entry(&message.io_serviced_recursive[i]);
+        out = put_bytes_field(out, 2, &body);
+    }
+    for i in 0..message.io_queued_recursive.len() {
+        let body = encode_blkio_stats_entry(&message.io_queued_recursive[i]);
+        out = put_bytes_field(out, 3, &body);
+    }
+    for i in 0..message.io_service_time_recursive.len() {
+        let body = encode_blkio_stats_entry(&message.io_service_time_recursive[i]);
+        out = put_bytes_field(out, 4, &body);
+    }
+    for i in 0..message.io_wait_time_recursive.len() {
+        let body = encode_blkio_stats_entry(&message.io_wait_time_recursive[i]);
+        out = put_bytes_field(out, 5, &body);
+    }
+    for i in 0..message.io_merged_recursive.len() {
+        let body = encode_blkio_stats_entry(&message.io_merged_recursive[i]);
+        out = put_bytes_field(out, 6, &body);
+    }
+    for i in 0..message.io_time_recursive.len() {
+        let body = encode_blkio_stats_entry(&message.io_time_recursive[i]);
+        out = put_bytes_field(out, 7, &body);
+    }
+    for i in 0..message.sectors_recursive.len() {
+        let body = encode_blkio_stats_entry(&message.sectors_recursive[i]);
+        out = put_bytes_field(out, 8, &body);
+    }
+    out
+}
+
+/// `HugetlbStats`.
+#[derive(Clone, Drop)]
+pub struct HugetlbStats {
+    pub usage: u64,
+    pub max_usage: u64,
+    pub failcnt: u64,
+}
+
+pub fn decode_hugetlb_stats(bytes: &[u8]) -> Option<HugetlbStats> {
+    let fields = match decode_schema(MSG_HUGETLB_STATS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(HugetlbStats {
+        usage: varint_field(&fields, 1),
+        max_usage: varint_field(&fields, 2),
+        failcnt: varint_field(&fields, 3),
+    })
+}
+
+pub fn encode_hugetlb_stats(message: &HugetlbStats) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_uint(out, 1, message.usage);
+    out = put_field_uint(out, 2, message.max_usage);
+    out = put_field_uint(out, 3, message.failcnt);
+    out
+}
+
+/// One `map<string, HugetlbStats>` entry.
+#[derive(Clone, Drop)]
+pub struct HugetlbPair {
+    pub key: Vec<u8>,
+    pub value: HugetlbStats,
+}
+
+/// `CgroupStats`.
+#[derive(Clone, Drop)]
+pub struct CgroupStats {
+    pub cpu_stats: Option<CpuStats>,
+    pub memory_stats: Option<MemoryStats>,
+    pub pids_stats: Option<PidsStats>,
+    pub blkio_stats: Option<BlkioStats>,
+    pub hugetlb_stats: Vec<HugetlbPair>,
+}
+
+pub fn decode_cgroup_stats(bytes: &[u8]) -> Option<CgroupStats> {
+    let fields = match decode_schema(MSG_CGROUP_STATS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let cpu_stats = match field_bytes(&fields, 1) {
+        Some(data) => match decode_cpu_stats(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let memory_stats = match field_bytes(&fields, 2) {
+        Some(data) => match decode_memory_stats(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let pids_stats = match field_bytes(&fields, 3) {
+        Some(data) => match decode_pids_stats(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let blkio_stats = match field_bytes(&fields, 4) {
+        Some(data) => match decode_blkio_stats(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let mut hugetlb_stats = Vec::new();
+    let entries = repeated_bytes(&fields, 5);
+    for i in 0..entries.len() {
+        let entry_fields = match parse_fields(entries[i].as_slice()) {
+            Some(fields) => fields,
+            None => return None,
+        };
+        let key = text_field(&entry_fields, 1);
+        let value_bytes = match field_bytes(&entry_fields, 2) {
+            Some(data) => data,
+            None => Vec::new(),
+        };
+        let value = match decode_hugetlb_stats(value_bytes.as_slice()) {
+            Some(value) => value,
+            None => return None,
+        };
+        hugetlb_stats.push(HugetlbPair { key: key, value: value });
+    }
+    Some(CgroupStats {
+        cpu_stats: cpu_stats,
+        memory_stats: memory_stats,
+        pids_stats: pids_stats,
+        blkio_stats: blkio_stats,
+        hugetlb_stats: hugetlb_stats,
+    })
+}
+
+pub fn encode_cgroup_stats(message: &CgroupStats) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(inner) = &message.cpu_stats {
+        let body = encode_cpu_stats(inner);
+        out = put_bytes_field(out, 1, &body);
+    }
+    if let Some(inner) = &message.memory_stats {
+        let body = encode_memory_stats(inner);
+        out = put_bytes_field(out, 2, &body);
+    }
+    if let Some(inner) = &message.pids_stats {
+        let body = encode_pids_stats(inner);
+        out = put_bytes_field(out, 3, &body);
+    }
+    if let Some(inner) = &message.blkio_stats {
+        let body = encode_blkio_stats(inner);
+        out = put_bytes_field(out, 4, &body);
+    }
+    for i in 0..message.hugetlb_stats.len() {
+        let mut entry = Vec::new();
+        entry = put_field_string(entry, 1, &message.hugetlb_stats[i].key);
+        let value_body = encode_hugetlb_stats(&message.hugetlb_stats[i].value);
+        entry = put_bytes_field(entry, 2, &value_body);
+        out = put_bytes_field(out, 5, &entry);
+    }
+    out
+}
+
+/// `NetworkStats`.
+#[derive(Clone, Drop)]
+pub struct NetworkStats {
+    pub name: Vec<u8>,
+    pub rx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_errors: u64,
+    pub rx_dropped: u64,
+    pub tx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_errors: u64,
+    pub tx_dropped: u64,
+}
+
+pub fn decode_network_stats(bytes: &[u8]) -> Option<NetworkStats> {
+    let fields = match decode_schema(MSG_NETWORK_STATS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(NetworkStats {
+        name: text_field(&fields, 1),
+        rx_bytes: varint_field(&fields, 2),
+        rx_packets: varint_field(&fields, 3),
+        rx_errors: varint_field(&fields, 4),
+        rx_dropped: varint_field(&fields, 5),
+        tx_bytes: varint_field(&fields, 6),
+        tx_packets: varint_field(&fields, 7),
+        tx_errors: varint_field(&fields, 8),
+        tx_dropped: varint_field(&fields, 9),
+    })
+}
+
+pub fn encode_network_stats(message: &NetworkStats) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.name);
+    out = put_field_uint(out, 2, message.rx_bytes);
+    out = put_field_uint(out, 3, message.rx_packets);
+    out = put_field_uint(out, 4, message.rx_errors);
+    out = put_field_uint(out, 5, message.rx_dropped);
+    out = put_field_uint(out, 6, message.tx_bytes);
+    out = put_field_uint(out, 7, message.tx_packets);
+    out = put_field_uint(out, 8, message.tx_errors);
+    out = put_field_uint(out, 9, message.tx_dropped);
+    out
+}
+
+/// `StatsContainerResponse`.
+#[derive(Clone, Drop)]
+pub struct StatsContainerResponse {
+    pub cgroup_stats: Option<CgroupStats>,
+    pub network_stats: Vec<NetworkStats>,
+}
+
+pub fn decode_stats_container_response(bytes: &[u8]) -> Option<StatsContainerResponse> {
+    let fields = match decode_schema(MSG_STATS_CONTAINER_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let cgroup_stats = match field_bytes(&fields, 1) {
+        Some(data) => match decode_cgroup_stats(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let mut network_stats = Vec::new();
+    let encoded = repeated_bytes(&fields, 2);
+    for i in 0..encoded.len() {
+        match decode_network_stats(encoded[i].as_slice()) {
+            Some(value) => network_stats.push(value),
+            None => return None,
+        }
+    }
+    Some(StatsContainerResponse {
+        cgroup_stats: cgroup_stats,
+        network_stats: network_stats,
+    })
+}
+
+pub fn encode_stats_container_response(message: &StatsContainerResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(inner) = &message.cgroup_stats {
+        let body = encode_cgroup_stats(inner);
+        out = put_bytes_field(out, 1, &body);
+    }
+    for i in 0..message.network_stats.len() {
+        let body = encode_network_stats(&message.network_stats[i]);
+        out = put_bytes_field(out, 2, &body);
+    }
+    out
+}
+
+/// `WriteStreamRequest`.
+#[derive(Clone, Drop)]
+pub struct WriteStreamRequest {
+    pub container_id: Vec<u8>,
+    pub exec_id: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
+pub fn decode_write_stream_request(bytes: &[u8]) -> Option<WriteStreamRequest> {
+    let fields = match decode_schema(MSG_WRITE_STREAM_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(WriteStreamRequest {
+        container_id: text_field(&fields, 1),
+        exec_id: text_field(&fields, 2),
+        data: text_field(&fields, 3),
+    })
+}
+
+pub fn encode_write_stream_request(message: &WriteStreamRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out = put_field_string(out, 2, &message.exec_id);
+    out = put_field_bytes(out, 3, &message.data);
+    out
+}
+
+/// `WriteStreamResponse`.
+#[derive(Clone, Drop)]
+pub struct WriteStreamResponse {
+    pub len: u32,
+}
+
+pub fn decode_write_stream_response(bytes: &[u8]) -> Option<WriteStreamResponse> {
+    let fields = match decode_schema(MSG_WRITE_STREAM_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(WriteStreamResponse {
+        len: u32_field(&fields, 1),
+    })
+}
+
+pub fn encode_write_stream_response(message: &WriteStreamResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_u32(out, 1, message.len);
+    out
+}
+
+/// `ReadStreamRequest`.
+#[derive(Clone, Drop)]
+pub struct ReadStreamRequest {
+    pub container_id: Vec<u8>,
+    pub exec_id: Vec<u8>,
+    pub len: u32,
+}
+
+pub fn decode_read_stream_request(bytes: &[u8]) -> Option<ReadStreamRequest> {
+    let fields = match decode_schema(MSG_READ_STREAM_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(ReadStreamRequest {
+        container_id: text_field(&fields, 1),
+        exec_id: text_field(&fields, 2),
+        len: u32_field(&fields, 3),
+    })
+}
+
+pub fn encode_read_stream_request(message: &ReadStreamRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out = put_field_string(out, 2, &message.exec_id);
+    out = put_field_u32(out, 3, message.len);
+    out
+}
+
+/// `ReadStreamResponse`.
+#[derive(Clone, Drop)]
+pub struct ReadStreamResponse {
+    pub data: Vec<u8>,
+}
+
+pub fn decode_read_stream_response(bytes: &[u8]) -> Option<ReadStreamResponse> {
+    let fields = match decode_schema(MSG_READ_STREAM_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(ReadStreamResponse {
+        data: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_read_stream_response(message: &ReadStreamResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bytes(out, 1, &message.data);
+    out
+}
+
+/// `CloseStdinRequest`.
+#[derive(Clone, Drop)]
+pub struct CloseStdinRequest {
+    pub container_id: Vec<u8>,
+    pub exec_id: Vec<u8>,
+}
+
+pub fn decode_close_stdin_request(bytes: &[u8]) -> Option<CloseStdinRequest> {
+    let fields = match decode_schema(MSG_CLOSE_STDIN_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(CloseStdinRequest {
+        container_id: text_field(&fields, 1),
+        exec_id: text_field(&fields, 2),
+    })
+}
+
+pub fn encode_close_stdin_request(message: &CloseStdinRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out = put_field_string(out, 2, &message.exec_id);
+    out
+}
+
+/// `TtyWinResizeRequest`.
+#[derive(Clone, Drop)]
+pub struct TtyWinResizeRequest {
+    pub container_id: Vec<u8>,
+    pub exec_id: Vec<u8>,
+    pub row: u32,
+    pub column: u32,
+}
+
+pub fn decode_tty_win_resize_request(bytes: &[u8]) -> Option<TtyWinResizeRequest> {
+    let fields = match decode_schema(MSG_TTY_WIN_RESIZE_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(TtyWinResizeRequest {
+        container_id: text_field(&fields, 1),
+        exec_id: text_field(&fields, 2),
+        row: u32_field(&fields, 3),
+        column: u32_field(&fields, 4),
+    })
+}
+
+pub fn encode_tty_win_resize_request(message: &TtyWinResizeRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out = put_field_string(out, 2, &message.exec_id);
+    out = put_field_u32(out, 3, message.row);
+    out = put_field_u32(out, 4, message.column);
+    out
+}
+
+/// `KernelModule`.
+#[derive(Clone, Drop)]
+pub struct KernelModule {
+    pub name: Vec<u8>,
+    pub parameters: Vec<Vec<u8>>,
+}
+
+pub fn decode_kernel_module(bytes: &[u8]) -> Option<KernelModule> {
+    let fields = match decode_schema(MSG_KERNEL_MODULE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(KernelModule {
+        name: text_field(&fields, 1),
+        parameters: repeated_bytes(&fields, 2),
+    })
+}
+
+pub fn encode_kernel_module(message: &KernelModule) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.name);
+    out = put_repeated_strings(out, 2, &message.parameters);
+    out
+}
+
+/// `CreateSandboxRequest`.
+#[derive(Clone, Drop)]
+pub struct CreateSandboxRequest {
+    pub hostname: Vec<u8>,
+    pub dns: Vec<Vec<u8>>,
+    pub storages: Vec<Storage>,
+    pub sandbox_pidns: bool,
+    pub sandbox_id: Vec<u8>,
+    pub guest_hook_path: Vec<u8>,
+    pub kernel_modules: Vec<KernelModule>,
+}
+
+pub fn decode_create_sandbox_request(bytes: &[u8]) -> Option<CreateSandboxRequest> {
+    let fields = match decode_schema(MSG_CREATE_SANDBOX_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut storages = Vec::new();
+    let encoded_storages = repeated_bytes(&fields, 3);
+    for i in 0..encoded_storages.len() {
+        match decode_storage(encoded_storages[i].as_slice()) {
+            Some(value) => storages.push(value),
+            None => return None,
+        }
+    }
+    let mut kernel_modules = Vec::new();
+    let encoded_modules = repeated_bytes(&fields, 7);
+    for i in 0..encoded_modules.len() {
+        match decode_kernel_module(encoded_modules[i].as_slice()) {
+            Some(value) => kernel_modules.push(value),
+            None => return None,
+        }
+    }
+    Some(CreateSandboxRequest {
+        hostname: text_field(&fields, 1),
+        dns: repeated_bytes(&fields, 2),
+        storages: storages,
+        sandbox_pidns: bool_field(&fields, 4),
+        sandbox_id: text_field(&fields, 5),
+        guest_hook_path: text_field(&fields, 6),
+        kernel_modules: kernel_modules,
+    })
+}
+
+pub fn encode_create_sandbox_request(message: &CreateSandboxRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.hostname);
+    out = put_repeated_strings(out, 2, &message.dns);
+    for i in 0..message.storages.len() {
+        let body = encode_storage(&message.storages[i]);
+        out = put_bytes_field(out, 3, &body);
+    }
+    out = put_field_bool(out, 4, message.sandbox_pidns);
+    out = put_field_string(out, 5, &message.sandbox_id);
+    out = put_field_string(out, 6, &message.guest_hook_path);
+    for i in 0..message.kernel_modules.len() {
+        let body = encode_kernel_module(&message.kernel_modules[i]);
+        out = put_bytes_field(out, 7, &body);
+    }
+    out
+}
+
+/// `DestroySandboxRequest`.
+#[derive(Clone, Copy)]
+pub struct DestroySandboxRequest;
+
+pub fn decode_destroy_sandbox_request(bytes: &[u8]) -> Option<DestroySandboxRequest> {
+    match decode_schema(MSG_DESTROY_SANDBOX_REQUEST, bytes) {
+        Some(_) => Some(DestroySandboxRequest),
+        None => None,
+    }
+}
+
+pub fn encode_destroy_sandbox_request(message: &DestroySandboxRequest) -> Vec<u8> {
+    let _ = message;
+    Vec::new()
+}
+
+/// `Interfaces`.
+#[derive(Clone, Drop)]
+pub struct Interfaces {
+    pub interfaces: Vec<Interface>,
+}
+
+pub fn decode_interfaces(bytes: &[u8]) -> Option<Interfaces> {
+    let fields = match decode_schema(MSG_INTERFACES, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut interfaces = Vec::new();
+    let encoded = repeated_bytes(&fields, 1);
+    for i in 0..encoded.len() {
+        match decode_interface(encoded[i].as_slice()) {
+            Some(value) => interfaces.push(value),
+            None => return None,
+        }
+    }
+    Some(Interfaces {
+        interfaces: interfaces,
+    })
+}
+
+pub fn encode_interfaces(message: &Interfaces) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..message.interfaces.len() {
+        let body = encode_interface(&message.interfaces[i]);
+        out = put_bytes_field(out, 1, &body);
+    }
+    out
+}
+
+/// `Routes`.
+#[derive(Clone, Drop)]
+pub struct Routes {
+    pub routes: Vec<Route>,
+}
+
+pub fn decode_routes(bytes: &[u8]) -> Option<Routes> {
+    let fields = match decode_schema(MSG_ROUTES, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut routes = Vec::new();
+    let encoded = repeated_bytes(&fields, 1);
+    for i in 0..encoded.len() {
+        match decode_route(encoded[i].as_slice()) {
+            Some(value) => routes.push(value),
+            None => return None,
+        }
+    }
+    Some(Routes { routes: routes })
+}
+
+pub fn encode_routes(message: &Routes) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..message.routes.len() {
+        let body = encode_route(&message.routes[i]);
+        out = put_bytes_field(out, 1, &body);
+    }
+    out
+}
+
+/// `UpdateInterfaceRequest`.
+#[derive(Clone, Drop)]
+pub struct UpdateInterfaceRequest {
+    pub interface: Option<Interface>,
+}
+
+pub fn decode_update_interface_request(bytes: &[u8]) -> Option<UpdateInterfaceRequest> {
+    let fields = match decode_schema(MSG_UPDATE_INTERFACE_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let interface = match field_bytes(&fields, 1) {
+        Some(data) => match decode_interface(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(UpdateInterfaceRequest {
+        interface: interface,
+    })
+}
+
+pub fn encode_update_interface_request(message: &UpdateInterfaceRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(inner) = &message.interface {
+        let body = encode_interface(inner);
+        out = put_bytes_field(out, 1, &body);
+    }
+    out
+}
+
+/// `UpdateRoutesRequest`.
+#[derive(Clone, Drop)]
+pub struct UpdateRoutesRequest {
+    pub routes: Option<Routes>,
+}
+
+pub fn decode_update_routes_request(bytes: &[u8]) -> Option<UpdateRoutesRequest> {
+    let fields = match decode_schema(MSG_UPDATE_ROUTES_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let routes = match field_bytes(&fields, 1) {
+        Some(data) => match decode_routes(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(UpdateRoutesRequest { routes: routes })
+}
+
+pub fn encode_update_routes_request(message: &UpdateRoutesRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(inner) = &message.routes {
+        let body = encode_routes(inner);
+        out = put_bytes_field(out, 1, &body);
+    }
+    out
+}
+
+/// `ListInterfacesRequest`.
+#[derive(Clone, Copy)]
+pub struct ListInterfacesRequest;
+
+pub fn decode_list_interfaces_request(bytes: &[u8]) -> Option<ListInterfacesRequest> {
+    match decode_schema(MSG_LIST_INTERFACES_REQUEST, bytes) {
+        Some(_) => Some(ListInterfacesRequest),
+        None => None,
+    }
+}
+
+pub fn encode_list_interfaces_request(message: &ListInterfacesRequest) -> Vec<u8> {
+    let _ = message;
+    Vec::new()
+}
+
+/// `ListRoutesRequest`.
+#[derive(Clone, Copy)]
+pub struct ListRoutesRequest;
+
+pub fn decode_list_routes_request(bytes: &[u8]) -> Option<ListRoutesRequest> {
+    match decode_schema(MSG_LIST_ROUTES_REQUEST, bytes) {
+        Some(_) => Some(ListRoutesRequest),
+        None => None,
+    }
+}
+
+pub fn encode_list_routes_request(message: &ListRoutesRequest) -> Vec<u8> {
+    let _ = message;
+    Vec::new()
+}
+
+/// `ARPNeighbors`.
+#[derive(Clone, Drop)]
+pub struct ARPNeighbors {
+    pub arp_neighbors: Vec<ARPNeighbor>,
+}
+
+pub fn decode_arp_neighbors(bytes: &[u8]) -> Option<ARPNeighbors> {
+    let fields = match decode_schema(MSG_ARP_NEIGHBORS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut arp_neighbors = Vec::new();
+    let encoded = repeated_bytes(&fields, 1);
+    for i in 0..encoded.len() {
+        match crate::common_msgs::decode_arp_neighbor(encoded[i].as_slice()) {
+            Some(value) => arp_neighbors.push(value),
+            None => return None,
+        }
+    }
+    Some(ARPNeighbors {
+        arp_neighbors: arp_neighbors,
+    })
+}
+
+pub fn encode_arp_neighbors(message: &ARPNeighbors) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..message.arp_neighbors.len() {
+        let body = crate::common_msgs::encode_arp_neighbor(&message.arp_neighbors[i]);
+        out = put_bytes_field(out, 1, &body);
+    }
+    out
+}
+
+/// `AddARPNeighborsRequest`.
+#[derive(Clone, Drop)]
+pub struct AddARPNeighborsRequest {
+    pub neighbors: Option<ARPNeighbors>,
+}
+
+pub fn decode_add_arp_neighbors_request(bytes: &[u8]) -> Option<AddARPNeighborsRequest> {
+    let fields = match decode_schema(MSG_ADD_ARP_NEIGHBORS_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let neighbors = match field_bytes(&fields, 1) {
+        Some(data) => match decode_arp_neighbors(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(AddARPNeighborsRequest {
+        neighbors: neighbors,
+    })
+}
+
+pub fn encode_add_arp_neighbors_request(message: &AddARPNeighborsRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(inner) = &message.neighbors {
+        let body = encode_arp_neighbors(inner);
+        out = put_bytes_field(out, 1, &body);
+    }
+    out
+}
+
+/// `GetIPTablesRequest`.
+#[derive(Clone, Drop)]
+pub struct GetIPTablesRequest {
+    pub is_ipv6: bool,
+}
+
+pub fn decode_get_ip_tables_request(bytes: &[u8]) -> Option<GetIPTablesRequest> {
+    let fields = match decode_schema(MSG_GET_IP_TABLES_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(GetIPTablesRequest {
+        is_ipv6: bool_field(&fields, 1),
+    })
+}
+
+pub fn encode_get_ip_tables_request(message: &GetIPTablesRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bool(out, 1, message.is_ipv6);
+    out
+}
+
+/// `GetIPTablesResponse`.
+#[derive(Clone, Drop)]
+pub struct GetIPTablesResponse {
+    pub data: Vec<u8>,
+}
+
+pub fn decode_get_ip_tables_response(bytes: &[u8]) -> Option<GetIPTablesResponse> {
+    let fields = match decode_schema(MSG_GET_IP_TABLES_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(GetIPTablesResponse {
+        data: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_get_ip_tables_response(message: &GetIPTablesResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bytes(out, 1, &message.data);
+    out
+}
+
+/// `SetIPTablesRequest`.
+#[derive(Clone, Drop)]
+pub struct SetIPTablesRequest {
+    pub is_ipv6: bool,
+    pub data: Vec<u8>,
+}
+
+pub fn decode_set_ip_tables_request(bytes: &[u8]) -> Option<SetIPTablesRequest> {
+    let fields = match decode_schema(MSG_SET_IP_TABLES_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(SetIPTablesRequest {
+        is_ipv6: bool_field(&fields, 1),
+        data: text_field(&fields, 2),
+    })
+}
+
+pub fn encode_set_ip_tables_request(message: &SetIPTablesRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bool(out, 1, message.is_ipv6);
+    out = put_field_bytes(out, 2, &message.data);
+    out
+}
+
+/// `SetIPTablesResponse`.
+#[derive(Clone, Drop)]
+pub struct SetIPTablesResponse {
+    pub data: Vec<u8>,
+}
+
+pub fn decode_set_ip_tables_response(bytes: &[u8]) -> Option<SetIPTablesResponse> {
+    let fields = match decode_schema(MSG_SET_IP_TABLES_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(SetIPTablesResponse {
+        data: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_set_ip_tables_response(message: &SetIPTablesResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bytes(out, 1, &message.data);
+    out
+}
+
+/// `OnlineCPUMemRequest`.
+#[derive(Clone, Drop)]
+pub struct OnlineCPUMemRequest {
+    pub wait: bool,
+    pub nb_cpus: u32,
+    pub cpu_only: bool,
+}
+
+pub fn decode_online_cpu_mem_request(bytes: &[u8]) -> Option<OnlineCPUMemRequest> {
+    let fields = match decode_schema(MSG_ONLINE_CPU_MEM_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(OnlineCPUMemRequest {
+        wait: bool_field(&fields, 1),
+        nb_cpus: u32_field(&fields, 2),
+        cpu_only: bool_field(&fields, 3),
+    })
+}
+
+pub fn encode_online_cpu_mem_request(message: &OnlineCPUMemRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bool(out, 1, message.wait);
+    out = put_field_u32(out, 2, message.nb_cpus);
+    out = put_field_bool(out, 3, message.cpu_only);
+    out
+}
+
+/// `ReseedRandomDevRequest`.
+#[derive(Clone, Drop)]
+pub struct ReseedRandomDevRequest {
+    pub data: Vec<u8>,
+}
+
+pub fn decode_reseed_random_dev_request(bytes: &[u8]) -> Option<ReseedRandomDevRequest> {
+    let fields = match decode_schema(MSG_RESEED_RANDOM_DEV_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(ReseedRandomDevRequest {
+        data: text_field(&fields, 2),
+    })
+}
+
+pub fn encode_reseed_random_dev_request(message: &ReseedRandomDevRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bytes(out, 2, &message.data);
+    out
+}
+
+/// `AgentDetails`.
+#[derive(Clone, Drop)]
+pub struct AgentDetails {
+    pub version: Vec<u8>,
+    pub init_daemon: bool,
+    pub device_handlers: Vec<Vec<u8>>,
+    pub storage_handlers: Vec<Vec<u8>>,
+    pub supports_seccomp: bool,
+    pub extra_features: Vec<Vec<u8>>,
+}
+
+pub fn decode_agent_details(bytes: &[u8]) -> Option<AgentDetails> {
+    let fields = match decode_schema(MSG_AGENT_DETAILS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(AgentDetails {
+        version: text_field(&fields, 1),
+        init_daemon: bool_field(&fields, 2),
+        device_handlers: repeated_bytes(&fields, 3),
+        storage_handlers: repeated_bytes(&fields, 4),
+        supports_seccomp: bool_field(&fields, 5),
+        extra_features: repeated_bytes(&fields, 6),
+    })
+}
+
+pub fn encode_agent_details(message: &AgentDetails) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.version);
+    out = put_field_bool(out, 2, message.init_daemon);
+    out = put_repeated_strings(out, 3, &message.device_handlers);
+    out = put_repeated_strings(out, 4, &message.storage_handlers);
+    out = put_field_bool(out, 5, message.supports_seccomp);
+    out = put_repeated_strings(out, 6, &message.extra_features);
+    out
+}
+
+/// `GuestDetailsRequest`.
+#[derive(Clone, Drop)]
+pub struct GuestDetailsRequest {
+    pub mem_block_size: bool,
+    pub mem_hotplug_probe: bool,
+}
+
+pub fn decode_guest_details_request(bytes: &[u8]) -> Option<GuestDetailsRequest> {
+    let fields = match decode_schema(MSG_GUEST_DETAILS_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(GuestDetailsRequest {
+        mem_block_size: bool_field(&fields, 1),
+        mem_hotplug_probe: bool_field(&fields, 2),
+    })
+}
+
+pub fn encode_guest_details_request(message: &GuestDetailsRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bool(out, 1, message.mem_block_size);
+    out = put_field_bool(out, 2, message.mem_hotplug_probe);
+    out
+}
+
+/// `GuestDetailsResponse`.
+#[derive(Clone, Drop)]
+pub struct GuestDetailsResponse {
+    pub mem_block_size_bytes: u64,
+    pub agent_details: Option<AgentDetails>,
+    pub support_mem_hotplug_probe: bool,
+}
+
+pub fn decode_guest_details_response(bytes: &[u8]) -> Option<GuestDetailsResponse> {
+    let fields = match decode_schema(MSG_GUEST_DETAILS_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let agent_details = match field_bytes(&fields, 2) {
+        Some(data) => match decode_agent_details(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(GuestDetailsResponse {
+        mem_block_size_bytes: varint_field(&fields, 1),
+        agent_details: agent_details,
+        support_mem_hotplug_probe: bool_field(&fields, 3),
+    })
+}
+
+pub fn encode_guest_details_response(message: &GuestDetailsResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_uint(out, 1, message.mem_block_size_bytes);
+    if let Some(inner) = &message.agent_details {
+        let body = encode_agent_details(inner);
+        out = put_bytes_field(out, 2, &body);
+    }
+    out = put_field_bool(out, 3, message.support_mem_hotplug_probe);
+    out
+}
+
+/// `SetGuestDateTimeRequest`.
+#[derive(Clone, Drop)]
+pub struct SetGuestDateTimeRequest {
+    pub sec: i64,
+    pub usec: i64,
+}
+
+pub fn decode_set_guest_date_time_request(bytes: &[u8]) -> Option<SetGuestDateTimeRequest> {
+    let fields = match decode_schema(MSG_SET_GUEST_DATE_TIME_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(SetGuestDateTimeRequest {
+        sec: int64_field(&fields, 1),
+        usec: int64_field(&fields, 2),
+    })
+}
+
+pub fn encode_set_guest_date_time_request(message: &SetGuestDateTimeRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_i64(out, 1, message.sec);
+    out = put_field_i64(out, 2, message.usec);
+    out
+}
+
+/// `FSGroup`.
+#[derive(Clone, Drop)]
+pub struct FSGroup {
+    pub group_id: u32,
+    pub group_change_policy: u32,
+}
+
+pub fn decode_fs_group(bytes: &[u8]) -> Option<FSGroup> {
+    let fields = match decode_schema(MSG_FS_GROUP, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(FSGroup {
+        group_id: u32_field(&fields, 2),
+        group_change_policy: u32_field(&fields, 3),
+    })
+}
+
+pub fn encode_fs_group(message: &FSGroup) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_u32(out, 2, message.group_id);
+    out = put_field_u32(out, 3, message.group_change_policy);
+    out
+}
+
+/// `SharedMount`.
+#[derive(Clone, Drop)]
+pub struct SharedMount {
+    pub name: Vec<u8>,
+    pub src_ctr: Vec<u8>,
+    pub src_path: Vec<u8>,
+    pub dst_ctr: Vec<u8>,
+    pub dst_path: Vec<u8>,
+}
+
+pub fn decode_shared_mount(bytes: &[u8]) -> Option<SharedMount> {
+    let fields = match decode_schema(MSG_SHARED_MOUNT, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(SharedMount {
+        name: text_field(&fields, 1),
+        src_ctr: text_field(&fields, 2),
+        src_path: text_field(&fields, 3),
+        dst_ctr: text_field(&fields, 4),
+        dst_path: text_field(&fields, 5),
+    })
+}
+
+pub fn encode_shared_mount(message: &SharedMount) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.name);
+    out = put_field_string(out, 2, &message.src_ctr);
+    out = put_field_string(out, 3, &message.src_path);
+    out = put_field_string(out, 4, &message.dst_ctr);
+    out = put_field_string(out, 5, &message.dst_path);
+    out
+}
+
+/// `Storage`.
+#[derive(Clone, Drop)]
+pub struct Storage {
+    pub driver: Vec<u8>,
+    pub driver_options: Vec<Vec<u8>>,
+    pub source: Vec<u8>,
+    pub fstype: Vec<u8>,
+    pub options: Vec<Vec<u8>>,
+    pub mount_point: Vec<u8>,
+    pub fs_group: Option<FSGroup>,
+    pub shared: bool,
+}
+
+pub fn decode_storage(bytes: &[u8]) -> Option<Storage> {
+    let fields = match decode_schema(MSG_STORAGE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let fs_group = match field_bytes(&fields, 7) {
+        Some(data) => match decode_fs_group(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(Storage {
+        driver: text_field(&fields, 1),
+        driver_options: repeated_bytes(&fields, 2),
+        source: text_field(&fields, 3),
+        fstype: text_field(&fields, 4),
+        options: repeated_bytes(&fields, 5),
+        mount_point: text_field(&fields, 6),
+        fs_group: fs_group,
+        shared: bool_field(&fields, 8),
+    })
+}
+
+pub fn encode_storage(message: &Storage) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.driver);
+    out = put_repeated_strings(out, 2, &message.driver_options);
+    out = put_field_string(out, 3, &message.source);
+    out = put_field_string(out, 4, &message.fstype);
+    out = put_repeated_strings(out, 5, &message.options);
+    out = put_field_string(out, 6, &message.mount_point);
+    if let Some(inner) = &message.fs_group {
+        let body = encode_fs_group(inner);
+        out = put_bytes_field(out, 7, &body);
+    }
+    out = put_field_bool(out, 8, message.shared);
+    out
+}
+
+/// `Device`.
+#[derive(Clone, Drop)]
+pub struct Device {
+    pub id: Vec<u8>,
+    pub type_name: Vec<u8>,
+    pub vm_path: Vec<u8>,
+    pub container_path: Vec<u8>,
+    pub options: Vec<Vec<u8>>,
+}
+
+pub fn decode_device(bytes: &[u8]) -> Option<Device> {
+    let fields = match decode_schema(MSG_DEVICE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(Device {
+        id: text_field(&fields, 1),
+        type_name: text_field(&fields, 2),
+        vm_path: text_field(&fields, 3),
+        container_path: text_field(&fields, 4),
+        options: repeated_bytes(&fields, 5),
+    })
+}
+
+pub fn encode_device(message: &Device) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.id);
+    out = put_field_string(out, 2, &message.type_name);
+    out = put_field_string(out, 3, &message.vm_path);
+    out = put_field_string(out, 4, &message.container_path);
+    out = put_repeated_strings(out, 5, &message.options);
+    out
+}
+
+/// `StringUser`.
+#[derive(Clone, Drop)]
+pub struct StringUser {
+    pub uid: Vec<u8>,
+    pub gid: Vec<u8>,
+    pub additional_gids: Vec<Vec<u8>>,
+}
+
+pub fn decode_string_user(bytes: &[u8]) -> Option<StringUser> {
+    let fields = match decode_schema(MSG_STRING_USER, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(StringUser {
+        uid: text_field(&fields, 1),
+        gid: text_field(&fields, 2),
+        additional_gids: repeated_bytes(&fields, 3),
+    })
+}
+
+pub fn encode_string_user(message: &StringUser) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.uid);
+    out = put_field_string(out, 2, &message.gid);
+    out = put_repeated_strings(out, 3, &message.additional_gids);
+    out
+}
+
+/// `CopyFileRequest`.
+#[derive(Clone, Drop)]
+pub struct CopyFileRequest {
+    pub path: Vec<u8>,
+    pub file_size: i64,
+    pub file_mode: u32,
+    pub dir_mode: u32,
+    pub uid: i32,
+    pub gid: i32,
+    pub offset: i64,
+    pub data: Vec<u8>,
+}
+
+pub fn decode_copy_file_request(bytes: &[u8]) -> Option<CopyFileRequest> {
+    let fields = match decode_schema(MSG_COPY_FILE_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(CopyFileRequest {
+        path: text_field(&fields, 1),
+        file_size: int64_field(&fields, 2),
+        file_mode: u32_field(&fields, 3),
+        dir_mode: u32_field(&fields, 4),
+        uid: int32_field(&fields, 5),
+        gid: int32_field(&fields, 6),
+        offset: int64_field(&fields, 7),
+        data: text_field(&fields, 8),
+    })
+}
+
+pub fn encode_copy_file_request(message: &CopyFileRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.path);
+    out = put_field_i64(out, 2, message.file_size);
+    out = put_field_u32(out, 3, message.file_mode);
+    out = put_field_u32(out, 4, message.dir_mode);
+    out = put_field_i32(out, 5, message.uid);
+    out = put_field_i32(out, 6, message.gid);
+    out = put_field_i64(out, 7, message.offset);
+    out = put_field_bytes(out, 8, &message.data);
+    out
+}
+
+/// `GetOOMEventRequest`.
+#[derive(Clone, Copy)]
+pub struct GetOOMEventRequest;
+
+pub fn decode_get_oom_event_request(bytes: &[u8]) -> Option<GetOOMEventRequest> {
+    match decode_schema(MSG_GET_OOM_EVENT_REQUEST, bytes) {
+        Some(_) => Some(GetOOMEventRequest),
+        None => None,
+    }
+}
+
+pub fn encode_get_oom_event_request(message: &GetOOMEventRequest) -> Vec<u8> {
+    let _ = message;
+    Vec::new()
+}
+
+/// `OOMEvent`.
+#[derive(Clone, Drop)]
+pub struct OOMEvent {
+    pub container_id: Vec<u8>,
+}
+
+pub fn decode_oom_event(bytes: &[u8]) -> Option<OOMEvent> {
+    let fields = match decode_schema(MSG_OOM_EVENT, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(OOMEvent {
+        container_id: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_oom_event(message: &OOMEvent) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.container_id);
+    out
+}
+
+/// `AddSwapRequest`.
+#[derive(Clone, Drop)]
+pub struct AddSwapRequest {
+    pub pci_path: Vec<u32>,
+}
+
+pub fn decode_add_swap_request(bytes: &[u8]) -> Option<AddSwapRequest> {
+    let fields = match decode_schema(MSG_ADD_SWAP_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let pci_path = match repeated_u32_field(&fields, 1) {
+        Some(values) => values,
+        None => return None,
+    };
+    Some(AddSwapRequest { pci_path: pci_path })
+}
+
+pub fn encode_add_swap_request(message: &AddSwapRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_repeated_u32(out, 1, &message.pci_path);
+    out
+}
+
+/// `AddSwapPathRequest`.
+#[derive(Clone, Drop)]
+pub struct AddSwapPathRequest {
+    pub path: Vec<u8>,
+}
+
+pub fn decode_add_swap_path_request(bytes: &[u8]) -> Option<AddSwapPathRequest> {
+    let fields = match decode_schema(MSG_ADD_SWAP_PATH_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(AddSwapPathRequest {
+        path: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_add_swap_path_request(message: &AddSwapPathRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.path);
+    out
+}
+
+/// `GetMetricsRequest`.
+#[derive(Clone, Copy)]
+pub struct GetMetricsRequest;
+
+pub fn decode_get_metrics_request(bytes: &[u8]) -> Option<GetMetricsRequest> {
+    match decode_schema(MSG_GET_METRICS_REQUEST, bytes) {
+        Some(_) => Some(GetMetricsRequest),
+        None => None,
+    }
+}
+
+pub fn encode_get_metrics_request(message: &GetMetricsRequest) -> Vec<u8> {
+    let _ = message;
+    Vec::new()
+}
+
+/// `Metrics`.
+#[derive(Clone, Drop)]
+pub struct Metrics {
+    pub metrics: Vec<u8>,
+}
+
+pub fn decode_metrics(bytes: &[u8]) -> Option<Metrics> {
+    let fields = match decode_schema(MSG_METRICS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(Metrics {
+        metrics: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_metrics(message: &Metrics) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.metrics);
+    out
+}
+
+/// `VolumeStatsRequest`.
+#[derive(Clone, Drop)]
+pub struct VolumeStatsRequest {
+    pub volume_guest_path: Vec<u8>,
+}
+
+pub fn decode_volume_stats_request(bytes: &[u8]) -> Option<VolumeStatsRequest> {
+    let fields = match decode_schema(MSG_VOLUME_STATS_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(VolumeStatsRequest {
+        volume_guest_path: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_volume_stats_request(message: &VolumeStatsRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.volume_guest_path);
+    out
+}
+
+/// `ResizeVolumeRequest`.
+#[derive(Clone, Drop)]
+pub struct ResizeVolumeRequest {
+    pub volume_guest_path: Vec<u8>,
+    pub size: u64,
+}
+
+pub fn decode_resize_volume_request(bytes: &[u8]) -> Option<ResizeVolumeRequest> {
+    let fields = match decode_schema(MSG_RESIZE_VOLUME_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(ResizeVolumeRequest {
+        volume_guest_path: text_field(&fields, 1),
+        size: varint_field(&fields, 2),
+    })
+}
+
+pub fn encode_resize_volume_request(message: &ResizeVolumeRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.volume_guest_path);
+    out = put_field_uint(out, 2, message.size);
+    out
+}
+
+/// `SetPolicyRequest`.
+#[derive(Clone, Drop)]
+pub struct SetPolicyRequest {
+    pub policy: Vec<u8>,
+}
+
+pub fn decode_set_policy_request(bytes: &[u8]) -> Option<SetPolicyRequest> {
+    let fields = match decode_schema(MSG_SET_POLICY_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(SetPolicyRequest {
+        policy: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_set_policy_request(message: &SetPolicyRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.policy);
+    out
+}
+
+/// `GetDiagnosticDataRequest`.
+#[derive(Clone, Drop)]
+pub struct GetDiagnosticDataRequest {
+    pub log_type: Vec<u8>,
+    pub container_id: Vec<u8>,
+}
+
+pub fn decode_get_diagnostic_data_request(bytes: &[u8]) -> Option<GetDiagnosticDataRequest> {
+    let fields = match decode_schema(MSG_GET_DIAGNOSTIC_DATA_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(GetDiagnosticDataRequest {
+        log_type: text_field(&fields, 1),
+        container_id: text_field(&fields, 2),
+    })
+}
+
+pub fn encode_get_diagnostic_data_request(message: &GetDiagnosticDataRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.log_type);
+    out = put_field_string(out, 2, &message.container_id);
+    out
+}
+
+/// `GetDiagnosticDataResponse`.
+#[derive(Clone, Drop)]
+pub struct GetDiagnosticDataResponse {
+    pub data: Vec<u8>,
+}
+
+pub fn decode_get_diagnostic_data_response(bytes: &[u8]) -> Option<GetDiagnosticDataResponse> {
+    let fields = match decode_schema(MSG_GET_DIAGNOSTIC_DATA_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(GetDiagnosticDataResponse {
+        data: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_get_diagnostic_data_response(message: &GetDiagnosticDataResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.data);
+    out
+}

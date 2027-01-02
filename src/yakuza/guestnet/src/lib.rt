@@ -1,0 +1,5248 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! GUESTNET-PROVED: the proved network and event core of the Phase 18
+//! guest agent (`.planning/phase-18-plan.md` §5, unit 18-07;
+//! `.planning/phase-18-inventory.md` §2.3, §8, §14 C8).
+//!
+//! This crate is pure byte work. It opens no sockets, reads no files
+//! and starts no processes: the shell gives it the bytes the kernel
+//! sent and sends back the bytes it builds. The message layouts and
+//! named values are the Linux rtnetlink and uevent ABI that
+//! `src/agent/src/netlink.rs`, `src/agent/src/uevent.rs`,
+//! `src/agent/src/pci.rs`, `src/agent/src/device/` and
+//! `src/agent/src/linux_abi.rs` use.
+//!
+//! Everything here is total: a short buffer, a bad length, an
+//! unaligned attribute, an unknown message or attribute type, an
+//! invalid UTF-8 uevent or a malformed address is a named `None`
+//! refusal, never a trap and never a partial decode that indexes past
+//! the bytes given.
+
+#![targets("x86_64-linux")]
+#![total]
+
+// ---------------------------------------------------------------------
+// Netlink ABI constants (linux/netlink.h, linux/rtnetlink.h,
+// linux/if_link.h, linux/if_addr.h, linux/rtnetlink.h, linux/neighbour.h).
+
+/// The netlink message header size: nlmsghdr is four u32/u16 words.
+pub const NLMSG_HDR_LEN: usize = 16;
+
+/// Netlink alignment unit (NLMSG_ALIGNTO / NLA_ALIGNTO).
+pub const NETLINK_ALIGNTO: usize = 4;
+
+/// Netlink message types below RTM_BASE.
+pub const NLMSG_NOOP: u16 = 1;
+pub const NLMSG_ERROR: u16 = 2;
+pub const NLMSG_DONE: u16 = 3;
+pub const NLMSG_OVERRUN: u16 = 4;
+pub const NLMSG_MIN_TYPE: u16 = 16;
+
+/// RTM_BASE: the first rtnetlink message type.
+pub const RTM_BASE: u16 = 16;
+pub const RTM_NEWLINK: u16 = 16;
+pub const RTM_DELLINK: u16 = 17;
+pub const RTM_GETLINK: u16 = 18;
+pub const RTM_SETLINK: u16 = 19;
+pub const RTM_NEWADDR: u16 = 20;
+pub const RTM_DELADDR: u16 = 21;
+pub const RTM_GETADDR: u16 = 22;
+pub const RTM_NEWROUTE: u16 = 24;
+pub const RTM_DELROUTE: u16 = 25;
+pub const RTM_GETROUTE: u16 = 26;
+pub const RTM_NEWNEIGH: u16 = 28;
+pub const RTM_DELNEIGH: u16 = 29;
+pub const RTM_GETNEIGH: u16 = 30;
+
+/// nlmsg_flags values.
+pub const NLM_F_REQUEST: u16 = 1;
+pub const NLM_F_MULTI: u16 = 2;
+pub const NLM_F_ACK: u16 = 4;
+pub const NLM_F_ECHO: u16 = 8;
+pub const NLM_F_DUMP_INTR: u16 = 16;
+pub const NLM_F_DUMP_FILTERED: u16 = 32;
+pub const NLM_F_ROOT: u16 = 256;
+pub const NLM_F_MATCH: u16 = 512;
+pub const NLM_F_ATOMIC: u16 = 1024;
+pub const NLM_F_DUMP: u16 = 768;
+pub const NLM_F_REPLACE: u16 = 256;
+pub const NLM_F_EXCL: u16 = 512;
+pub const NLM_F_CREATE: u16 = 1024;
+pub const NLM_F_APPEND: u16 = 2048;
+
+/// The request flag words this core's builders send: request+ack for a
+/// single get or set, a dump for get-dump, create+exclusive for add and
+/// create+replace for the replace operations the Rust agent performs.
+pub const FLAGS_REQUEST_ACK: u16 = 5;
+pub const FLAGS_DUMP: u16 = 769;
+pub const FLAGS_CREATE: u16 = 1541;
+pub const FLAGS_REPLACE: u16 = 1285;
+
+/// Netlink attribute flags and the type mask.
+pub const NLA_F_NESTED: u16 = 32768;
+pub const NLA_F_NET_BYTEORDER: u16 = 16384;
+pub const NLA_TYPE_MASK: u16 = 16383;
+
+/// Address families.
+pub const AF_UNSPEC: u8 = 0;
+pub const AF_INET: u8 = 2;
+pub const AF_INET6: u8 = 10;
+
+/// Interface flags (linux/if.h).
+pub const IFF_UP: u32 = 1;
+pub const IFF_BROADCAST: u32 = 2;
+pub const IFF_DEBUG: u32 = 4;
+pub const IFF_LOOPBACK: u32 = 8;
+pub const IFF_POINTOPOINT: u32 = 16;
+pub const IFF_NOTRAILERS: u32 = 32;
+pub const IFF_RUNNING: u32 = 64;
+pub const IFF_NOARP: u32 = 128;
+pub const IFF_PROMISC: u32 = 256;
+pub const IFF_ALLMULTI: u32 = 512;
+pub const IFF_MASTER: u32 = 1024;
+pub const IFF_SLAVE: u32 = 2048;
+pub const IFF_MULTICAST: u32 = 4096;
+pub const IFF_PORTSEL: u32 = 8192;
+pub const IFF_AUTOMEDIA: u32 = 16384;
+pub const IFF_DYNAMIC: u32 = 32768;
+pub const IFF_LOWER_UP: u32 = 65536;
+pub const IFF_DORMANT: u32 = 131072;
+pub const IFF_ECHO: u32 = 262144;
+
+/// Link attributes (linux/if_link.h).
+pub const IFLA_UNSPEC: u16 = 0;
+pub const IFLA_ADDRESS: u16 = 1;
+pub const IFLA_BROADCAST: u16 = 2;
+pub const IFLA_IFNAME: u16 = 3;
+pub const IFLA_MTU: u16 = 4;
+pub const IFLA_LINK: u16 = 5;
+pub const IFLA_QDISC: u16 = 6;
+pub const IFLA_MASTER: u16 = 10;
+pub const IFLA_TXQLEN: u16 = 13;
+pub const IFLA_OPERSTATE: u16 = 16;
+pub const IFLA_LINKMODE: u16 = 17;
+pub const IFLA_LINKINFO: u16 = 18;
+pub const IFLA_IFALIAS: u16 = 20;
+pub const IFLA_NUM_VF: u16 = 21;
+pub const IFLA_AF_SPEC: u16 = 26;
+pub const IFLA_GROUP: u16 = 27;
+pub const IFLA_NET_NS_FD: u16 = 28;
+pub const IFLA_PROMISCUITY: u16 = 30;
+pub const IFLA_NUM_TX_QUEUES: u16 = 31;
+pub const IFLA_NUM_RX_QUEUES: u16 = 32;
+pub const IFLA_CARRIER: u16 = 33;
+pub const IFLA_LINK_NETNSID: u16 = 37;
+pub const IFLA_GSO_MAX_SEGS: u16 = 40;
+pub const IFLA_GSO_MAX_SIZE: u16 = 41;
+pub const IFLA_NEW_NETNSID: u16 = 45;
+pub const IFLA_IF_NETNSID: u16 = 46;
+pub const IFLA_MIN_MTU: u16 = 50;
+pub const IFLA_MAX_MTU: u16 = 51;
+pub const IFLA_ALT_IFNAME: u16 = 53;
+pub const IFLA_PERM_ADDRESS: u16 = 54;
+
+/// Link-info attributes (nested inside IFLA_LINKINFO).
+pub const IFLA_INFO_UNSPEC: u16 = 0;
+pub const IFLA_INFO_KIND: u16 = 1;
+pub const IFLA_INFO_DATA: u16 = 2;
+pub const IFLA_INFO_XSTATS: u16 = 3;
+
+/// veth peer attribute (nested inside IFLA_INFO_DATA).
+pub const VETH_INFO_PEER: u16 = 1;
+
+/// Address attributes (linux/if_addr.h).
+pub const IFA_UNSPEC: u16 = 0;
+pub const IFA_ADDRESS: u16 = 1;
+pub const IFA_LOCAL: u16 = 2;
+pub const IFA_LABEL: u16 = 3;
+pub const IFA_BROADCAST: u16 = 4;
+pub const IFA_ANYCAST: u16 = 5;
+pub const IFA_CACHEINFO: u16 = 6;
+pub const IFA_MULTICAST: u16 = 7;
+pub const IFA_FLAGS: u16 = 8;
+pub const IFA_RT_PRIORITY: u16 = 9;
+pub const IFA_TARGET_NETNSID: u16 = 10;
+pub const IFA_PROTO: u16 = 11;
+
+/// Address flags (IFA_F_*).
+pub const IFA_F_SECONDARY: u32 = 1;
+pub const IFA_F_NODAD: u32 = 2;
+pub const IFA_F_OPTIMISTIC: u32 = 4;
+pub const IFA_F_DADFAILED: u32 = 8;
+pub const IFA_F_HOMEADDRESS: u32 = 16;
+pub const IFA_F_DEPRECATED: u32 = 32;
+pub const IFA_F_TENTATIVE: u32 = 64;
+pub const IFA_F_PERMANENT: u32 = 128;
+pub const IFA_F_MANAGETEMPADDR: u32 = 256;
+pub const IFA_F_NOPREFIXROUTE: u32 = 512;
+
+/// Route scopes (RT_SCOPE_*).
+pub const RT_SCOPE_UNIVERSE: u8 = 0;
+pub const RT_SCOPE_SITE: u8 = 200;
+pub const RT_SCOPE_LINK: u8 = 253;
+pub const RT_SCOPE_HOST: u8 = 254;
+pub const RT_SCOPE_NOWHERE: u8 = 255;
+
+/// Route protocols (RTPROT_*).
+pub const RTPROT_UNSPEC: u8 = 0;
+pub const RTPROT_KERNEL: u8 = 2;
+pub const RTPROT_BOOT: u8 = 3;
+pub const RTPROT_STATIC: u8 = 4;
+pub const RTPROT_RA: u8 = 9;
+
+/// Route types (RTN_*).
+pub const RTN_UNSPEC: u8 = 0;
+pub const RTN_UNICAST: u8 = 1;
+pub const RTN_LOCAL: u8 = 2;
+pub const RTN_BROADCAST: u8 = 3;
+pub const RTN_ANYCAST: u8 = 4;
+pub const RTN_MULTICAST: u8 = 5;
+pub const RTN_BLACKHOLE: u8 = 6;
+pub const RTN_UNREACHABLE: u8 = 7;
+pub const RTN_PROHIBIT: u8 = 8;
+pub const RTN_THROW: u8 = 9;
+pub const RTN_NAT: u8 = 10;
+pub const RTN_XRESOLVE: u8 = 11;
+
+/// Route message flags (RTM_F_*).
+pub const RTM_F_NOTIFY: u32 = 256;
+pub const RTM_F_CLONED: u32 = 512;
+pub const RTM_F_EQUALIZE: u32 = 1024;
+pub const RTM_F_PREFIX: u32 = 2048;
+pub const RTM_F_LOOKUP_TABLE: u32 = 4096;
+pub const RTM_F_FIB_MATCH: u32 = 8192;
+
+/// Route tables.
+pub const RT_TABLE_UNSPEC: u8 = 0;
+pub const RT_TABLE_COMPAT: u8 = 252;
+pub const RT_TABLE_DEFAULT: u8 = 253;
+pub const RT_TABLE_MAIN: u8 = 254;
+pub const RT_TABLE_LOCAL: u8 = 255;
+
+/// Route attributes (linux/rtnetlink.h).
+pub const RTA_UNSPEC: u16 = 0;
+pub const RTA_DST: u16 = 1;
+pub const RTA_SRC: u16 = 2;
+pub const RTA_IIF: u16 = 3;
+pub const RTA_OIF: u16 = 4;
+pub const RTA_GATEWAY: u16 = 5;
+pub const RTA_PRIORITY: u16 = 6;
+pub const RTA_PREFSRC: u16 = 7;
+pub const RTA_METRICS: u16 = 8;
+pub const RTA_MULTIPATH: u16 = 9;
+pub const RTA_PROTOINFO: u16 = 10;
+pub const RTA_FLOW: u16 = 11;
+pub const RTA_CACHEINFO: u16 = 12;
+pub const RTA_TABLE: u16 = 15;
+pub const RTA_MARK: u16 = 16;
+pub const RTA_VIA: u16 = 18;
+pub const RTA_PREF: u16 = 20;
+pub const RTA_ENCAP_TYPE: u16 = 21;
+pub const RTA_ENCAP: u16 = 22;
+pub const RTA_EXPIRES: u16 = 23;
+pub const RTA_PAD: u16 = 24;
+pub const RTA_UID: u16 = 25;
+pub const RTA_TTL_PROPAGATE: u16 = 26;
+
+/// Route metric attributes (RTAX_*), nested inside RTA_METRICS.
+pub const RTAX_UNSPEC: u16 = 0;
+pub const RTAX_LOCK: u16 = 1;
+pub const RTAX_MTU: u16 = 2;
+pub const RTAX_WINDOW: u16 = 3;
+pub const RTAX_RTT: u16 = 4;
+pub const RTAX_RTTVAR: u16 = 5;
+pub const RTAX_SSTHRESH: u16 = 6;
+pub const RTAX_CWND: u16 = 7;
+pub const RTAX_ADVMSS: u16 = 8;
+pub const RTAX_HOPLIMIT: u16 = 10;
+pub const RTAX_INITCWND: u16 = 11;
+pub const RTAX_INITRWND: u16 = 12;
+
+/// rtnexthop flags (RTNH_F_*).
+pub const RTNH_F_DEAD: u8 = 1;
+pub const RTNH_F_PERVASIVE: u8 = 2;
+pub const RTNH_F_ONLINK: u8 = 4;
+pub const RTNH_F_OFFLOAD: u8 = 8;
+pub const RTNH_F_LINKDOWN: u8 = 16;
+pub const RTNH_F_UNRESOLVED: u8 = 32;
+pub const RTNH_F_BLACKHOLE: u8 = 64;
+pub const RTNH_F_TRAP: u8 = 128;
+
+/// Neighbour attributes (linux/neighbour.h).
+pub const NDA_UNSPEC: u16 = 0;
+pub const NDA_DST: u16 = 1;
+pub const NDA_SRC: u16 = 2;
+pub const NDA_LLADDR: u16 = 3;
+pub const NDA_CACHEINFO: u16 = 4;
+pub const NDA_PROBES: u16 = 5;
+pub const NDA_VNI: u16 = 6;
+pub const NDA_IFINDEX: u16 = 7;
+pub const NDA_MASTER: u16 = 8;
+pub const NDA_LINK: u16 = 9;
+pub const NDA_PORT: u16 = 10;
+pub const NDA_VRF: u16 = 11;
+pub const NDA_BLACKHOLE: u16 = 12;
+
+/// Neighbour states (NUD_*).
+pub const NUD_INCOMPLETE: u16 = 1;
+pub const NUD_REACHABLE: u16 = 2;
+pub const NUD_STALE: u16 = 4;
+pub const NUD_DELAY: u16 = 8;
+pub const NUD_PROBE: u16 = 16;
+pub const NUD_FAILED: u16 = 32;
+pub const NUD_NOARP: u16 = 64;
+pub const NUD_PERMANENT: u16 = 128;
+
+/// Neighbour flags (NTF_*).
+pub const NTF_USE: u8 = 1;
+pub const NTF_SELF: u8 = 2;
+pub const NTF_MASTER: u8 = 4;
+pub const NTF_PROXY: u8 = 8;
+pub const NTF_EXT_LEARNED: u8 = 16;
+pub const NTF_OFFLOADED: u8 = 32;
+pub const NTF_STICKY: u8 = 64;
+pub const NTF_ROUTER: u8 = 128;
+
+// ---------------------------------------------------------------------
+// Small byte and number helpers.
+
+/// Byte equality, for tests and for callers comparing names and addresses.
+pub fn bytes_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// A byte string as an owned buffer.
+pub fn bytes_of(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Netlink's four-byte alignment: the smallest multiple of four at or
+/// above `n`.
+pub fn align4(n: usize) -> usize
+    ensures { result ≡ specs.align4 n }
+{
+    ((n + 3) / 4) * 4
+}
+
+/// The `nlmsg_len` of a message whose payload is `payload_len` bytes:
+/// the sixteen-byte header plus the payload.
+pub fn nlmsg_total(payload_len: usize) -> usize
+    ensures { result ≡ specs.nlmsg_total payload_len }
+{
+    16 + payload_len
+}
+
+/// The total bytes one attribute takes, header, payload and padding.
+pub fn attr_total_len(payload_len: usize) -> usize
+    ensures { result ≡ specs.attr_total payload_len }
+{
+    ((4 + payload_len + 3) / 4) * 4
+}
+
+/// Appends a little-endian u16.
+pub fn push_u16_le(out: Vec<u8>, value: u16) -> Vec<u8> {
+    let mut out = out;
+    out.push((value % 256) as u8);
+    out.push(((value / 256) % 256) as u8);
+    out
+}
+
+/// Appends a little-endian u32.
+pub fn push_u32_le(out: Vec<u8>, value: u32) -> Vec<u8> {
+    let mut out = out;
+    out.push((value % 256) as u8);
+    out.push(((value / 256) % 256) as u8);
+    out.push(((value / 65536) % 256) as u8);
+    out.push(((value / 16777216) % 256) as u8);
+    out
+}
+
+/// The byte at `at`, or `None` when the slice does not reach it.
+pub fn read_u8_at(bytes: &[u8], at: usize) -> Option<u8>
+    ensures { elim result [ Some _ ↦ at < length bytes.now | None ↦ ⊤ ] }
+{
+    if at < bytes.len() {
+        Some(bytes[at])
+    } else {
+        None
+    }
+}
+
+/// The little-endian u16 at `at`, or `None` when fewer than two bytes
+/// remain. The contract states the bound every caller relies on.
+pub fn read_u16_le_at(bytes: &[u8], at: usize) -> Option<u16>
+    ensures { elim result [ Some _ ↦ at < length bytes.now && 2 <= length bytes.now - at | None ↦ ⊤ ] }
+{
+    if at < bytes.len() && 2 <= bytes.len() - at {
+        Some((bytes[at] as u16) + ((bytes[at + 1] as u16) * 256))
+    } else {
+        None
+    }
+}
+
+/// The little-endian u32 at `at`, or `None` when fewer than four bytes
+/// remain.
+pub fn read_u32_le_at(bytes: &[u8], at: usize) -> Option<u32>
+    ensures { elim result [ Some _ ↦ at < length bytes.now && 4 <= length bytes.now - at | None ↦ ⊤ ] }
+{
+    if at < bytes.len() && 4 <= bytes.len() - at {
+        Some(
+            (bytes[at] as u32)
+                + ((bytes[at + 1] as u32) * 256)
+                + ((bytes[at + 2] as u32) * 65536)
+                + ((bytes[at + 3] as u32) * 16777216),
+        )
+    } else {
+        None
+    }
+}
+
+/// Appends one unsigned number in decimal (no leading zeros, `0` for zero).
+pub fn put_decimal_u32(out: Vec<u8>, value: u32) -> Vec<u8> {
+    let mut out = out;
+    let mut started = false;
+    if value >= 1000000000 {
+        out.push(b'0' + (value / 1000000000) as u8);
+        started = true;
+    }
+    if started || value >= 100000000 {
+        out.push(b'0' + ((value / 100000000) % 10) as u8);
+        started = true;
+    }
+    if started || value >= 10000000 {
+        out.push(b'0' + ((value / 10000000) % 10) as u8);
+        started = true;
+    }
+    if started || value >= 1000000 {
+        out.push(b'0' + ((value / 1000000) % 10) as u8);
+        started = true;
+    }
+    if started || value >= 100000 {
+        out.push(b'0' + ((value / 100000) % 10) as u8);
+        started = true;
+    }
+    if started || value >= 10000 {
+        out.push(b'0' + ((value / 10000) % 10) as u8);
+        started = true;
+    }
+    if started || value >= 1000 {
+        out.push(b'0' + ((value / 1000) % 10) as u8);
+        started = true;
+    }
+    if started || value >= 100 {
+        out.push(b'0' + ((value / 100) % 10) as u8);
+        started = true;
+    }
+    if started || value >= 10 {
+        out.push(b'0' + ((value / 10) % 10) as u8);
+    }
+    out.push(b'0' + (value % 10) as u8);
+    out
+}
+
+/// Parses an unsigned decimal u32, refusing an empty string, a non-digit
+/// and a value above `u32::MAX`.
+pub fn parse_decimal_u32(text: &[u8]) -> Option<u32> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for i in 0..text.len() {
+        let byte = text[i];
+        if byte < 48 || byte > 57 {
+            return None;
+        }
+        let digit = (byte - 48) as u32;
+        if value > 429496729 || (value == 429496729 && digit > 5) {
+            return None;
+        }
+        value = (value * 10) + digit;
+    }
+    Some(value)
+}
+
+/// Parses an unsigned decimal u64, refusing overflow too.
+pub fn parse_decimal_u64(text: &[u8]) -> Option<u64> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for i in 0..text.len() {
+        let byte = text[i];
+        if byte < 48 || byte > 57 {
+            return None;
+        }
+        let digit = (byte - 48) as u64;
+        if value > 1844674407370955161 || (value == 1844674407370955161 && digit > 5) {
+            return None;
+        }
+        value = (value * 10) + digit;
+    }
+    Some(value)
+}
+
+/// A lowercase hexadecimal digit, or `?` for a value outside 0..15.
+pub fn hex_digit(value: u8) -> u8
+    ensures { result ≡ specs.hex_digit value }
+{
+    if value < 10 {
+        48 + value
+    } else if value < 16 {
+        87 + value
+    } else {
+        63
+    }
+}
+
+/// An uppercase hexadecimal digit, or `?` for a value outside 0..15.
+pub fn hex_digit_upper(value: u8) -> u8 {
+    if value < 10 {
+        b'0' + value
+    } else if value < 16 {
+        b'A' + (value - 10)
+    } else {
+        b'?'
+    }
+}
+
+/// The number of a hexadecimal digit (`0`-`9`, `a`-`f`, `A`-`F`).
+pub fn hex_value(byte: u8) -> Option<u8>
+    ensures { result ≡ specs.hex_value byte }
+{
+    if byte >= 48 && byte <= 57 {
+        Some(byte - 48)
+    } else if byte >= 97 && byte <= 102 {
+        Some(byte - 87)
+    } else if byte >= 65 && byte <= 70 {
+        Some(byte - 55)
+    } else {
+        None
+    }
+}
+
+/// Formatting one hexadecimal digit and reading it back gives the digit
+/// itself for every value below sixteen.
+pub fn hex_roundtrip(value: u8) -> bool
+    ensures { result ≡ specs.hex_roundtrip value }
+{
+    match hex_value(hex_digit(value)) {
+        Some(digit) => digit == value,
+        None => false,
+    }
+}
+
+/// Appends `value` in `digits` hexadecimal digits, lowercase or uppercase.
+pub fn push_hex_u32(out: Vec<u8>, value: u32, digits: usize, upper: bool) -> Vec<u8> {
+    let mut out = out;
+    if digits > 8 {
+        return out;
+    }
+    for i in 0..digits {
+        let shift = (digits - 1 - i) * 4;
+        let divisor: u32 = 1u32 << (shift as u32);
+        let nibble = ((value / divisor) % 16) as u8;
+        if upper {
+            out.push(hex_digit_upper(nibble));
+        } else {
+            out.push(hex_digit(nibble));
+        }
+    }
+    out
+}
+
+/// Parses 1..N hexadecimal digits with the value bounded by `max`.
+pub fn parse_hex_u32(text: &[u8], max: u32) -> Option<u32> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut value: u32 = 0;
+    for i in 0..text.len() {
+        let digit = match hex_value(text[i]) {
+            Some(digit) => digit as u32,
+            None => return None,
+        };
+        if value > 268435455 {
+            return None;
+        }
+        value = (value * 16) + digit;
+        if value > max {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+// ---------------------------------------------------------------------
+// Netlink attributes: four-byte header (length, type), payload, pad to
+// four bytes. Attributes may nest other attributes; unknown types are
+// preserved rather than refused.
+
+/// One decoded netlink attribute. `kind` is the type with the nested and
+/// byte-order flags stripped; `data` is the payload without header or
+/// padding.
+#[derive(Clone, Drop)]
+pub struct NlAttr {
+    /// The attribute type (`NLA_TYPE_MASK` applied).
+    pub kind: u16,
+    /// Whether `NLA_F_NESTED` was set.
+    pub nested: bool,
+    /// Whether `NLA_F_NET_BYTEORDER` was set.
+    pub net_byteorder: bool,
+    /// The payload bytes, header and padding removed.
+    pub data: Vec<u8>,
+}
+
+/// Appends one attribute: nla_len (header plus payload), type, payload,
+/// and zero padding to a four-byte boundary.
+pub fn put_attr_data(out: Vec<u8>, kind: u16, data: &[u8]) -> Vec<u8> {
+    let mut out = out;
+    let body = 4 + data.len();
+    out = push_u16_le(out, body as u16);
+    out = push_u16_le(out, kind & NLA_TYPE_MASK);
+    for i in 0..data.len() {
+        out.push(data[i]);
+    }
+    let total = align4(body);
+    if total > body {
+        let pad = total - body;
+        for _ in 0..pad {
+            out.push(0);
+        }
+    }
+    out
+}
+
+/// Appends an empty attribute (header only, four bytes).
+pub fn put_attr_empty(out: Vec<u8>, kind: u16) -> Vec<u8> {
+    let mut out = out;
+    out = push_u16_le(out, 4);
+    out = push_u16_le(out, kind & NLA_TYPE_MASK);
+    out
+}
+
+/// Appends an attribute whose payload is a NUL-terminated byte string,
+/// the netlink form for names, kinds and labels. The trailing NUL is
+/// part of `nla_len`.
+pub fn put_attr_cstr(out: Vec<u8>, kind: u16, text: &[u8]) -> Vec<u8> {
+    let mut out = out;
+    let body = 4 + text.len() + 1;
+    out = push_u16_le(out, body as u16);
+    out = push_u16_le(out, kind & NLA_TYPE_MASK);
+    for i in 0..text.len() {
+        out.push(text[i]);
+    }
+    out.push(0);
+    let total = align4(body);
+    if total > body {
+        let pad = total - body;
+        for _ in 0..pad {
+            out.push(0);
+        }
+    }
+    out
+}
+
+/// Appends an attribute carrying one little-endian u32.
+pub fn put_attr_u32(out: Vec<u8>, kind: u16, value: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    data = push_u32_le(data, value);
+    put_attr_data(out, kind, &data)
+}
+
+/// Appends an attribute whose payload is already-encoded attributes or
+/// rtnexthop records. The nested flag is left clear, as iproute2 and
+/// netlink-packet-route write these containers; the decoder accepts
+/// either spelling.
+pub fn put_attr_nested(out: Vec<u8>, kind: u16, payload: &[u8]) -> Vec<u8> {
+    put_attr_data(out, kind, payload)
+}
+
+/// Decodes a sequence of attributes, requiring each header and length to
+/// stay inside the bytes given and each next attribute to begin at a
+/// four-byte boundary. A final attribute may end exactly at the end of
+/// the buffer without its trailing padding. Unknown attribute types are
+/// kept intact.
+pub fn parse_attrs(bytes: &[u8]) -> Option<Vec<NlAttr>> {
+    let mut attrs = Vec::new();
+    let mut at: usize = 0;
+    for _ in 0..(bytes.len() + 1) {
+        if at >= bytes.len() {
+            return Some(attrs);
+        }
+        if bytes.len() - at < 4 {
+            return None;
+        }
+        let nla_len = match read_u16_le_at(bytes, at) {
+            Some(value) => value as usize,
+            None => return None,
+        };
+        if nla_len < 4 {
+            return None;
+        }
+        if nla_len > bytes.len() - at {
+            return None;
+        }
+        let raw_type = match read_u16_le_at(bytes, at + 2) {
+            Some(value) => value,
+            None => return None,
+        };
+        let kind = raw_type & NLA_TYPE_MASK;
+        let nested = (raw_type & NLA_F_NESTED) != 0;
+        let net_byteorder = (raw_type & NLA_F_NET_BYTEORDER) != 0;
+        if at + nla_len > bytes.len() {
+            return None;
+        }
+        let mut data = Vec::new();
+        for i in (at + 4)..(at + nla_len) {
+            data.push(bytes[i]);
+        }
+        attrs.push(NlAttr {
+            kind: kind,
+            nested: nested,
+            net_byteorder: net_byteorder,
+            data: data,
+        });
+        let step = align4(nla_len);
+        if step > bytes.len() - at {
+            if nla_len == bytes.len() - at {
+                at = bytes.len();
+            } else {
+                return None;
+            }
+        } else {
+            at = at + step;
+        }
+    }
+    if at >= bytes.len() {
+        Some(attrs)
+    } else {
+        None
+    }
+}
+
+/// The index of the first attribute of this type.
+pub fn find_attr(attrs: &[NlAttr], kind: u16) -> Option<usize>
+    ensures { elim result [ Some index ↦ index < length attrs.now | None ↦ ⊤ ] }
+{
+    for i in 0..attrs.len() {
+        if attrs[i].kind == kind {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The first attribute's payload bytes, if present.
+pub fn attr_bytes(attrs: &[NlAttr], kind: u16) -> Option<Vec<u8>> {
+    match find_attr(attrs, kind) {
+        Some(index) => {
+            if index < attrs.len() {
+                Some(attrs[index].data.clone())
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// A string attribute's bytes with one trailing NUL removed.
+pub fn attr_text(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if data.is_empty() {
+        return out;
+    }
+    let end = if data[data.len() - 1] == 0 {
+        data.len() - 1
+    } else {
+        data.len()
+    };
+    for i in 0..end {
+        out.push(data[i]);
+    }
+    out
+}
+
+/// The first four bytes of an attribute payload as a little-endian u32.
+pub fn attr_u32(data: &[u8]) -> Option<u32> {
+    read_u32_le_at(data, 0)
+}
+
+/// The first two bytes of an attribute payload as a little-endian u16.
+pub fn attr_u16(data: &[u8]) -> Option<u16> {
+    read_u16_le_at(data, 0)
+}
+
+// ---------------------------------------------------------------------
+// Netlink message envelope: nlmsghdr (16 bytes, little-endian fields),
+// NLMSG_ERROR / nlmsgerr, NLMSG_DONE, and a multi-message parser.
+
+/// One netlink message header.
+#[derive(Clone, Copy)]
+pub struct NlHeader {
+    /// `nlmsg_len`: header plus payload, in bytes.
+    pub length: u32,
+    /// The message type (`RTM_*` or `NLMSG_*`).
+    pub msg_type: u16,
+    /// `nlmsg_flags`.
+    pub flags: u16,
+    /// The sender's sequence number.
+    pub seq: u32,
+    /// The sender's port id (0 for the kernel).
+    pub pid: u32,
+}
+
+/// A decoded `nlmsgerr` body: a signed error (0 is an ACK, a negative
+/// errno is a failure), the original request's header, and any bytes the
+/// kernel copied after the error structure (the request payload, or ACK
+/// TLVs).
+#[derive(Clone, Drop)]
+pub struct NlError {
+    /// The raw `error` field: 0 for ACK, negative errno for failure.
+    pub error: i32,
+    /// The header of the message that failed.
+    pub header: NlHeader,
+    /// Bytes after the fixed 20-byte nlmsgerr structure.
+    pub extra: Vec<u8>,
+}
+
+/// A decoded `NLMSG_DONE` body.
+#[derive(Clone, Drop)]
+pub struct NlDone {
+    /// The dump's error word (0 on a complete dump; absent in old
+    /// kernels, which decode to 0).
+    pub error: i32,
+    /// Bytes after the four-byte error word.
+    pub extra: Vec<u8>,
+}
+
+/// What one netlink message carries.
+#[derive(Clone, Drop)]
+pub enum NlBody {
+    /// A rtnetlink (or other rtnetlink-range) message payload.
+    Data(Vec<u8>),
+    /// An `NLMSG_DONE` terminating a dump.
+    Done(NlDone),
+    /// An `NLMSG_ERROR`: an ACK or a negative-errno failure.
+    Error(NlError),
+    /// An `NLMSG_OVERRUN`.
+    Overrun,
+    /// An `NLMSG_NOOP`.
+    Noop,
+    /// A message type outside the named set, preserved verbatim.
+    Unknown(Vec<u8>),
+}
+
+/// One decoded netlink message.
+#[derive(Clone, Drop)]
+pub struct NlMessage {
+    /// The message header.
+    pub header: NlHeader,
+    /// The decoded body.
+    pub body: NlBody,
+}
+
+/// Parses one 16-byte nlmsghdr at the start of `bytes`. `None` when
+/// fewer than 16 bytes are given or the header's length is below 16.
+pub fn parse_nlmsghdr(bytes: &[u8]) -> Option<NlHeader> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let length = match read_u32_le_at(bytes, 0) {
+        Some(value) => value,
+        None => return None,
+    };
+    if length < 16 {
+        return None;
+    }
+    let msg_type = match read_u16_le_at(bytes, 4) {
+        Some(value) => value,
+        None => return None,
+    };
+    let flags = match read_u16_le_at(bytes, 6) {
+        Some(value) => value,
+        None => return None,
+    };
+    let seq = match read_u32_le_at(bytes, 8) {
+        Some(value) => value,
+        None => return None,
+    };
+    let pid = match read_u32_le_at(bytes, 12) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(NlHeader {
+        length: length,
+        msg_type: msg_type,
+        flags: flags,
+        seq: seq,
+        pid: pid,
+    })
+}
+
+/// The bytes of one netlink message: header, payload, and zero padding to
+/// a four-byte boundary. The header's length is the unpadded
+/// header-plus-payload count (`nlmsg_total`).
+pub fn build_message(msg_type: u16, flags: u16, seq: u32, pid: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let total = nlmsg_total(payload.len());
+    out = push_u32_le(out, total as u32);
+    out = push_u16_le(out, msg_type);
+    out = push_u16_le(out, flags);
+    out = push_u32_le(out, seq);
+    out = push_u32_le(out, pid);
+    for i in 0..payload.len() {
+        out.push(payload[i]);
+    }
+    let padded = align4(total);
+    if padded > total {
+        let pad = padded - total;
+        for _ in 0..pad {
+            out.push(0);
+        }
+    }
+    out
+}
+
+/// Whether a raw nlmsgerr error word says success (an ACK).
+pub fn nl_error_is_ack(error: i32) -> bool {
+    error == 0
+}
+
+/// The positive errno magnitude of an nlmsgerr error word. The kernel
+/// writes a negative errno; a non-negative word is returned unchanged.
+pub fn nl_error_errno(error: i32) -> u32 {
+    let raw = error as u32;
+    if raw >= 2147483648 {
+        (4294967295 - raw) + 1
+    } else {
+        raw
+    }
+}
+
+/// Decodes the body of an `NLMSG_ERROR` message: `int error`, then the
+/// original 16-byte nlmsghdr, then optional extra bytes.
+pub fn decode_nlmsgerr(payload: &[u8]) -> Option<NlError> {
+    if payload.len() < 20 {
+        return None;
+    }
+    let raw = match read_u32_le_at(payload, 0) {
+        Some(value) => value,
+        None => return None,
+    };
+    let error = raw as i32;
+    let header = match parse_nlmsghdr(&payload[4..20]) {
+        Some(header) => header,
+        None => return None,
+    };
+    let mut extra = Vec::new();
+    for i in 20..payload.len() {
+        extra.push(payload[i]);
+    }
+    Some(NlError {
+        error: error,
+        header: header,
+        extra: extra,
+    })
+}
+
+/// Decodes the body of an `NLMSG_DONE` message. Old kernels send an empty
+/// body; newer ones start with a signed error word.
+pub fn decode_done(payload: &[u8]) -> Option<NlDone> {
+    if payload.is_empty() {
+        return Some(NlDone {
+            error: 0,
+            extra: Vec::new(),
+        });
+    }
+    if payload.len() < 4 {
+        return None;
+    }
+    let raw = match read_u32_le_at(payload, 0) {
+        Some(value) => value,
+        None => return None,
+    };
+    let mut extra = Vec::new();
+    for i in 4..payload.len() {
+        extra.push(payload[i]);
+    }
+    Some(NlDone {
+        error: raw as i32,
+        extra: extra,
+    })
+}
+
+/// Decodes one message body by its type. Unknown types keep their bytes;
+/// malformed ERROR and DONE bodies are refused.
+pub fn decode_nl_body(msg_type: u16, payload: &[u8]) -> Option<NlBody> {
+    if msg_type == NLMSG_NOOP {
+        return Some(NlBody::Noop);
+    }
+    if msg_type == NLMSG_ERROR {
+        return match decode_nlmsgerr(payload) {
+            Some(error) => Some(NlBody::Error(error)),
+            None => None,
+        };
+    }
+    if msg_type == NLMSG_DONE {
+        return match decode_done(payload) {
+            Some(done) => Some(NlBody::Done(done)),
+            None => None,
+        };
+    }
+    if msg_type == NLMSG_OVERRUN {
+        return Some(NlBody::Overrun);
+    }
+    let mut data = Vec::new();
+    for i in 0..payload.len() {
+        data.push(payload[i]);
+    }
+    if msg_type >= RTM_BASE {
+        Some(NlBody::Data(data))
+    } else {
+        Some(NlBody::Unknown(data))
+    }
+}
+
+/// Decodes a sequence of netlink messages as one datagram or buffer holds
+/// them: each header's length must stay inside the buffer and each next
+/// message starts on the four-byte boundary after the previous one. A
+/// truncated header, a length below 16 or past the end, or a trailing
+/// fragment is `None`.
+pub fn parse_netlink_messages(bytes: &[u8]) -> Option<Vec<NlMessage>> {
+    let mut messages = Vec::new();
+    let mut at: usize = 0;
+    for _ in 0..(bytes.len() + 1) {
+        if at >= bytes.len() {
+            return Some(messages);
+        }
+        if bytes.len() - at < 16 {
+            return None;
+        }
+        let header = match parse_nlmsghdr(&bytes[at..]) {
+            Some(header) => header,
+            None => return None,
+        };
+        let length = header.length as usize;
+        if length < 16 || length > bytes.len() - at {
+            return None;
+        }
+        let mut payload = Vec::new();
+        for i in (at + 16)..(at + length) {
+            payload.push(bytes[i]);
+        }
+        let body = match decode_nl_body(header.msg_type, &payload) {
+            Some(body) => body,
+            None => return None,
+        };
+        messages.push(NlMessage {
+            header: header,
+            body: body,
+        });
+        let step = align4(length);
+        if step > bytes.len() - at {
+            if length == bytes.len() - at {
+                at = bytes.len();
+            } else {
+                return None;
+            }
+        } else {
+            at = at + step;
+        }
+    }
+    if at >= bytes.len() {
+        Some(messages)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------
+// Link messages: ifinfomsg (16 bytes) plus IFLA_* attributes.
+
+/// Fields of `struct ifinfomsg`.
+#[derive(Clone, Copy)]
+pub struct IfInfo {
+    /// Address family (`AF_UNSPEC` for link messages).
+    pub family: u8,
+    /// The device type (`ARPHRD_*`; zero when unknown).
+    pub link_type: u16,
+    /// The interface index.
+    pub index: u32,
+    /// Current interface flags.
+    pub flags: u32,
+    /// The mask of flags the sender wants to change.
+    pub change: u32,
+}
+
+/// The sixteen bytes of an ifinfomsg.
+pub fn ifinfomsg_bytes(family: u8, link_type: u16, index: u32, flags: u32, change: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(family);
+    out.push(0);
+    out = push_u16_le(out, link_type);
+    out = push_u32_le(out, index);
+    out = push_u32_le(out, flags);
+    out = push_u32_le(out, change);
+    out
+}
+
+/// Parses the first sixteen bytes as an ifinfomsg.
+pub fn parse_ifinfomsg(bytes: &[u8]) -> Option<IfInfo> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let family = bytes[0];
+    let link_type = match read_u16_le_at(bytes, 2) {
+        Some(value) => value,
+        None => return None,
+    };
+    let index = match read_u32_le_at(bytes, 4) {
+        Some(value) => value,
+        None => return None,
+    };
+    let flags = match read_u32_le_at(bytes, 8) {
+        Some(value) => value,
+        None => return None,
+    };
+    let change = match read_u32_le_at(bytes, 12) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(IfInfo {
+        family: family,
+        link_type: link_type,
+        index: index,
+        flags: flags,
+        change: change,
+    })
+}
+
+/// One link-change request (RTM_SETLINK). Empty vectors and `None`
+/// fields are attributes not sent; `arp` and `up` carry the desired
+/// flag value, and setting them marks the flag in `ifi_change`.
+#[derive(Clone, Drop)]
+pub struct LinkSet {
+    /// The target interface index.
+    pub index: u32,
+    /// `IFLA_IFNAME` when non-empty.
+    pub name: Vec<u8>,
+    /// `IFLA_MTU` when present.
+    pub mtu: Option<u32>,
+    /// `IFLA_ADDRESS` when non-empty (a six-byte MAC).
+    pub mac: Vec<u8>,
+    /// Whether to set IFF_NOARP: `Some(true)` enables ARP (clears
+    /// IFF_NOARP), `Some(false)` disables it.
+    pub arp: Option<bool>,
+    /// Whether to bring the link up (`Some(true)`) or down (`Some(false)`).
+    pub up: Option<bool>,
+    /// `IFLA_LINKINFO` kind when non-empty (e.g. `veth`).
+    pub kind: Vec<u8>,
+}
+
+/// One decoded link message's fixed header and parsed attributes.
+#[derive(Clone, Drop)]
+pub struct LinkInfo {
+    /// Address family.
+    pub family: u8,
+    /// The device type.
+    pub link_type: u16,
+    /// The interface index.
+    pub index: u32,
+    /// Interface flags.
+    pub flags: u32,
+    /// The change mask.
+    pub change: u32,
+    /// Every attribute, in wire order, unknown ones included.
+    pub attrs: Vec<NlAttr>,
+    /// The first `IFLA_IFNAME` without its NUL, or empty.
+    pub name: Vec<u8>,
+    /// The first `IFLA_MTU`, or `None`.
+    pub mtu: Option<u32>,
+    /// The first `IFLA_ADDRESS`, or empty.
+    pub mac: Vec<u8>,
+    /// The `IFLA_INFO_KIND` inside `IFLA_LINKINFO`, or empty.
+    pub kind: Vec<u8>,
+    /// The veth peer's `IFLA_IFNAME`, or empty.
+    pub peer_name: Vec<u8>,
+}
+
+/// RTM_GETLINK for one interface by index.
+pub fn link_get(index: u32, seq: u32, pid: u32) -> Vec<u8> {
+    let payload = ifinfomsg_bytes(AF_UNSPEC, 0, index, 0, 0);
+    build_message(RTM_GETLINK, FLAGS_REQUEST_ACK, seq, pid, &payload)
+}
+
+/// RTM_GETLINK for one interface by name.
+pub fn link_get_by_name(name: &[u8], seq: u32, pid: u32) -> Vec<u8> {
+    let mut payload = ifinfomsg_bytes(AF_UNSPEC, 0, 0, 0, 0);
+    payload = put_attr_cstr(payload, IFLA_IFNAME, name);
+    build_message(RTM_GETLINK, FLAGS_REQUEST_ACK, seq, pid, &payload)
+}
+
+/// RTM_GETLINK with NLM_F_DUMP: all links.
+pub fn link_dump(seq: u32, pid: u32) -> Vec<u8> {
+    let payload = ifinfomsg_bytes(AF_UNSPEC, 0, 0, 0, 0);
+    build_message(RTM_GETLINK, FLAGS_DUMP, seq, pid, &payload)
+}
+
+/// RTM_GETLINK with NLM_F_DUMP and an IFLA_IFNAME filter.
+pub fn link_dump_by_name(name: &[u8], seq: u32, pid: u32) -> Vec<u8> {
+    let mut payload = ifinfomsg_bytes(AF_UNSPEC, 0, 0, 0, 0);
+    payload = put_attr_cstr(payload, IFLA_IFNAME, name);
+    build_message(RTM_GETLINK, FLAGS_DUMP, seq, pid, &payload)
+}
+
+/// Builds one RTM_SETLINK message from a `LinkSet`.
+pub fn link_set_message(spec: &LinkSet, seq: u32, pid: u32) -> Vec<u8> {
+    let mut flags: u32 = 0;
+    let mut change: u32 = 0;
+    match spec.up {
+        Some(up) => {
+            change = change | IFF_UP;
+            if up {
+                flags = flags | IFF_UP;
+            }
+        }
+        None => {}
+    }
+    match spec.arp {
+        Some(arp) => {
+            change = change | IFF_NOARP;
+            if !arp {
+                flags = flags | IFF_NOARP;
+            }
+        }
+        None => {}
+    }
+    let mut payload = ifinfomsg_bytes(AF_UNSPEC, 0, spec.index, flags, change);
+    if !spec.name.is_empty() {
+        payload = put_attr_cstr(payload, IFLA_IFNAME, &spec.name);
+    }
+    match spec.mtu {
+        Some(mtu) => {
+            payload = put_attr_u32(payload, IFLA_MTU, mtu);
+        }
+        None => {}
+    }
+    if !spec.mac.is_empty() {
+        payload = put_attr_data(payload, IFLA_ADDRESS, &spec.mac);
+    }
+    if !spec.kind.is_empty() {
+        let mut info = Vec::new();
+        info = put_attr_cstr(info, IFLA_INFO_KIND, &spec.kind);
+        payload = put_attr_nested(payload, IFLA_LINKINFO, &info);
+    }
+    build_message(RTM_SETLINK, FLAGS_REQUEST_ACK, seq, pid, &payload)
+}
+
+/// RTM_SETLINK changing only the interface name.
+pub fn link_set_name(index: u32, name: &[u8], seq: u32, pid: u32) -> Vec<u8> {
+    link_set_message(
+        &LinkSet {
+            index: index,
+            name: bytes_of(name),
+            mtu: None,
+            mac: Vec::new(),
+            arp: None,
+            up: None,
+            kind: Vec::new(),
+        },
+        seq,
+        pid,
+    )
+}
+
+/// RTM_SETLINK changing only the MTU.
+pub fn link_set_mtu(index: u32, mtu: u32, seq: u32, pid: u32) -> Vec<u8> {
+    link_set_message(
+        &LinkSet {
+            index: index,
+            name: Vec::new(),
+            mtu: Some(mtu),
+            mac: Vec::new(),
+            arp: None,
+            up: None,
+            kind: Vec::new(),
+        },
+        seq,
+        pid,
+    )
+}
+
+/// RTM_SETLINK changing only the MAC address.
+pub fn link_set_mac(index: u32, mac: &[u8], seq: u32, pid: u32) -> Vec<u8> {
+    link_set_message(
+        &LinkSet {
+            index: index,
+            name: Vec::new(),
+            mtu: None,
+            mac: bytes_of(mac),
+            arp: None,
+            up: None,
+            kind: Vec::new(),
+        },
+        seq,
+        pid,
+    )
+}
+
+/// RTM_SETLINK changing only the ARP flag.
+pub fn link_set_arp(index: u32, arp: bool, seq: u32, pid: u32) -> Vec<u8> {
+    link_set_message(
+        &LinkSet {
+            index: index,
+            name: Vec::new(),
+            mtu: None,
+            mac: Vec::new(),
+            arp: Some(arp),
+            up: None,
+            kind: Vec::new(),
+        },
+        seq,
+        pid,
+    )
+}
+
+/// RTM_SETLINK bringing a link up or down.
+pub fn link_enable(index: u32, up: bool, seq: u32, pid: u32) -> Vec<u8> {
+    link_set_message(
+        &LinkSet {
+            index: index,
+            name: Vec::new(),
+            mtu: None,
+            mac: Vec::new(),
+            arp: None,
+            up: Some(up),
+            kind: Vec::new(),
+        },
+        seq,
+        pid,
+    )
+}
+
+/// RTM_NEWLINK creating a veth pair: IFLA_IFNAME, then IFLA_LINKINFO with
+/// kind `veth` and a VETH_INFO_PEER containing the peer's ifinfomsg and
+/// IFLA_IFNAME.
+pub fn link_create_veth(name: &[u8], peer: &[u8], seq: u32, pid: u32) -> Vec<u8> {
+    let mut payload = ifinfomsg_bytes(AF_UNSPEC, 0, 0, 0, 4294967295);
+    payload = put_attr_cstr(payload, IFLA_IFNAME, name);
+    let mut peer_payload = ifinfomsg_bytes(AF_UNSPEC, 0, 0, 0, 4294967295);
+    peer_payload = put_attr_cstr(peer_payload, IFLA_IFNAME, peer);
+    let mut veth_data = Vec::new();
+    veth_data = put_attr_nested(veth_data, VETH_INFO_PEER, &peer_payload);
+    let mut info = Vec::new();
+    info = put_attr_cstr(info, IFLA_INFO_KIND, b"veth");
+    info = put_attr_nested(info, IFLA_INFO_DATA, &veth_data);
+    payload = put_attr_nested(payload, IFLA_LINKINFO, &info);
+    build_message(RTM_NEWLINK, FLAGS_CREATE, seq, pid, &payload)
+}
+
+/// Decodes the payload of IFLA_LINKINFO into its kind and (for veth) the
+/// peer link name. Malformed nested attributes are refused.
+pub fn decode_link_info(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let attrs = match parse_attrs(data) {
+        Some(attrs) => attrs,
+        None => return None,
+    };
+    let kind = match attr_bytes(&attrs, IFLA_INFO_KIND) {
+        Some(bytes) => attr_text(&bytes),
+        None => Vec::new(),
+    };
+    let mut peer_name = Vec::new();
+    if bytes_eq(&kind, b"veth") {
+        let data_bytes = match attr_bytes(&attrs, IFLA_INFO_DATA) {
+            Some(bytes) => bytes,
+            None => Vec::new(),
+        };
+        if !data_bytes.is_empty() {
+            let inner = match parse_attrs(&data_bytes) {
+                Some(inner) => inner,
+                None => return None,
+            };
+            match attr_bytes(&inner, VETH_INFO_PEER) {
+                Some(peer_bytes) => {
+                    if peer_bytes.len() < 16 {
+                        return None;
+                    }
+                    match parse_ifinfomsg(&peer_bytes) {
+                        Some(_) => {}
+                        None => return None,
+                    }
+                    let peer_attrs = match parse_attrs(&peer_bytes[16..]) {
+                        Some(attrs) => attrs,
+                        None => return None,
+                    };
+                    match attr_bytes(&peer_attrs, IFLA_IFNAME) {
+                        Some(name_bytes) => {
+                            peer_name = attr_text(&name_bytes);
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    Some((kind, peer_name))
+}
+
+/// Decodes a link message payload (ifinfomsg then attributes).
+pub fn decode_link(payload: &[u8]) -> Option<LinkInfo> {
+    if payload.len() < 16 {
+        return None;
+    }
+    let header = match parse_ifinfomsg(payload) {
+        Some(header) => header,
+        None => return None,
+    };
+    let attrs = match parse_attrs(&payload[16..]) {
+        Some(attrs) => attrs,
+        None => return None,
+    };
+    let mut name = Vec::new();
+    let mut mtu: Option<u32> = None;
+    let mut mac = Vec::new();
+    let mut kind = Vec::new();
+    let mut peer_name = Vec::new();
+    let mut have_name = false;
+    let mut have_mtu = false;
+    let mut have_mac = false;
+    let mut have_kind = false;
+    for i in 0..attrs.len() {
+        let attr = &attrs[i];
+        if attr.kind == IFLA_IFNAME && !have_name {
+            name = attr_text(&attr.data);
+            have_name = true;
+        } else if attr.kind == IFLA_MTU && !have_mtu {
+            match attr_u32(&attr.data) {
+                Some(value) => {
+                    mtu = Some(value);
+                    have_mtu = true;
+                }
+                None => {}
+            }
+        } else if attr.kind == IFLA_ADDRESS && !have_mac {
+            for j in 0..attr.data.len() {
+                mac.push(attr.data[j]);
+            }
+            have_mac = true;
+        } else if attr.kind == IFLA_LINKINFO && !have_kind {
+            match decode_link_info(&attr.data) {
+                Some((decoded_kind, decoded_peer)) => {
+                    kind = decoded_kind;
+                    peer_name = decoded_peer;
+                    have_kind = true;
+                }
+                None => return None,
+            }
+        }
+    }
+    Some(LinkInfo {
+        family: header.family,
+        link_type: header.link_type,
+        index: header.index,
+        flags: header.flags,
+        change: header.change,
+        attrs: attrs,
+        name: name,
+        mtu: mtu,
+        mac: mac,
+        kind: kind,
+        peer_name: peer_name,
+    })
+}
+
+/// Whether a link's flags say it is up.
+pub fn link_is_up(info: &LinkInfo) -> bool {
+    (info.flags & IFF_UP) != 0
+}
+
+/// Whether a link's flags say ARP is disabled.
+pub fn link_noarp(info: &LinkInfo) -> bool {
+    (info.flags & IFF_NOARP) != 0
+}
+
+// ---------------------------------------------------------------------
+// Address messages: ifaddrmsg (8 bytes) plus IFA_* attributes.
+
+/// Fields of `struct ifaddrmsg`.
+#[derive(Clone, Copy)]
+pub struct IfAddr {
+    /// Address family.
+    pub family: u8,
+    /// Prefix length in bits.
+    pub prefix_len: u8,
+    /// Legacy flags byte.
+    pub flags: u8,
+    /// Address scope.
+    pub scope: u8,
+    /// Interface index.
+    pub index: u32,
+}
+
+/// The eight bytes of an ifaddrmsg.
+pub fn ifaddrmsg_bytes(family: u8, prefix_len: u8, flags: u8, scope: u8, index: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(family);
+    out.push(prefix_len);
+    out.push(flags);
+    out.push(scope);
+    out = push_u32_le(out, index);
+    out
+}
+
+/// Parses the first eight bytes as an ifaddrmsg.
+pub fn parse_ifaddrmsg(bytes: &[u8]) -> Option<IfAddr> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let index = match read_u32_le_at(bytes, 4) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(IfAddr {
+        family: bytes[0],
+        prefix_len: bytes[1],
+        flags: bytes[2],
+        scope: bytes[3],
+        index: index,
+    })
+}
+
+/// One address-add or address-replace request.
+#[derive(Clone, Drop)]
+pub struct AddressSpec {
+    /// The interface index.
+    pub index: u32,
+    /// The address bytes: four for IPv4, sixteen for IPv6.
+    pub address: Vec<u8>,
+    /// The prefix length in bits.
+    pub prefix_len: u8,
+    /// The address flags (`IFA_F_*`); bits above 255 ride in IFA_FLAGS.
+    pub flags: u32,
+    /// The scope (`RT_SCOPE_*`).
+    pub scope: u8,
+    /// Broadcast address, when non-empty (same length as `address`).
+    pub broadcast: Vec<u8>,
+    /// Interface label, when non-empty (`IFA_LABEL`).
+    pub label: Vec<u8>,
+    /// Local address, when non-empty; otherwise the same bytes as
+    /// `address` (rtnetlink's `address().add` sets both IFA_ADDRESS and
+    /// IFA_LOCAL).
+    pub local: Vec<u8>,
+}
+
+/// One decoded address message's fixed header and attributes.
+#[derive(Clone, Drop)]
+pub struct AddressInfo {
+    /// Address family.
+    pub family: u8,
+    /// Prefix length in bits.
+    pub prefix_len: u8,
+    /// The legacy flags byte from the header.
+    pub header_flags: u8,
+    /// The effective flags, from IFA_FLAGS when present, else the header.
+    pub flags: u32,
+    /// Address scope.
+    pub scope: u8,
+    /// Interface index.
+    pub index: u32,
+    /// Every attribute, in wire order.
+    pub attrs: Vec<NlAttr>,
+    /// The first IFA_ADDRESS, or empty.
+    pub address: Vec<u8>,
+    /// The first IFA_LOCAL, or empty.
+    pub local: Vec<u8>,
+    /// The first IFA_BROADCAST, or empty.
+    pub broadcast: Vec<u8>,
+    /// The first IFA_LABEL without its NUL, or empty.
+    pub label: Vec<u8>,
+}
+
+/// The address family for an address of this byte length, if it is one of
+/// the two netlink carries.
+pub fn family_for_address_len(len: usize) -> Option<u8> {
+    if len == 4 {
+        Some(AF_INET)
+    } else if len == 16 {
+        Some(AF_INET6)
+    } else {
+        None
+    }
+}
+
+/// Builds one RTM_NEWADDR message (add with NLM_F_EXCL, or replace with
+/// NLM_F_REPLACE). `None` when the address is neither four nor sixteen
+/// bytes, the prefix length is out of range, or a companion address has
+/// the wrong family's length.
+pub fn address_message(
+    spec: &AddressSpec,
+    replace: bool,
+    seq: u32,
+    pid: u32,
+) -> Option<Vec<u8>> {
+    let family = match family_for_address_len(spec.address.len()) {
+        Some(family) => family,
+        None => return None,
+    };
+    let max_prefix: u8 = if family == AF_INET { 32 } else { 128 };
+    if spec.prefix_len > max_prefix {
+        return None;
+    }
+    let want_len: usize = if family == AF_INET { 4 } else { 16 };
+    if !spec.local.is_empty() && spec.local.len() != want_len {
+        return None;
+    }
+    if !spec.broadcast.is_empty() && spec.broadcast.len() != want_len {
+        return None;
+    }
+    let mut payload = ifaddrmsg_bytes(
+        family,
+        spec.prefix_len,
+        (spec.flags % 256) as u8,
+        spec.scope,
+        spec.index,
+    );
+    payload = put_attr_data(payload, IFA_ADDRESS, &spec.address);
+    if spec.local.is_empty() {
+        payload = put_attr_data(payload, IFA_LOCAL, &spec.address);
+    } else {
+        payload = put_attr_data(payload, IFA_LOCAL, &spec.local);
+    }
+    if !spec.broadcast.is_empty() {
+        payload = put_attr_data(payload, IFA_BROADCAST, &spec.broadcast);
+    }
+    if !spec.label.is_empty() {
+        payload = put_attr_cstr(payload, IFA_LABEL, &spec.label);
+    }
+    if spec.flags > 255 {
+        payload = put_attr_u32(payload, IFA_FLAGS, spec.flags);
+    }
+    let flags = if replace { FLAGS_REPLACE } else { FLAGS_CREATE };
+    Some(build_message(RTM_NEWADDR, flags, seq, pid, &payload))
+}
+
+/// An address add (create, exclusive).
+pub fn address_add(spec: &AddressSpec, seq: u32, pid: u32) -> Option<Vec<u8>> {
+    address_message(spec, false, seq, pid)
+}
+
+/// An address replace (create, replace) — what the Rust agent's
+/// `address().add(...).replace()` sends.
+pub fn address_replace(spec: &AddressSpec, seq: u32, pid: u32) -> Option<Vec<u8>> {
+    address_message(spec, true, seq, pid)
+}
+
+/// RTM_GETADDR with NLM_F_DUMP, optionally filtered by family and
+/// interface index (zero means unfiltered, matching an unspecified field).
+pub fn address_dump(family: u8, index: u32, seq: u32, pid: u32) -> Vec<u8> {
+    let payload = ifaddrmsg_bytes(family, 0, 0, 0, index);
+    build_message(RTM_GETADDR, FLAGS_DUMP, seq, pid, &payload)
+}
+
+/// Decodes an address message payload (ifaddrmsg then attributes).
+pub fn decode_address(payload: &[u8]) -> Option<AddressInfo> {
+    if payload.len() < 8 {
+        return None;
+    }
+    let header = match parse_ifaddrmsg(payload) {
+        Some(header) => header,
+        None => return None,
+    };
+    let attrs = match parse_attrs(&payload[8..]) {
+        Some(attrs) => attrs,
+        None => return None,
+    };
+    let mut address = Vec::new();
+    let mut local = Vec::new();
+    let mut broadcast = Vec::new();
+    let mut label = Vec::new();
+    let mut flags = header.flags as u32;
+    let mut have_address = false;
+    let mut have_local = false;
+    let mut have_broadcast = false;
+    let mut have_label = false;
+    for i in 0..attrs.len() {
+        let attr = &attrs[i];
+        if attr.kind == IFA_ADDRESS && !have_address {
+            for j in 0..attr.data.len() {
+                address.push(attr.data[j]);
+            }
+            have_address = true;
+        } else if attr.kind == IFA_LOCAL && !have_local {
+            for j in 0..attr.data.len() {
+                local.push(attr.data[j]);
+            }
+            have_local = true;
+        } else if attr.kind == IFA_BROADCAST && !have_broadcast {
+            for j in 0..attr.data.len() {
+                broadcast.push(attr.data[j]);
+            }
+            have_broadcast = true;
+        } else if attr.kind == IFA_LABEL && !have_label {
+            label = attr_text(&attr.data);
+            have_label = true;
+        } else if attr.kind == IFA_FLAGS {
+            match attr_u32(&attr.data) {
+                Some(value) => flags = value,
+                None => return None,
+            }
+        }
+    }
+    Some(AddressInfo {
+        family: header.family,
+        prefix_len: header.prefix_len,
+        header_flags: header.flags,
+        flags: flags,
+        scope: header.scope,
+        index: header.index,
+        attrs: attrs,
+        address: address,
+        local: local,
+        broadcast: broadcast,
+        label: label,
+    })
+}
+
+/// The text of an address message, preferring IFA_ADDRESS and falling
+/// back to IFA_LOCAL as the Rust agent's `Address::try_from` does.
+pub fn address_text(info: &AddressInfo) -> Option<Vec<u8>> {
+    if !info.address.is_empty() {
+        format_address(&info.address)
+    } else {
+        format_address(&info.local)
+    }
+}
+
+// ---------------------------------------------------------------------
+// Route messages: rtmsg (12 bytes) plus RTA_* attributes, including
+// nested metrics and multipath nexthops.
+
+/// Fields of `struct rtmsg`.
+#[derive(Clone, Copy)]
+pub struct RtMsg {
+    /// Address family.
+    pub family: u8,
+    /// Destination prefix length in bits.
+    pub dest_len: u8,
+    /// Source prefix length in bits.
+    pub src_len: u8,
+    /// TOS selector.
+    pub tos: u8,
+    /// Route table (low byte; RTA_TABLE carries larger ids).
+    pub table: u8,
+    /// Route protocol (`RTPROT_*`).
+    pub protocol: u8,
+    /// Route scope (`RT_SCOPE_*`).
+    pub scope: u8,
+    /// Route type (`RTN_*`).
+    pub route_type: u8,
+    /// Route flags (`RTM_F_*`).
+    pub flags: u32,
+}
+
+/// The twelve bytes of an rtmsg.
+pub fn rtmsg_bytes(
+    family: u8,
+    dest_len: u8,
+    src_len: u8,
+    tos: u8,
+    table: u8,
+    protocol: u8,
+    scope: u8,
+    route_type: u8,
+    flags: u32,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(family);
+    out.push(dest_len);
+    out.push(src_len);
+    out.push(tos);
+    out.push(table);
+    out.push(protocol);
+    out.push(scope);
+    out.push(route_type);
+    out = push_u32_le(out, flags);
+    out
+}
+
+/// Parses the first twelve bytes as an rtmsg.
+pub fn parse_rtmsg(bytes: &[u8]) -> Option<RtMsg> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let flags = match read_u32_le_at(bytes, 8) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(RtMsg {
+        family: bytes[0],
+        dest_len: bytes[1],
+        src_len: bytes[2],
+        tos: bytes[3],
+        table: bytes[4],
+        protocol: bytes[5],
+        scope: bytes[6],
+        route_type: bytes[7],
+        flags: flags,
+    })
+}
+
+/// One multipath next hop (a `struct rtnexthop` plus its nested route
+/// attributes).
+#[derive(Clone, Drop)]
+pub struct MultipathNextHop {
+    /// Output interface index.
+    pub ifindex: u32,
+    /// `RTNH_F_*` flags.
+    pub flags: u8,
+    /// Hop count.
+    pub hops: u8,
+    /// Gateway address, when non-empty.
+    pub gateway: Vec<u8>,
+}
+
+/// One route-add or route-replace request.
+#[derive(Clone, Drop)]
+pub struct RouteSpec {
+    /// Address family (`AF_UNSPEC` infers from addresses, defaulting to
+    /// IPv4 as `netlink.rs`'s route branch does).
+    pub family: u8,
+    /// Destination address bytes, or empty for the default route.
+    pub dest: Vec<u8>,
+    /// Destination prefix length.
+    pub dest_len: u8,
+    /// Source address bytes (RTA_SRC when `source_len` > 0, else
+    /// RTA_PREFSRC, matching `update_routes`).
+    pub source: Vec<u8>,
+    /// Source prefix length; zero means an RTA_PREFSRC.
+    pub source_len: u8,
+    /// Gateway address bytes, or empty.
+    pub gateway: Vec<u8>,
+    /// Output interface index (zero omits RTA_OIF).
+    pub oif: u32,
+    /// Route table id (RT_TABLE_MAIN is 254; >255 uses RTA_TABLE).
+    pub table: u32,
+    /// Route scope (`RT_SCOPE_*`).
+    pub scope: u8,
+    /// Route protocol (`RTPROT_*`).
+    pub protocol: u8,
+    /// Route type (`RTN_*`).
+    pub route_type: u8,
+    /// Route flags (`RTM_F_*`).
+    pub flags: u32,
+    /// Route metric MTU (zero omits RTA_METRICS).
+    pub mtu: u32,
+    /// Multipath next hops; non-empty adds RTA_MULTIPATH.
+    pub multipath: Vec<MultipathNextHop>,
+}
+
+/// A route spec with the defaults `update_routes` uses: table main,
+/// protocol boot, type unicast, no metrics, no multipath.
+pub fn route_spec_basic(
+    family: u8,
+    dest: &[u8],
+    dest_len: u8,
+    gateway: &[u8],
+    oif: u32,
+    scope: u8,
+    flags: u32,
+) -> RouteSpec {
+    RouteSpec {
+        family: family,
+        dest: bytes_of(dest),
+        dest_len: dest_len,
+        source: Vec::new(),
+        source_len: 0,
+        gateway: bytes_of(gateway),
+        oif: oif,
+        table: RT_TABLE_MAIN as u32,
+        scope: scope,
+        protocol: RTPROT_BOOT,
+        route_type: RTN_UNICAST,
+        flags: flags,
+        mtu: 0,
+        multipath: Vec::new(),
+    }
+}
+
+/// Encodes one multipath nexthop block: rtnexthop (8 bytes: length, flags,
+/// hops, ifindex), nested gateway attribute, padded to four bytes.
+pub fn put_multipath_hop(out: Vec<u8>, hop: &MultipathNextHop, family: u8) -> Option<Vec<u8>> {
+    let want_len: usize = if family == AF_INET { 4 } else { 16 };
+    if !hop.gateway.is_empty() && hop.gateway.len() != want_len {
+        return None;
+    }
+    let mut attrs = Vec::new();
+    if !hop.gateway.is_empty() {
+        attrs = put_attr_data(attrs, RTA_GATEWAY, &hop.gateway);
+    }
+    let hop_len = 8 + attrs.len();
+    let mut out = out;
+    out = push_u16_le(out, hop_len as u16);
+    out.push(hop.flags);
+    out.push(hop.hops);
+    out = push_u32_le(out, hop.ifindex);
+    for i in 0..attrs.len() {
+        out.push(attrs[i]);
+    }
+    let padded = align4(hop_len);
+    if padded > hop_len {
+        let pad = padded - hop_len;
+        for _ in 0..pad {
+            out.push(0);
+        }
+    }
+    Some(out)
+}
+
+/// Builds one RTM_NEWROUTE message (add with NLM_F_EXCL, or replace with
+/// NLM_F_REPLACE). `None` on an address length, prefix length or family
+/// the route cannot carry.
+pub fn route_message(spec: &RouteSpec, replace: bool, seq: u32, pid: u32) -> Option<Vec<u8>> {
+    if spec.family != AF_UNSPEC && spec.family != AF_INET && spec.family != AF_INET6 {
+        return None;
+    }
+    let mut family = spec.family;
+    if family == AF_UNSPEC {
+        if spec.dest.len() == 16 || spec.gateway.len() == 16 || spec.source.len() == 16 {
+            family = AF_INET6;
+        } else {
+            family = AF_INET;
+        }
+    }
+    let want_len: usize = if family == AF_INET { 4 } else { 16 };
+    let max_prefix: u8 = if family == AF_INET { 32 } else { 128 };
+    if !spec.dest.is_empty() && spec.dest.len() != want_len {
+        return None;
+    }
+    if !spec.source.is_empty() && spec.source.len() != want_len {
+        return None;
+    }
+    if !spec.gateway.is_empty() && spec.gateway.len() != want_len {
+        return None;
+    }
+    if spec.dest_len > max_prefix || spec.source_len > max_prefix {
+        return None;
+    }
+    if spec.dest.is_empty() && spec.dest_len != 0 {
+        return None;
+    }
+    if spec.source.is_empty() && spec.source_len != 0 {
+        return None;
+    }
+    let header_table: u8 = if spec.table <= 255 {
+        (spec.table % 256) as u8
+    } else {
+        0
+    };
+    let header_src_len: u8 = if !spec.source.is_empty() && spec.source_len > 0 {
+        spec.source_len
+    } else {
+        0
+    };
+    let mut payload = rtmsg_bytes(
+        family,
+        spec.dest_len,
+        header_src_len,
+        0,
+        header_table,
+        spec.protocol,
+        spec.scope,
+        spec.route_type,
+        spec.flags,
+    );
+    if !spec.dest.is_empty() {
+        payload = put_attr_data(payload, RTA_DST, &spec.dest);
+    }
+    if !spec.source.is_empty() {
+        if spec.source_len > 0 {
+            payload = put_attr_data(payload, RTA_SRC, &spec.source);
+        } else {
+            payload = put_attr_data(payload, RTA_PREFSRC, &spec.source);
+        }
+    }
+    if !spec.gateway.is_empty() {
+        payload = put_attr_data(payload, RTA_GATEWAY, &spec.gateway);
+    }
+    if spec.oif != 0 {
+        payload = put_attr_u32(payload, RTA_OIF, spec.oif);
+    }
+    if spec.table > 255 {
+        payload = put_attr_u32(payload, RTA_TABLE, spec.table);
+    }
+    if spec.mtu != 0 {
+        let mut metrics = Vec::new();
+        metrics = put_attr_u32(metrics, RTAX_MTU, spec.mtu);
+        payload = put_attr_nested(payload, RTA_METRICS, &metrics);
+    }
+    if !spec.multipath.is_empty() {
+        let mut mp = Vec::new();
+        for i in 0..spec.multipath.len() {
+            mp = match put_multipath_hop(mp, &spec.multipath[i], family) {
+                Some(next) => next,
+                None => return None,
+            };
+        }
+        payload = put_attr_nested(payload, RTA_MULTIPATH, &mp);
+    }
+    let flags = if replace { FLAGS_REPLACE } else { FLAGS_CREATE };
+    Some(build_message(RTM_NEWROUTE, flags, seq, pid, &payload))
+}
+
+/// A route add (create, exclusive).
+pub fn route_add(spec: &RouteSpec, seq: u32, pid: u32) -> Option<Vec<u8>> {
+    route_message(spec, false, seq, pid)
+}
+
+/// A route replace (create, replace) — what `update_routes` sends.
+pub fn route_replace(spec: &RouteSpec, seq: u32, pid: u32) -> Option<Vec<u8>> {
+    route_message(spec, true, seq, pid)
+}
+
+/// RTM_GETROUTE with NLM_F_DUMP for one address family.
+pub fn route_dump(family: u8, seq: u32, pid: u32) -> Vec<u8> {
+    let payload = rtmsg_bytes(family, 0, 0, 0, 0, 0, 0, 0, 0);
+    build_message(RTM_GETROUTE, FLAGS_DUMP, seq, pid, &payload)
+}
+
+/// One decoded route message's fixed header and parsed attributes.
+#[derive(Clone, Drop)]
+pub struct RouteInfo {
+    /// Address family.
+    pub family: u8,
+    /// Destination prefix length.
+    pub dest_len: u8,
+    /// Source prefix length.
+    pub src_len: u8,
+    /// TOS selector.
+    pub tos: u8,
+    /// The table byte in the header.
+    pub table: u8,
+    /// Route protocol.
+    pub protocol: u8,
+    /// Route scope.
+    pub scope: u8,
+    /// Route type.
+    pub route_type: u8,
+    /// Route flags.
+    pub flags: u32,
+    /// Every attribute, in wire order.
+    pub attrs: Vec<NlAttr>,
+    /// The first RTA_DST, or empty.
+    pub dest: Vec<u8>,
+    /// The first RTA_SRC, or empty.
+    pub src: Vec<u8>,
+    /// The first RTA_GATEWAY, or empty.
+    pub gateway: Vec<u8>,
+    /// The first RTA_PREFSRC, or empty.
+    pub prefsrc: Vec<u8>,
+    /// RTA_OIF value, or zero when absent.
+    pub oif: u32,
+    /// RTA_TABLE value when present.
+    pub table_id: Option<u32>,
+    /// RTA_PRIORITY value when present.
+    pub priority: Option<u32>,
+    /// RTA_METRICS/RTAX_MTU value when present.
+    pub mtu: Option<u32>,
+    /// Parsed RTA_MULTIPATH nexthops.
+    pub multipath: Vec<MultipathNextHop>,
+}
+
+/// Decodes an RTA_MULTIPATH attribute payload of rtnexthop records.
+pub fn parse_multipath(bytes: &[u8]) -> Option<Vec<MultipathNextHop>> {
+    let mut hops = Vec::new();
+    let mut at: usize = 0;
+    for _ in 0..(bytes.len() + 1) {
+        if at >= bytes.len() {
+            return Some(hops);
+        }
+        if bytes.len() - at < 8 {
+            return None;
+        }
+        let rtnh_len = match read_u16_le_at(bytes, at) {
+            Some(value) => value as usize,
+            None => return None,
+        };
+        if rtnh_len < 8 || rtnh_len > bytes.len() - at {
+            return None;
+        }
+        let flags = bytes[at + 2];
+        let hop_count = bytes[at + 3];
+        let ifindex = match read_u32_le_at(bytes, at + 4) {
+            Some(value) => value,
+            None => return None,
+        };
+        let nested_start = at + 8;
+        let nested_end = at + rtnh_len;
+        if nested_start > nested_end || nested_end > bytes.len() {
+            return None;
+        }
+        let mut nested_bytes = Vec::new();
+        for j in nested_start..nested_end {
+            nested_bytes.push(bytes[j]);
+        }
+        let nested = match parse_attrs(&nested_bytes) {
+            Some(attrs) => attrs,
+            None => return None,
+        };
+        let mut gateway = Vec::new();
+        match attr_bytes(&nested, RTA_GATEWAY) {
+            Some(bytes) => {
+                for j in 0..bytes.len() {
+                    gateway.push(bytes[j]);
+                }
+            }
+            None => {}
+        }
+        hops.push(MultipathNextHop {
+            ifindex: ifindex,
+            flags: flags,
+            hops: hop_count,
+            gateway: gateway,
+        });
+        let step = align4(rtnh_len);
+        if step > bytes.len() - at {
+            if rtnh_len == bytes.len() - at {
+                at = bytes.len();
+            } else {
+                return None;
+            }
+        } else {
+            at = at + step;
+        }
+    }
+    if at >= bytes.len() {
+        Some(hops)
+    } else {
+        None
+    }
+}
+
+/// Decodes a route message payload (rtmsg then attributes).
+pub fn decode_route(payload: &[u8]) -> Option<RouteInfo> {
+    if payload.len() < 12 {
+        return None;
+    }
+    let header = match parse_rtmsg(payload) {
+        Some(header) => header,
+        None => return None,
+    };
+    let attrs = match parse_attrs(&payload[12..]) {
+        Some(attrs) => attrs,
+        None => return None,
+    };
+    let mut dest = Vec::new();
+    let mut src = Vec::new();
+    let mut gateway = Vec::new();
+    let mut prefsrc = Vec::new();
+    let mut oif: u32 = 0;
+    let mut table_id: Option<u32> = None;
+    let mut priority: Option<u32> = None;
+    let mut mtu: Option<u32> = None;
+    let mut multipath = Vec::new();
+    let mut have_dest = false;
+    let mut have_src = false;
+    let mut have_gateway = false;
+    let mut have_prefsrc = false;
+    for i in 0..attrs.len() {
+        let attr = &attrs[i];
+        if attr.kind == RTA_DST && !have_dest {
+            for j in 0..attr.data.len() {
+                dest.push(attr.data[j]);
+            }
+            have_dest = true;
+        } else if attr.kind == RTA_SRC && !have_src {
+            for j in 0..attr.data.len() {
+                src.push(attr.data[j]);
+            }
+            have_src = true;
+        } else if attr.kind == RTA_GATEWAY && !have_gateway {
+            for j in 0..attr.data.len() {
+                gateway.push(attr.data[j]);
+            }
+            have_gateway = true;
+        } else if attr.kind == RTA_PREFSRC && !have_prefsrc {
+            for j in 0..attr.data.len() {
+                prefsrc.push(attr.data[j]);
+            }
+            have_prefsrc = true;
+        } else if attr.kind == RTA_OIF {
+            match attr_u32(&attr.data) {
+                Some(value) => oif = value,
+                None => return None,
+            }
+        } else if attr.kind == RTA_TABLE {
+            match attr_u32(&attr.data) {
+                Some(value) => table_id = Some(value),
+                None => return None,
+            }
+        } else if attr.kind == RTA_PRIORITY {
+            match attr_u32(&attr.data) {
+                Some(value) => priority = Some(value),
+                None => return None,
+            }
+        } else if attr.kind == RTA_METRICS {
+            let nested = match parse_attrs(&attr.data) {
+                Some(nested) => nested,
+                None => return None,
+            };
+            match attr_bytes(&nested, RTAX_MTU) {
+                Some(bytes) => {
+                    match attr_u32(&bytes) {
+                        Some(value) => mtu = Some(value),
+                        None => return None,
+                    }
+                }
+                None => {}
+            }
+        } else if attr.kind == RTA_MULTIPATH {
+            match parse_multipath(&attr.data) {
+                Some(parsed) => multipath = parsed,
+                None => return None,
+            }
+        }
+    }
+    Some(RouteInfo {
+        family: header.family,
+        dest_len: header.dest_len,
+        src_len: header.src_len,
+        tos: header.tos,
+        table: header.table,
+        protocol: header.protocol,
+        scope: header.scope,
+        route_type: header.route_type,
+        flags: header.flags,
+        attrs: attrs,
+        dest: dest,
+        src: src,
+        gateway: gateway,
+        prefsrc: prefsrc,
+        oif: oif,
+        table_id: table_id,
+        priority: priority,
+        mtu: mtu,
+        multipath: multipath,
+    })
+}
+
+/// The route's table id: RTA_TABLE when present, else the header byte.
+pub fn route_table(info: &RouteInfo) -> u32 {
+    match info.table_id {
+        Some(value) => value,
+        None => info.table as u32,
+    }
+}
+
+/// Whether a route belongs to the main table (RT_TABLE_MAIN, 254), as
+/// `list_routes` filters.
+pub fn route_is_main(info: &RouteInfo) -> bool {
+    route_table(info) == RT_TABLE_MAIN as u32
+}
+
+/// Formats one route address the way `parse_route_addr`/`IpAddr` does:
+/// canonical IPv4-mapped IPv6 addresses become IPv4 text.
+pub fn route_addr_text(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() == 16 && is_ipv4_mapped(data) {
+        return format_ipv4(&data[12..16]);
+    }
+    format_address(data)
+}
+
+/// Whether sixteen bytes are an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`).
+pub fn is_ipv4_mapped(bytes: &[u8]) -> bool {
+    if bytes.len() != 16 {
+        return false;
+    }
+    for i in 0..10 {
+        if bytes[i] != 0 {
+            return false;
+        }
+    }
+    bytes[10] == 255 && bytes[11] == 255
+}
+
+/// The destination string `list_routes` computes for a route: attributes
+/// are read in order, RTA_DST sets `dest/prefix_len`, and a later
+/// RTA_GATEWAY overwrites it with `0.0.0.0` (IPv4) or `::1` (IPv6).
+pub fn route_rust_destination(info: &RouteInfo) -> Vec<u8> {
+    let mut dest = Vec::new();
+    for i in 0..info.attrs.len() {
+        let attr = &info.attrs[i];
+        if attr.kind == RTA_DST {
+            match route_addr_text(&attr.data) {
+                Some(text) => {
+                    dest = text;
+                    dest.push(b'/');
+                    dest = put_decimal_u32(dest, info.dest_len as u32);
+                }
+                None => {}
+            }
+        } else if attr.kind == RTA_GATEWAY {
+            match route_addr_text(&attr.data) {
+                Some(_) => {
+                    if attr.data.len() == 4 || (attr.data.len() == 16 && is_ipv4_mapped(&attr.data)) {
+                        dest = bytes_of(b"0.0.0.0");
+                    } else {
+                        dest = bytes_of(b"::1");
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    dest
+}
+
+/// The gateway string `list_routes` computes (the last RTA_GATEWAY, or
+/// empty).
+pub fn route_rust_gateway(info: &RouteInfo) -> Vec<u8> {
+    let mut gateway = Vec::new();
+    for i in 0..info.attrs.len() {
+        let attr = &info.attrs[i];
+        if attr.kind == RTA_GATEWAY {
+            match route_addr_text(&attr.data) {
+                Some(text) => gateway = text,
+                None => gateway = Vec::new(),
+            }
+        }
+    }
+    gateway
+}
+
+/// The source string `list_routes` computes from RTA_SRC (empty when
+/// absent).
+pub fn route_rust_source(info: &RouteInfo) -> Vec<u8> {
+    let mut source = Vec::new();
+    for i in 0..info.attrs.len() {
+        let attr = &info.attrs[i];
+        if attr.kind == RTA_SRC {
+            match route_addr_text(&attr.data) {
+                Some(text) => {
+                    source = text;
+                    source.push(b'/');
+                    source = put_decimal_u32(source, info.src_len as u32);
+                }
+                None => {}
+            }
+        }
+    }
+    source
+}
+
+/// The name of the output link for a route, looked up by interface index
+/// in a list of decoded links (empty when not found, as `list_routes`).
+pub fn route_device_name(info: &RouteInfo, links: &[LinkInfo]) -> Vec<u8> {
+    for i in 0..links.len() {
+        if links[i].index == info.oif {
+            let mut name = Vec::new();
+            for j in 0..links[i].name.len() {
+                name.push(links[i].name[j]);
+            }
+            return name;
+        }
+    }
+    Vec::new()
+}
+
+// ---------------------------------------------------------------------
+// Neighbour messages: ndmsg (12 bytes) plus NDA_* attributes.
+
+/// Fields of `struct ndmsg`.
+#[derive(Clone, Copy)]
+pub struct NdMsg {
+    /// Address family.
+    pub family: u8,
+    /// Interface index.
+    pub index: u32,
+    /// Neighbour state (`NUD_*`).
+    pub state: u16,
+    /// Neighbour flags (`NTF_*`).
+    pub flags: u8,
+    /// Neighbour type (`RTN_*`; zero for unicast).
+    pub neigh_type: u8,
+}
+
+/// The twelve bytes of a ndmsg.
+pub fn ndmsg_bytes(family: u8, index: u32, state: u16, flags: u8, neigh_type: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(family);
+    out.push(0);
+    out = push_u16_le(out, 0);
+    out = push_u32_le(out, index);
+    out = push_u16_le(out, state);
+    out.push(flags);
+    out.push(neigh_type);
+    out
+}
+
+/// Parses the first twelve bytes as a ndmsg.
+pub fn parse_ndmsg(bytes: &[u8]) -> Option<NdMsg> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let index = match read_u32_le_at(bytes, 4) {
+        Some(value) => value,
+        None => return None,
+    };
+    let state = match read_u16_le_at(bytes, 8) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(NdMsg {
+        family: bytes[0],
+        index: index,
+        state: state,
+        flags: bytes[10],
+        neigh_type: bytes[11],
+    })
+}
+
+/// One neighbour add or replace request.
+#[derive(Clone, Drop)]
+pub struct NeighbourSpec {
+    /// Interface index.
+    pub index: u32,
+    /// Destination address: four bytes for IPv4, sixteen for IPv6.
+    pub address: Vec<u8>,
+    /// Link-layer address (a six-byte MAC), or empty to omit NDA_LLADDR.
+    pub lladdr: Vec<u8>,
+    /// Neighbour state (`NUD_*`).
+    pub state: u16,
+    /// Neighbour flags (`NTF_*`).
+    pub flags: u8,
+    /// Neighbour type (`RTN_*`).
+    pub neigh_type: u8,
+}
+
+/// One decoded neighbour message.
+#[derive(Clone, Drop)]
+pub struct NeighbourInfo {
+    /// Address family.
+    pub family: u8,
+    /// Interface index.
+    pub index: u32,
+    /// Neighbour state.
+    pub state: u16,
+    /// Neighbour flags.
+    pub flags: u8,
+    /// Neighbour type.
+    pub neigh_type: u8,
+    /// Every attribute, in wire order.
+    pub attrs: Vec<NlAttr>,
+    /// The first NDA_DST, or empty.
+    pub dst: Vec<u8>,
+    /// The first NDA_LLADDR, or empty.
+    pub lladdr: Vec<u8>,
+}
+
+/// The neighbour state `netlink.rs` sends for a protobuf state value:
+/// zero becomes NUD_PERMANENT, any other value is the raw u16.
+pub fn neighbour_state_from_proto(state: u32) -> u16 {
+    if state == 0 {
+        NUD_PERMANENT
+    } else {
+        (state % 65536) as u16
+    }
+}
+
+/// The neighbour flags `netlink.rs` sends: the low eight bits of the
+/// protobuf flags (all defined neighbour flag bits sit there).
+pub fn neighbour_flags_from_proto(flags: u32) -> u8 {
+    (flags % 256) as u8
+}
+
+/// Builds one RTM_NEWNEIGH message (add with NLM_F_EXCL, or replace with
+/// NLM_F_REPLACE). `None` on an address that is neither four nor sixteen
+/// bytes or a link-layer address that is not six bytes.
+pub fn neighbour_message(
+    spec: &NeighbourSpec,
+    replace: bool,
+    seq: u32,
+    pid: u32,
+) -> Option<Vec<u8>> {
+    let family = match family_for_address_len(spec.address.len()) {
+        Some(family) => family,
+        None => return None,
+    };
+    if !spec.lladdr.is_empty() && spec.lladdr.len() != 6 {
+        return None;
+    }
+    let mut payload = ndmsg_bytes(
+        family,
+        spec.index,
+        spec.state,
+        spec.flags,
+        spec.neigh_type,
+    );
+    payload = put_attr_data(payload, NDA_DST, &spec.address);
+    if !spec.lladdr.is_empty() {
+        payload = put_attr_data(payload, NDA_LLADDR, &spec.lladdr);
+    }
+    let flags = if replace { FLAGS_REPLACE } else { FLAGS_CREATE };
+    Some(build_message(RTM_NEWNEIGH, flags, seq, pid, &payload))
+}
+
+/// A neighbour add (create, exclusive).
+pub fn neighbour_add(spec: &NeighbourSpec, seq: u32, pid: u32) -> Option<Vec<u8>> {
+    neighbour_message(spec, false, seq, pid)
+}
+
+/// A neighbour replace (create, replace) — what `add_arp_neighbor`
+/// sends.
+pub fn neighbour_replace(spec: &NeighbourSpec, seq: u32, pid: u32) -> Option<Vec<u8>> {
+    neighbour_message(spec, true, seq, pid)
+}
+
+/// Decodes a neighbour message payload (ndmsg then attributes).
+pub fn decode_neighbour(payload: &[u8]) -> Option<NeighbourInfo> {
+    if payload.len() < 12 {
+        return None;
+    }
+    let header = match parse_ndmsg(payload) {
+        Some(header) => header,
+        None => return None,
+    };
+    let attrs = match parse_attrs(&payload[12..]) {
+        Some(attrs) => attrs,
+        None => return None,
+    };
+    let mut dst = Vec::new();
+    let mut lladdr = Vec::new();
+    let mut have_dst = false;
+    let mut have_lladdr = false;
+    for i in 0..attrs.len() {
+        let attr = &attrs[i];
+        if attr.kind == NDA_DST && !have_dst {
+            for j in 0..attr.data.len() {
+                dst.push(attr.data[j]);
+            }
+            have_dst = true;
+        } else if attr.kind == NDA_LLADDR && !have_lladdr {
+            for j in 0..attr.data.len() {
+                lladdr.push(attr.data[j]);
+            }
+            have_lladdr = true;
+        }
+    }
+    Some(NeighbourInfo {
+        family: header.family,
+        index: header.index,
+        state: header.state,
+        flags: header.flags,
+        neigh_type: header.neigh_type,
+        attrs: attrs,
+        dst: dst,
+        lladdr: lladdr,
+    })
+}
+
+// ---------------------------------------------------------------------
+// IP and link-layer address text (the formats of `netlink.rs`'s
+// `format_address`/`parse_mac_address` and `std::net::IpAddr`).
+
+/// Formats four bytes as dotted IPv4 text.
+pub fn format_ipv4(ip: &[u8]) -> Option<Vec<u8>> {
+    if ip.len() != 4 {
+        return None;
+    }
+    let mut out = Vec::new();
+    out = put_decimal_u32(out, ip[0] as u32);
+    out.push(b'.');
+    out = put_decimal_u32(out, ip[1] as u32);
+    out.push(b'.');
+    out = put_decimal_u32(out, ip[2] as u32);
+    out.push(b'.');
+    out = put_decimal_u32(out, ip[3] as u32);
+    Some(out)
+}
+
+/// Appends one colon-separated hexadecimal IPv6 group without leading
+/// zeros (`0` for a zero group).
+pub fn push_ipv6_group(out: Vec<u8>, value: u16) -> Vec<u8> {
+    let mut out = out;
+    let mut started = false;
+    if value >= 4096 {
+        out.push(hex_digit(((value / 4096) % 16) as u8));
+        started = true;
+    }
+    if started || value >= 256 {
+        out.push(hex_digit(((value / 256) % 16) as u8));
+        started = true;
+    }
+    if started || value >= 16 {
+        out.push(hex_digit(((value / 16) % 16) as u8));
+    }
+    out.push(hex_digit((value % 16) as u8));
+    out
+}
+
+/// Formats sixteen bytes as canonical (RFC 5952) IPv6 text: lower case,
+/// no leading zeros, the longest run of two or more zero groups replaced
+/// by `::` (the first such run on a tie), and an IPv4-mapped address in
+/// its `::ffff:a.b.c.d` form.
+pub fn format_ipv6(ip: &[u8]) -> Option<Vec<u8>> {
+    if ip.len() != 16 {
+        return None;
+    }
+    let mut groups = [0u16; 8];
+    for i in 0..8 {
+        groups[i] = ((ip[2 * i] as u16) * 256) + (ip[2 * i + 1] as u16);
+    }
+    if is_ipv4_mapped(ip) {
+        let mut out = bytes_of(b"::ffff:");
+        match format_ipv4(&ip[12..16]) {
+            Some(text) => {
+                for i in 0..text.len() {
+                    out.push(text[i]);
+                }
+                return Some(out);
+            }
+            None => return None,
+        }
+    }
+    let mut best_start: usize = 0;
+    let mut best_len: usize = 0;
+    let mut cur_start: usize = 0;
+    let mut cur_len: usize = 0;
+    for i in 0..8 {
+        if groups[i] == 0 {
+            if cur_len == 0 {
+                cur_start = i;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    let compress = best_len >= 2;
+    let compress_end = best_start + best_len;
+    let mut out = Vec::new();
+    let mut first = true;
+    for i in 0..8 {
+        if compress && i >= best_start && i < compress_end {
+            if i == best_start {
+                out.push(b':');
+                out.push(b':');
+                first = true;
+            }
+        } else {
+            if !first {
+                out.push(b':');
+            }
+            out = push_ipv6_group(out, groups[i]);
+            first = false;
+        }
+    }
+    Some(out)
+}
+
+/// Formats a six-byte MAC address the way `format_address` does:
+/// uppercase hexadecimal pairs separated by colons.
+pub fn format_mac(mac: &[u8]) -> Option<Vec<u8>> {
+    if mac.len() != 6 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..6 {
+        if i > 0 {
+            out.push(b':');
+        }
+        out.push(hex_digit_upper(mac[i] / 16));
+        out.push(hex_digit_upper(mac[i] % 16));
+    }
+    Some(out)
+}
+
+/// The Rust agent's `format_address`: four bytes dotted IPv4, six bytes
+/// uppercase MAC, sixteen bytes canonical IPv6; any other length `None`.
+pub fn format_address(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() == 4 {
+        format_ipv4(bytes)
+    } else if bytes.len() == 6 {
+        format_mac(bytes)
+    } else if bytes.len() == 16 {
+        format_ipv6(bytes)
+    } else {
+        None
+    }
+}
+
+/// Formats an IP address (four or sixteen bytes only).
+pub fn format_ip(ip: &[u8]) -> Option<Vec<u8>> {
+    if ip.len() == 4 {
+        format_ipv4(ip)
+    } else if ip.len() == 16 {
+        format_ipv6(ip)
+    } else {
+        None
+    }
+}
+
+/// Splits on one separator, refusing empty tokens and empty input.
+pub fn split_tokens(text: &[u8], sep: u8) -> Option<Vec<Vec<u8>>> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut start: usize = 0;
+    for i in 0..(text.len() + 1) {
+        if i == text.len() || text[i] == sep {
+            if i == start || i < start || i > text.len() {
+                return None;
+            }
+            let mut token = Vec::new();
+            for j in start..i {
+                token.push(text[j]);
+            }
+            tokens.push(token);
+            if i < text.len() {
+                start = i + 1;
+            }
+        }
+    }
+    Some(tokens)
+}
+
+/// Parses one dotted IPv4 text into four bytes. A leading zero on a
+/// multi-digit component is refused, as `Ipv4Addr::from_str` refuses it.
+pub fn parse_ipv4(text: &[u8]) -> Option<Vec<u8>> {
+    let tokens = match split_tokens(text, b'.') {
+        Some(tokens) => tokens,
+        None => return None,
+    };
+    if tokens.len() != 4 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..4 {
+        let token = &tokens[i];
+        if token.is_empty() {
+            return None;
+        }
+        if token.len() > 1 && token[0] == b'0' {
+            return None;
+        }
+        let value = match parse_decimal_u32(token) {
+            Some(value) => value,
+            None => return None,
+        };
+        if value > 255 {
+            return None;
+        }
+        out.push(value as u8);
+    }
+    Some(out)
+}
+
+/// Parses one side of a `::`-split IPv6 text into 16-bit groups. An
+/// embedded dotted IPv4 is allowed only as the last token, and only when
+/// `allow_ipv4` is true (the right side, or a text with no `::`).
+fn parse_ipv6_side(side: &[u8], allow_ipv4: bool) -> Option<Vec<u16>> {
+    let mut groups = Vec::new();
+    if side.is_empty() {
+        return Some(groups);
+    }
+    if side[0] == b':' || side[side.len() - 1] == b':' {
+        return None;
+    }
+    let tokens = match split_tokens(side, b':') {
+        Some(tokens) => tokens,
+        None => return None,
+    };
+    for i in 0..tokens.len() {
+        let token = &tokens[i];
+        let mut has_dot = false;
+        for j in 0..token.len() {
+            if token[j] == b'.' {
+                has_dot = true;
+            }
+        }
+        if has_dot {
+            if !allow_ipv4 || i + 1 != tokens.len() {
+                return None;
+            }
+            let v4 = match parse_ipv4(token) {
+                Some(v4) => v4,
+                None => return None,
+            };
+            if v4.len() != 4 {
+                return None;
+            }
+            groups.push(((v4[0] as u16) * 256) + (v4[1] as u16));
+            groups.push(((v4[2] as u16) * 256) + (v4[3] as u16));
+        } else {
+            if token.is_empty() || token.len() > 4 {
+                return None;
+            }
+            let value = match parse_hex_u32(token, 65535) {
+                Some(value) => value,
+                None => return None,
+            };
+            groups.push(value as u16);
+        }
+    }
+    Some(groups)
+}
+
+/// Parses IPv6 text (full, `::`-compressed, and embedded IPv4 forms) into
+/// sixteen bytes.
+pub fn parse_ipv6(text: &[u8]) -> Option<Vec<u8>> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut compress_at: Option<usize> = None;
+    if text.len() >= 2 {
+        for i in 0..(text.len() - 1) {
+            if text[i] == b':' && text[i + 1] == b':' {
+                compress_at = Some(i);
+                break;
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    match compress_at {
+        Some(at) => {
+            if at > text.len() || at + 2 > text.len() {
+                return None;
+            }
+            let left = &text[0..at];
+            let right = &text[(at + 2)..];
+            let left_groups = match parse_ipv6_side(left, false) {
+                Some(groups) => groups,
+                None => return None,
+            };
+            let right_groups = match parse_ipv6_side(right, true) {
+                Some(groups) => groups,
+                None => return None,
+            };
+            if left_groups.len() + right_groups.len() >= 8 {
+                return None;
+            }
+            let zeros = 8 - (left_groups.len() + right_groups.len());
+            for i in 0..left_groups.len() {
+                let group = left_groups[i];
+                bytes.push((group / 256) as u8);
+                bytes.push((group % 256) as u8);
+            }
+            for _ in 0..zeros {
+                bytes.push(0);
+                bytes.push(0);
+            }
+            for i in 0..right_groups.len() {
+                let group = right_groups[i];
+                bytes.push((group / 256) as u8);
+                bytes.push((group % 256) as u8);
+            }
+            Some(bytes)
+        }
+        None => {
+            let groups = match parse_ipv6_side(text, true) {
+                Some(groups) => groups,
+                None => return None,
+            };
+            if groups.len() != 8 {
+                return None;
+            }
+            for i in 0..groups.len() {
+                let group = groups[i];
+                bytes.push((group / 256) as u8);
+                bytes.push((group % 256) as u8);
+            }
+            Some(bytes)
+        }
+    }
+}
+
+/// Parses either form of IP address text: a string with a colon is IPv6,
+/// anything else IPv4, as `IpAddr::from_str` decides.
+pub fn parse_ip(text: &[u8]) -> Option<Vec<u8>> {
+    let mut has_colon = false;
+    for i in 0..text.len() {
+        if text[i] == b':' {
+            has_colon = true;
+        }
+    }
+    if has_colon {
+        parse_ipv6(text)
+    } else {
+        parse_ipv4(text)
+    }
+}
+
+/// Parses a colon-separated MAC address into six bytes (one or more hex
+/// digits per component, each value at most 255, exactly six components).
+pub fn parse_mac_address(text: &[u8]) -> Option<Vec<u8>> {
+    let tokens = match split_tokens(text, b':') {
+        Some(tokens) => tokens,
+        None => return None,
+    };
+    if tokens.len() != 6 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..6 {
+        let value = match parse_hex_u32(&tokens[i], 255) {
+            Some(value) => value,
+            None => return None,
+        };
+        out.push(value as u8);
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------
+// PCI addresses: SlotFn (SS.F), Address (DDDD:BB:SS.F), Path
+// (SS.F/SS.F/...), the device-tree path helper of `linux_abi.rs`, and
+// the kernel's `pci:v...` modalias form.
+
+/// A PCI slot and function on one bus: slot 0..31, function 0..7.
+#[derive(Clone, Copy, PartialEq)]
+pub struct SlotFn {
+    /// The slot (device) number, 0..31.
+    pub slot: u8,
+    /// The function number, 0..7.
+    pub function: u8,
+}
+
+/// A full PCI address: domain, bus, slot and function.
+#[derive(Clone, Copy, PartialEq)]
+pub struct PciAddress {
+    /// The 16-bit domain.
+    pub domain: u16,
+    /// The 8-bit bus.
+    pub bus: u8,
+    /// Slot and function.
+    pub slotfn: SlotFn,
+}
+
+/// A PCI modalias's identifiers (`pci:v00008086d0000...`).
+#[derive(Clone, Copy, PartialEq)]
+pub struct PciModalias {
+    /// Vendor id.
+    pub vendor: u32,
+    /// Device id.
+    pub device: u32,
+    /// Subsystem vendor id (zero when omitted).
+    pub subvendor: u32,
+    /// Subsystem device id (zero when omitted).
+    pub subdevice: u32,
+    /// Base class.
+    pub base_class: u8,
+    /// Sub class.
+    pub sub_class: u8,
+    /// Programming interface.
+    pub interface: u8,
+}
+
+/// Builds a slot/function from numeric values, refusing out-of-range ones.
+pub fn slotfn_new(slot: u32, function: u32) -> Option<SlotFn> {
+    if slot > 31 || function > 7 {
+        return None;
+    }
+    Some(SlotFn {
+        slot: slot as u8,
+        function: function as u8,
+    })
+}
+
+/// Formats a slot/function as `SS.F` (two lower-case hex digits, a dot,
+/// one function digit), matching `pci::SlotFn`'s Display.
+pub fn format_slotfn(slotfn: &SlotFn) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(hex_digit(slotfn.slot / 16));
+    out.push(hex_digit(slotfn.slot % 16));
+    out.push(b'.');
+    out.push(hex_digit(slotfn.function));
+    out
+}
+
+/// Parses `SS.F` or `SS` (missing function is 0), rejecting more than one
+/// dot, non-hex text, a slot above 31 or a function above 7.
+pub fn parse_slotfn(text: &[u8]) -> Option<SlotFn> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut dot: Option<usize> = None;
+    for i in 0..text.len() {
+        if text[i] == b'.' {
+            if dot.is_some() {
+                return None;
+            }
+            dot = Some(i);
+        }
+    }
+    let mut slot_text: &[u8] = text;
+    let mut func_text: &[u8] = b"0";
+    match dot {
+        Some(at) => {
+            slot_text = &text[0..at];
+            func_text = &text[(at + 1)..];
+        }
+        None => {}
+    }
+    if slot_text.is_empty() || func_text.is_empty() {
+        return None;
+    }
+    let slot = match parse_hex_u32(slot_text, 31) {
+        Some(value) => value,
+        None => return None,
+    };
+    let function = match parse_hex_u32(func_text, 7) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(SlotFn {
+        slot: slot as u8,
+        function: function as u8,
+    })
+}
+
+/// Builds a PCI address, refusing a slot or function out of range.
+pub fn pci_address_new(domain: u16, bus: u8, slotfn: SlotFn) -> PciAddress {
+    PciAddress {
+        domain: domain,
+        bus: bus,
+        slotfn: slotfn,
+    }
+}
+
+/// Formats a PCI address as `DDDD:BB:SS.F` in lower-case hex, matching
+/// `pci::Address`'s Display.
+pub fn format_pci_address(addr: &PciAddress) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = push_hex_u32(out, addr.domain as u32, 4, false);
+    out.push(b':');
+    out = push_hex_u32(out, addr.bus as u32, 2, false);
+    out.push(b':');
+    let slot_bytes = format_slotfn(&addr.slotfn);
+    for i in 0..slot_bytes.len() {
+        out.push(slot_bytes[i]);
+    }
+    out
+}
+
+/// Parses a PCI address in `DDDD:BB:SS.F` form (exactly three
+/// colon-separated components).
+pub fn parse_pci_address(text: &[u8]) -> Option<PciAddress> {
+    let tokens = match split_tokens(text, b':') {
+        Some(tokens) => tokens,
+        None => return None,
+    };
+    if tokens.len() != 3 {
+        return None;
+    }
+    let domain = match parse_hex_u32(&tokens[0], 65535) {
+        Some(value) => value as u16,
+        None => return None,
+    };
+    let bus = match parse_hex_u32(&tokens[1], 255) {
+        Some(value) => value as u8,
+        None => return None,
+    };
+    let slotfn = match parse_slotfn(&tokens[2]) {
+        Some(slotfn) => slotfn,
+        None => return None,
+    };
+    Some(PciAddress {
+        domain: domain,
+        bus: bus,
+        slotfn: slotfn,
+    })
+}
+
+/// Parses a slash-separated PCI path (`SS.F` or `SS.F/SS.F/...`); a path
+/// must have at least one element and no empty element.
+pub fn parse_pci_path(text: &[u8]) -> Option<Vec<SlotFn>> {
+    let tokens = match split_tokens(text, b'/') {
+        Some(tokens) => tokens,
+        None => return None,
+    };
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut slots = Vec::new();
+    for i in 0..tokens.len() {
+        match parse_slotfn(&tokens[i]) {
+            Some(slotfn) => slots.push(slotfn),
+            None => return None,
+        }
+    }
+    Some(slots)
+}
+
+/// Formats a non-empty PCI path with `/` between slot/function elements.
+pub fn format_pci_path(slots: &[SlotFn]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..slots.len() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        let slot_bytes = format_slotfn(&slots[i]);
+        for j in 0..slot_bytes.len() {
+            out.push(slot_bytes[j]);
+        }
+    }
+    out
+}
+
+/// The `linux_abi.rs` device-tree path parse: a three-or-more segment path
+/// whose first segment is a hexadecimal bus number at least 0x20 is a
+/// NUMA pxb-pcie path returning that root complex and the rest; anything
+/// else is a path on root complex `00`.
+pub fn pcipath_from_dev_tree_path(dev_tree_path: &[u8]) -> Option<(Vec<u8>, Vec<SlotFn>)> {
+    let segments = match split_tokens(dev_tree_path, b'/') {
+        Some(segments) => segments,
+        None => return None,
+    };
+    if segments.len() >= 3 {
+        let first = &segments[0];
+        match parse_hex_u32(first, 255) {
+            Some(root_bus) => {
+                if root_bus >= 32 {
+                    let mut slash: usize = 0;
+                    let mut found = false;
+                    for i in 0..dev_tree_path.len() {
+                        if dev_tree_path[i] == b'/' {
+                            slash = i;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found || slash + 1 >= dev_tree_path.len() {
+                        return None;
+                    }
+                    let path = match parse_pci_path(&dev_tree_path[(slash + 1)..]) {
+                        Some(path) => path,
+                        None => return None,
+                    };
+                    return Some((bytes_of(first), path));
+                }
+            }
+            None => {}
+        }
+    }
+    let path = match parse_pci_path(dev_tree_path) {
+        Some(path) => path,
+        None => return None,
+    };
+    Some((bytes_of(b"00"), path))
+}
+
+/// The root-complex path prefix `create_pci_root_bus_path` builds:
+/// `/devices/pci0000:<root_complex>`.
+pub fn create_pci_root_bus_path(root_complex: &[u8]) -> Vec<u8> {
+    let mut out = bytes_of(b"/devices/pci0000:");
+    for i in 0..root_complex.len() {
+        out.push(root_complex[i]);
+    }
+    out
+}
+
+/// The full sysfs directory of a PCI root complex.
+pub fn pci_root_bus_sysfs_path(root_complex: &[u8]) -> Vec<u8> {
+    let mut out = bytes_of(b"/sys");
+    let rel = create_pci_root_bus_path(root_complex);
+    for i in 0..rel.len() {
+        out.push(rel[i]);
+    }
+    out
+}
+
+/// The sysfs path relative to a root complex for a PCI path, given the
+/// bus prefix of each level (`buses[0]` is typically `0000:00`, and each
+/// later one is the bus the previous bridge leads to). Each level adds
+/// `/DDDD:BB:SS.F`.
+pub fn pci_sysfs_relpath(buses: &[Vec<u8>], slots: &[SlotFn]) -> Option<Vec<u8>> {
+    if slots.is_empty() || buses.len() != slots.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..slots.len() {
+        if buses[i].is_empty() {
+            return None;
+        }
+        out.push(b'/');
+        for j in 0..buses[i].len() {
+            out.push(buses[i][j]);
+        }
+        out.push(b':');
+        let slot_bytes = format_slotfn(&slots[i]);
+        for j in 0..slot_bytes.len() {
+            out.push(slot_bytes[j]);
+        }
+    }
+    Some(out)
+}
+
+/// The full sysfs path of a PCI path under a root complex.
+pub fn pci_sysfs_path(root_complex: &[u8], buses: &[Vec<u8>], slots: &[SlotFn]) -> Option<Vec<u8>> {
+    let rel = match pci_sysfs_relpath(buses, slots) {
+        Some(rel) => rel,
+        None => return None,
+    };
+    let mut out = pci_root_bus_sysfs_path(root_complex);
+    for i in 0..rel.len() {
+        out.push(rel[i]);
+    }
+    Some(out)
+}
+
+/// The net directory of a PCI device, the directory
+/// `netdev_name_from_pci_path` lists: `<pci sysfs path>/net`.
+pub fn pci_net_sysfs_dir(
+    root_complex: &[u8],
+    buses: &[Vec<u8>],
+    slots: &[SlotFn],
+) -> Option<Vec<u8>> {
+    let mut out = match pci_sysfs_path(root_complex, buses, slots) {
+        Some(path) => path,
+        None => return None,
+    };
+    let tail = b"/net";
+    for i in 0..tail.len() {
+        out.push(tail[i]);
+    }
+    Some(out)
+}
+
+/// Parses the final path component of a sysfs path as a PCI address
+/// (`Path::file_name` ignores trailing slashes).
+pub fn pci_addr_from_sysfs_path(path: &[u8]) -> Option<PciAddress> {
+    let mut end = path.len();
+    for _ in 0..path.len() {
+        if end > 0 && path[end - 1] == b'/' {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    let mut start: usize = 0;
+    for i in 0..end {
+        if path[i] == b'/' {
+            start = i + 1;
+        }
+    }
+    if start >= end {
+        return None;
+    }
+    parse_pci_address(&path[start..end])
+}
+
+/// Parses the final `/`-separated component of an uevent devpath as a
+/// PCI address (`rsplit('/').next()`, no trailing-slash trimming).
+pub fn pci_addr_from_uevent_devpath(devpath: &[u8]) -> Option<PciAddress> {
+    if devpath.is_empty() {
+        return None;
+    }
+    let mut start: usize = 0;
+    for i in 0..devpath.len() {
+        if devpath[i] == b'/' {
+            start = i + 1;
+        }
+    }
+    if start >= devpath.len() {
+        return None;
+    }
+    parse_pci_address(&devpath[start..])
+}
+
+/// The `domain:bus` tag of a PCI address, as `device::bus_of_addr` builds.
+pub fn pci_bus_tag(addr: &PciAddress) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = push_hex_u32(out, addr.domain as u32, 4, false);
+    out.push(b':');
+    out = push_hex_u32(out, addr.bus as u32, 2, false);
+    out
+}
+
+/// The one `domain:bus` shared by a non-empty list of PCI addresses, or
+/// `None` when the list is empty or spans two buses.
+pub fn unique_pci_bus(addrs: &[PciAddress]) -> Option<Vec<u8>> {
+    if addrs.is_empty() {
+        return None;
+    }
+    let first = pci_bus_tag(&addrs[0]);
+    for i in 1..addrs.len() {
+        let tag = pci_bus_tag(&addrs[i]);
+        if !bytes_eq(&first, &tag) {
+            return None;
+        }
+    }
+    Some(first)
+}
+
+/// Parses the kernel's `pci:v...` modalias:
+/// `pci:v<8 hex>d<8 hex>[sv<8 hex>sd<8 hex>]bc<2 hex>sc<2 hex>i<2 hex>`.
+/// This is the kernel's `%08X`/`%02X` form (the subsystem pair is
+/// optional and omitted when both ids are zero); hex is accepted in
+/// either case.
+pub fn parse_pci_modalias(text: &[u8]) -> Option<PciModalias> {
+    if text.len() < 33 {
+        return None;
+    }
+    if text[0] != b'p' || text[1] != b'c' || text[2] != b'i' || text[3] != b':' || text[4] != b'v' {
+        return None;
+    }
+    let vendor = match parse_hex_u32(&text[5..13], 65535) {
+        Some(value) => value,
+        None => return None,
+    };
+    if text[13] != b'd' {
+        return None;
+    }
+    let device = match parse_hex_u32(&text[14..22], 65535) {
+        Some(value) => value,
+        None => return None,
+    };
+    let mut at: usize = 22;
+    let mut subvendor: u32 = 0;
+    let mut subdevice: u32 = 0;
+    if at + 20 < text.len() && text[at] == b's' && text[at + 1] == b'v' {
+        subvendor = match parse_hex_u32(&text[(at + 2)..(at + 10)], 65535) {
+            Some(value) => value,
+            None => return None,
+        };
+        if text[at + 10] != b's' || text[at + 11] != b'd' {
+            return None;
+        }
+        subdevice = match parse_hex_u32(&text[(at + 12)..(at + 20)], 65535) {
+            Some(value) => value,
+            None => return None,
+        };
+        at += 20;
+    }
+    if at + 11 != text.len() {
+        return None;
+    }
+    if text[at] != b'b' || text[at + 1] != b'c' {
+        return None;
+    }
+    let base = match parse_hex_u32(&text[(at + 2)..(at + 4)], 255) {
+        Some(value) => value as u8,
+        None => return None,
+    };
+    if text[at + 4] != b's' || text[at + 5] != b'c' {
+        return None;
+    }
+    let sub = match parse_hex_u32(&text[(at + 6)..(at + 8)], 255) {
+        Some(value) => value as u8,
+        None => return None,
+    };
+    if text[at + 8] != b'i' {
+        return None;
+    }
+    let iface = match parse_hex_u32(&text[(at + 9)..(at + 11)], 255) {
+        Some(value) => value as u8,
+        None => return None,
+    };
+    Some(PciModalias {
+        vendor: vendor,
+        device: device,
+        subvendor: subvendor,
+        subdevice: subdevice,
+        base_class: base,
+        sub_class: sub,
+        interface: iface,
+    })
+}
+
+/// Formats a PCI modalias in the kernel's `pci:v...` form (eight
+/// upper-case hex digits for the ids, two for each class byte); subsystem
+/// ids are omitted when both are zero.
+pub fn format_pci_modalias(modalias: &PciModalias) -> Vec<u8> {
+    let mut out = bytes_of(b"pci:v");
+    out = push_hex_u32(out, modalias.vendor, 8, true);
+    out.push(b'd');
+    out = push_hex_u32(out, modalias.device, 8, true);
+    if modalias.subvendor != 0 || modalias.subdevice != 0 {
+        out = bytes_append(out, b"sv");
+        out = push_hex_u32(out, modalias.subvendor, 8, true);
+        out = bytes_append(out, b"sd");
+        out = push_hex_u32(out, modalias.subdevice, 8, true);
+    }
+    out = bytes_append(out, b"bc");
+    out = push_hex_u32(out, modalias.base_class as u32, 2, true);
+    out = bytes_append(out, b"sc");
+    out = push_hex_u32(out, modalias.sub_class as u32, 2, true);
+    out = bytes_append(out, b"i");
+    out = push_hex_u32(out, modalias.interface as u32, 2, true);
+    out
+}
+
+/// Appends raw bytes to a buffer.
+fn bytes_append(out: Vec<u8>, bytes: &[u8]) -> Vec<u8> {
+    let mut out = out;
+    for i in 0..bytes.len() {
+        out.push(bytes[i]);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// SCSI addresses and the device handler's formats/helpers.
+
+/// A SCSI address: host, channel, id and LUN. The handlers' 2-part form
+/// `SCSIID:LUA` fixes host and channel at 0; the kernel devpath form is
+/// `H:C:T:L` (`/0:0:<id>:<lun>`).
+#[derive(Clone, Copy, PartialEq)]
+pub struct ScsiAddress {
+    /// Host number.
+    pub host: u32,
+    /// Channel number.
+    pub channel: u32,
+    /// SCSI id (target).
+    pub id: u32,
+    /// LUN.
+    pub lun: u32,
+}
+
+/// Parses the handlers' `SCSIID:LUA` form (exactly two decimal
+/// components), fixing host and channel to zero.
+pub fn parse_scsi_address(text: &[u8]) -> Option<ScsiAddress> {
+    let tokens = match split_tokens(text, b':') {
+        Some(tokens) => tokens,
+        None => return None,
+    };
+    if tokens.len() != 2 {
+        return None;
+    }
+    let id = match parse_decimal_u32(&tokens[0]) {
+        Some(value) => value,
+        None => return None,
+    };
+    let lun = match parse_decimal_u32(&tokens[1]) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(ScsiAddress {
+        host: 0,
+        channel: 0,
+        id: id,
+        lun: lun,
+    })
+}
+
+/// Parses the four-component kernel devpath form `H:C:T:L`.
+pub fn parse_scsi_core_address(text: &[u8]) -> Option<ScsiAddress> {
+    let tokens = match split_tokens(text, b':') {
+        Some(tokens) => tokens,
+        None => return None,
+    };
+    if tokens.len() != 4 {
+        return None;
+    }
+    let host = match parse_decimal_u32(&tokens[0]) {
+        Some(value) => value,
+        None => return None,
+    };
+    let channel = match parse_decimal_u32(&tokens[1]) {
+        Some(value) => value,
+        None => return None,
+    };
+    let id = match parse_decimal_u32(&tokens[2]) {
+        Some(value) => value,
+        None => return None,
+    };
+    let lun = match parse_decimal_u32(&tokens[3]) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(ScsiAddress {
+        host: host,
+        channel: channel,
+        id: id,
+        lun: lun,
+    })
+}
+
+/// Formats the handlers' two-part SCSI address (`id:lun`).
+pub fn format_scsi_address(addr: &ScsiAddress) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_decimal_u32(out, addr.id);
+    out.push(b':');
+    out = put_decimal_u32(out, addr.lun);
+    out
+}
+
+/// Formats the four-part kernel SCSI devpath address (`host:channel:id:lun`).
+pub fn format_scsi_core_address(addr: &ScsiAddress) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_decimal_u32(out, addr.host);
+    out.push(b':');
+    out = put_decimal_u32(out, addr.channel);
+    out.push(b':');
+    out = put_decimal_u32(out, addr.id);
+    out.push(b':');
+    out = put_decimal_u32(out, addr.lun);
+    out
+}
+
+/// The `/0:0:<id>:<lun>` path suffix `ScsiBlockMatcher` matches before
+/// `/block/`.
+pub fn scsi_path_suffix(addr: &ScsiAddress) -> Vec<u8> {
+    let mut out = bytes_of(b"/0:0:");
+    let core = format_scsi_core_address(addr);
+    // format_scsi_core_address starts with "0:0:"; append only id:lun.
+    let mut first = 0usize;
+    let mut seen = 0usize;
+    for i in 0..core.len() {
+        if core[i] == b':' {
+            seen += 1;
+            if seen == 2 {
+                first = i + 1;
+                break;
+            }
+        }
+    }
+    for i in first..core.len() {
+        out.push(core[i]);
+    }
+    out
+}
+
+/// The scan string `scan_scsi_bus` writes to each host's `scan` file:
+/// `0 <id> <lun>` (channel 0).
+pub fn scsi_scan_data(addr: &ScsiAddress) -> Vec<u8> {
+    let mut out = bytes_of(b"0 ");
+    out = put_decimal_u32(out, addr.id);
+    out.push(b' ');
+    out = put_decimal_u32(out, addr.lun);
+    out
+}
+
+/// The target directory name before the SCSI core address:
+/// `target0:0:<id>` (the handlers' single-host, channel-0 assumption).
+pub fn scsi_target_name(addr: &ScsiAddress) -> Vec<u8> {
+    let mut out = bytes_of(b"target0:0:");
+    out = put_decimal_u32(out, addr.id);
+    out
+}
+
+// ---------------------------------------------------------------------
+// Uevents: NUL-separated kernel properties, the uevent netlink sender
+// framing and the handlers' matchers.
+
+/// AF_NETLINK family value.
+pub const AF_NETLINK: u16 = 16;
+/// The kernel's NETLINK_KOBJECT_UEVENT protocol number.
+pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
+/// The group the Rust agent binds (`SocketAddr::new(0, 1)`).
+pub const KOBJECT_UEVENT_GROUP: u32 = 1;
+/// The kernel's netlink sender port id.
+pub const KERNEL_NL_PID: u32 = 0;
+/// The block subsystem name.
+pub const SUBSYSTEM_BLOCK: &[u8] = b"block";
+/// The net subsystem name.
+pub const SUBSYSTEM_NET: &[u8] = b"net";
+/// Kernel uevent action strings.
+pub const UEVENT_ACTION_ADD: &[u8] = b"add";
+pub const UEVENT_ACTION_REMOVE: &[u8] = b"remove";
+
+/// One `KEY=VALUE` property of a uevent, unknown ones included.
+#[derive(Clone, Drop)]
+pub struct UeventProperty {
+    /// The key before the first `=`.
+    pub key: Vec<u8>,
+    /// The value after it.
+    pub value: Vec<u8>,
+}
+
+/// A decoded kernel uevent.
+#[derive(Clone, Drop)]
+pub struct Uevent {
+    /// `ACTION` (`add`, `remove`, ...).
+    pub action: Vec<u8>,
+    /// `DEVPATH`.
+    pub devpath: Vec<u8>,
+    /// `DEVNAME`.
+    pub devname: Vec<u8>,
+    /// `SUBSYSTEM`.
+    pub subsystem: Vec<u8>,
+    /// `SEQNUM` as text.
+    pub seqnum: Vec<u8>,
+    /// `INTERFACE`.
+    pub interface: Vec<u8>,
+    /// `MAJOR` as text.
+    pub major: Vec<u8>,
+    /// `MINOR` as text.
+    pub minor: Vec<u8>,
+    /// Every `KEY=VALUE` property in wire order, including the known
+    /// ones; malformed entries without `=` are skipped as
+    /// `Uevent::new` skips them.
+    pub properties: Vec<UeventProperty>,
+}
+
+/// The numbers of the `struct sockaddr_nl` fields.
+#[derive(Clone, Copy)]
+pub struct SockAddrNl {
+    /// Address family (`AF_NETLINK`).
+    pub family: u16,
+    /// Netlink port id.
+    pub pid: u32,
+    /// Multicast groups bit mask.
+    pub groups: u32,
+}
+
+/// The twelve bytes of a `sockaddr_nl`, little-endian as x86-64 reads it.
+pub fn sockaddr_nl(pid: u32, groups: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = push_u16_le(out, AF_NETLINK);
+    out = push_u16_le(out, 0);
+    out = push_u32_le(out, pid);
+    out = push_u32_le(out, groups);
+    out
+}
+
+/// Parses a `sockaddr_nl` of at least twelve bytes; the family must be
+/// `AF_NETLINK`.
+pub fn parse_sockaddr_nl(bytes: &[u8]) -> Option<SockAddrNl> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let family = match read_u16_le_at(bytes, 0) {
+        Some(value) => value,
+        None => return None,
+    };
+    if family != AF_NETLINK {
+        return None;
+    }
+    let pid = match read_u32_le_at(bytes, 4) {
+        Some(value) => value,
+        None => return None,
+    };
+    let groups = match read_u32_le_at(bytes, 8) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(SockAddrNl {
+        family: family,
+        pid: pid,
+        groups: groups,
+    })
+}
+
+/// Whether an uevent datagram's sender is the kernel: only port id zero
+/// is accepted, as `uevent.rs` checks (`addr.port_number() != 0` is
+/// refused).
+pub fn uevent_sender_is_kernel(port_number: u32) -> bool {
+    port_number == KERNEL_NL_PID
+}
+
+/// Checks UTF-8 well-formedness (no overlong forms, surrogates or code
+/// points above U+10FFFF), matching `String::from_utf8`'s acceptance.
+pub fn valid_utf8(bytes: &[u8]) -> bool {
+    let mut need: u8 = 0;
+    let mut code: u32 = 0;
+    let mut min: u32 = 0;
+    for i in 0..bytes.len() {
+        let byte = bytes[i];
+        if need == 0 {
+            if byte < 128 {
+                code = 0;
+            } else if byte >= 194 && byte <= 223 {
+                need = 1;
+                code = (byte - 192) as u32;
+                min = 128;
+            } else if byte >= 224 && byte <= 239 {
+                need = 2;
+                code = (byte - 224) as u32;
+                min = 2048;
+            } else if byte >= 240 && byte <= 244 {
+                need = 3;
+                code = (byte - 240) as u32;
+                min = 65536;
+            } else {
+                return false;
+            }
+        } else {
+            if byte < 128 || byte > 191 {
+                return false;
+            }
+            code = (code * 64) + ((byte - 128) as u32);
+            need -= 1;
+            if need == 0 {
+                if code < min || code > 1114111 {
+                    return false;
+                }
+                if code >= 55296 && code <= 57343 {
+                    return false;
+                }
+            }
+        }
+    }
+    need == 0
+}
+
+/// Parses one kernel uevent message: NUL-separated fields, the first
+/// `action@devpath` field (skipped as a key=value field, its parts used
+/// only if ACTION/DEVPATH are absent), then `KEY=VALUE` entries. Non-UTF-8
+/// bytes are refused as `uevent.rs` refuses them.
+pub fn parse_uevent(bytes: &[u8]) -> Option<Uevent> {
+    if !valid_utf8(bytes) {
+        return None;
+    }
+    let mut action = Vec::new();
+    let mut devpath = Vec::new();
+    let mut devname = Vec::new();
+    let mut subsystem = Vec::new();
+    let mut seqnum = Vec::new();
+    let mut interface = Vec::new();
+    let mut major = Vec::new();
+    let mut minor = Vec::new();
+    let mut properties = Vec::new();
+    let mut start: usize = 0;
+    let mut first_field = true;
+    for i in 0..(bytes.len() + 1) {
+        if i == bytes.len() || bytes[i] == 0 {
+            if i < start || i > bytes.len() {
+                return None;
+            }
+            let field = &bytes[start..i];
+            if !field.is_empty() {
+                let mut eq: Option<usize> = None;
+                for j in 0..field.len() {
+                    if field[j] == b'=' {
+                        eq = Some(j);
+                        break;
+                    }
+                }
+                match eq {
+                    Some(at) => {
+                        let key = &field[0..at];
+                        let value = &field[(at + 1)..];
+                        let mut key_owned = Vec::new();
+                        let mut value_owned = Vec::new();
+                        for j in 0..key.len() {
+                            key_owned.push(key[j]);
+                        }
+                        for j in 0..value.len() {
+                            value_owned.push(value[j]);
+                        }
+                        if bytes_eq(key, b"ACTION") {
+                            action = key_owned_clone(&value_owned);
+                        } else if bytes_eq(key, b"DEVPATH") {
+                            devpath = key_owned_clone(&value_owned);
+                        } else if bytes_eq(key, b"DEVNAME") {
+                            devname = key_owned_clone(&value_owned);
+                        } else if bytes_eq(key, b"SUBSYSTEM") {
+                            subsystem = key_owned_clone(&value_owned);
+                        } else if bytes_eq(key, b"SEQNUM") {
+                            seqnum = key_owned_clone(&value_owned);
+                        } else if bytes_eq(key, b"INTERFACE") {
+                            interface = key_owned_clone(&value_owned);
+                        } else if bytes_eq(key, b"MAJOR") {
+                            major = key_owned_clone(&value_owned);
+                        } else if bytes_eq(key, b"MINOR") {
+                            minor = key_owned_clone(&value_owned);
+                        }
+                        properties.push(UeventProperty {
+                            key: key_owned,
+                            value: value_owned,
+                        });
+                    }
+                    None => {
+                        if first_field {
+                            let mut at_at: Option<usize> = None;
+                            for j in 0..field.len() {
+                                if field[j] == b'@' {
+                                    at_at = Some(j);
+                                    break;
+                                }
+                            }
+                            match at_at {
+                                Some(at) => {
+                                    if action.is_empty() && at > 0 {
+                                        for j in 0..at {
+                                            action.push(field[j]);
+                                        }
+                                    }
+                                    if devpath.is_empty() && at + 1 < field.len() {
+                                        for j in (at + 1)..field.len() {
+                                            devpath.push(field[j]);
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            first_field = false;
+            if i < bytes.len() {
+                start = i + 1;
+            }
+        }
+    }
+    Some(Uevent {
+        action: action,
+        devpath: devpath,
+        devname: devname,
+        subsystem: subsystem,
+        seqnum: seqnum,
+        interface: interface,
+        major: major,
+        minor: minor,
+        properties: properties,
+    })
+}
+
+/// Copies a byte vector (kept as a helper so the parser threads the owned
+/// value without aliasing the temporary slices).
+fn key_owned_clone(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..bytes.len() {
+        out.push(bytes[i]);
+    }
+    out
+}
+
+/// Parses one uevent datagram after checking the sender's netlink port:
+/// anything but the kernel's port 0 is refused as `uevent.rs` refuses
+/// it.
+pub fn parse_uevent_datagram(bytes: &[u8], sender_port: u32) -> Option<Uevent> {
+    if !uevent_sender_is_kernel(sender_port) {
+        return None;
+    }
+    parse_uevent(bytes)
+}
+
+/// The value of one property, first match in wire order.
+pub fn uevent_property(uevent: &Uevent, key: &[u8]) -> Option<Vec<u8>> {
+    for i in 0..uevent.properties.len() {
+        if bytes_eq(&uevent.properties[i].key, key) {
+            return Some(key_owned_clone(&uevent.properties[i].value));
+        }
+    }
+    None
+}
+
+/// The numeric MAJOR of an uevent, when present and decimal.
+pub fn uevent_major(uevent: &Uevent) -> Option<u32> {
+    parse_decimal_u32(&uevent.major)
+}
+
+/// The numeric MINOR of an uevent, when present and decimal.
+pub fn uevent_minor(uevent: &Uevent) -> Option<u32> {
+    parse_decimal_u32(&uevent.minor)
+}
+
+/// The numeric SEQNUM of an uevent, when present and decimal.
+pub fn uevent_seqnum(uevent: &Uevent) -> Option<u64> {
+    parse_decimal_u64(&uevent.seqnum)
+}
+
+/// The wire bytes of an uevent: `action@devpath` followed by every
+/// property as `KEY=VALUE`, NUL-separated and NUL-terminated.
+pub fn encode_uevent(uevent: &Uevent) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..uevent.action.len() {
+        out.push(uevent.action[i]);
+    }
+    out.push(b'@');
+    for i in 0..uevent.devpath.len() {
+        out.push(uevent.devpath[i]);
+    }
+    out.push(0);
+    for i in 0..uevent.properties.len() {
+        for j in 0..uevent.properties[i].key.len() {
+            out.push(uevent.properties[i].key[j]);
+        }
+        out.push(b'=');
+        for j in 0..uevent.properties[i].value.len() {
+            out.push(uevent.properties[i].value[j]);
+        }
+        out.push(0);
+    }
+    out
+}
+
+/// Whether an uevent is an `add`.
+pub fn uevent_is_add(uevent: &Uevent) -> bool {
+    bytes_eq(&uevent.action, UEVENT_ACTION_ADD)
+}
+
+/// Whether an uevent is a `remove`.
+pub fn uevent_is_remove(uevent: &Uevent) -> bool {
+    bytes_eq(&uevent.action, UEVENT_ACTION_REMOVE)
+}
+
+/// The PCI matcher: exact devpath equality.
+pub fn uevent_matches_devpath(uevent: &Uevent, devpath: &[u8]) -> bool {
+    bytes_eq(&uevent.devpath, devpath)
+}
+
+/// The VFIO matcher: devpath is `/devices/virtual/vfio/<group>`.
+pub fn uevent_matches_vfio(uevent: &Uevent, group: u32) -> bool {
+    let mut want = bytes_of(b"/devices/virtual/vfio/");
+    want = put_decimal_u32(want, group);
+    bytes_eq(&uevent.devpath, &want)
+}
+
+/// The network PCI handler's matcher: an add on subsystem `net` whose
+/// devpath starts with the device's prefix and whose INTERFACE is set.
+pub fn uevent_matches_pci_net(uevent: &Uevent, devpath_prefix: &[u8]) -> bool {
+    if !uevent_is_add(uevent) {
+        return false;
+    }
+    if !bytes_eq(&uevent.subsystem, SUBSYSTEM_NET) {
+        return false;
+    }
+    if uevent.interface.is_empty() {
+        return false;
+    }
+    starts_with(&uevent.devpath, devpath_prefix)
+}
+
+/// Whether `bytes` begins with `prefix`.
+pub fn starts_with(bytes: &[u8], prefix: &[u8]) -> bool {
+    if prefix.len() > bytes.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `bytes` ends with `suffix`.
+pub fn ends_with(bytes: &[u8], suffix: &[u8]) -> bool {
+    if suffix.len() > bytes.len() {
+        return false;
+    }
+    let base = bytes.len() - suffix.len();
+    for i in 0..suffix.len() {
+        if bytes[base + i] != suffix[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a devpath matches the virtio-blk PCI matcher's shape:
+/// `^<prefix>/virtio[0-9]+/block/[^/]+$` (the regex in
+/// `VirtioBlkPciMatcher`).
+pub fn devpath_matches_virtio_blk_prefix(devpath: &[u8], prefix: &[u8]) -> bool {
+    if !starts_with(devpath, prefix) {
+        return false;
+    }
+    let mut at = prefix.len();
+    if at + 7 > devpath.len() {
+        return false;
+    }
+    if !bytes_eq(&devpath[at..(at + 7)], b"/virtio") {
+        return false;
+    }
+    at += 7;
+    let digits_start = at;
+    for i in at..devpath.len() {
+        if devpath[i] >= 48 && devpath[i] <= 57 {
+            at = i + 1;
+        } else {
+            break;
+        }
+    }
+    if at == digits_start {
+        return false;
+    }
+    if at + 7 > devpath.len() {
+        return false;
+    }
+    if !bytes_eq(&devpath[at..(at + 7)], b"/block/") {
+        return false;
+    }
+    at += 7;
+    if at >= devpath.len() {
+        return false;
+    }
+    for i in at..devpath.len() {
+        if devpath[i] == b'/' {
+            return false;
+        }
+    }
+    true
+}
+
+/// The VirtioBlkPciMatcher: subsystem `block`, devname non-empty, and the
+/// devpath matches `devpath_matches_virtio_blk_prefix` for the device's
+/// root-bus+relpath prefix.
+pub fn uevent_matches_virtio_blk_pci(uevent: &Uevent, devpath_prefix: &[u8]) -> bool {
+    if !bytes_eq(&uevent.subsystem, SUBSYSTEM_BLOCK) {
+        return false;
+    }
+    if uevent.devname.is_empty() {
+        return false;
+    }
+    devpath_matches_virtio_blk_prefix(&uevent.devpath, devpath_prefix)
+}
+
+/// The VirtioBlkMmioMatcher / PmemBlockMatcher: subsystem `block`, a
+/// non-empty devname, and devpath ending `/block/<devname>`.
+pub fn uevent_matches_block_suffix(uevent: &Uevent, devname: &[u8]) -> bool {
+    if !bytes_eq(&uevent.subsystem, SUBSYSTEM_BLOCK) {
+        return false;
+    }
+    if !uevent.devname.is_empty() {
+        // fall through to the suffix check
+    } else {
+        return false;
+    }
+    let mut suffix = bytes_of(b"/block/");
+    for i in 0..devname.len() {
+        suffix.push(devname[i]);
+    }
+    ends_with(&uevent.devpath, &suffix)
+}
+
+/// The ScsiBlockMatcher: an add on subsystem `block` with a non-empty
+/// devname, a devpath containing `/block/`, a prefix ending in the SCSI
+/// path suffix `/0:0:<id>:<lun>`, and a suffix with no `/` equal to the
+/// devname.
+pub fn uevent_matches_scsi_block(uevent: &Uevent, scsi_addr: &[u8]) -> bool {
+    let addr = match parse_scsi_address(scsi_addr) {
+        Some(addr) => addr,
+        None => return false,
+    };
+    if !uevent_is_add(uevent) {
+        return false;
+    }
+    if !bytes_eq(&uevent.subsystem, SUBSYSTEM_BLOCK) {
+        return false;
+    }
+    if uevent.devname.is_empty() {
+        return false;
+    }
+    let mut block_at: Option<usize> = None;
+    let needle = b"/block/";
+    if uevent.devpath.len() >= needle.len() {
+        for i in 0..(uevent.devpath.len() - needle.len() + 1) {
+            if bytes_eq(&uevent.devpath[i..(i + needle.len())], needle) {
+                block_at = Some(i);
+                break;
+            }
+        }
+    }
+    let at = match block_at {
+        Some(at) => at,
+        None => return false,
+    };
+    let prefix = &uevent.devpath[0..at];
+    let suffix = &uevent.devpath[(at + needle.len())..];
+    let path_suffix = scsi_path_suffix(&addr);
+    if !ends_with(prefix, &path_suffix) {
+        return false;
+    }
+    for i in 0..suffix.len() {
+        if suffix[i] == b'/' {
+            return false;
+        }
+    }
+    bytes_eq(suffix, &uevent.devname)
+}
+
+// ---------------------------------------------------------------------
+// Device path helpers (the pure parts of `linux_abi.rs` and the device
+// handlers' sysfs/dev paths).
+
+/// SYSFS_DIR from `linux_abi.rs`.
+pub const SYSFS_DIR: &[u8] = b"/sys";
+/// SYSTEM_DEV_PATH from `linux_abi.rs`.
+pub const SYSTEM_DEV_PATH: &[u8] = b"/dev";
+/// SYSFS_SCSI_HOST_PATH from `linux_abi.rs`.
+pub const SYSFS_SCSI_HOST_PATH: &[u8] = b"/sys/class/scsi_host";
+/// SYSFS_NET_PATH from `linux_abi.rs`.
+pub const SYSFS_NET_PATH: &[u8] = b"/sys/class/net";
+/// SYSFS_BUS_PCI_PATH from `linux_abi.rs`.
+pub const SYSFS_BUS_PCI_PATH: &[u8] = b"/sys/bus/pci";
+
+/// `<SYSTEM_DEV_PATH>/<devname>`, as the handlers form a VM device path.
+pub fn device_node_path(devname: &[u8]) -> Vec<u8> {
+    let mut out = bytes_of(SYSTEM_DEV_PATH);
+    out.push(b'/');
+    for i in 0..devname.len() {
+        out.push(devname[i]);
+    }
+    out
+}
+
+/// `<SYSFS_NET_PATH>/<ifname>`, the symlink whose target the network
+/// handler reads to see a cold-plugged interface.
+pub fn sysfs_net_path(ifname: &[u8]) -> Vec<u8> {
+    let mut out = bytes_of(SYSFS_NET_PATH);
+    out.push(b'/');
+    for i in 0..ifname.len() {
+        out.push(ifname[i]);
+    }
+    out
+}
+
+/// `<SYSFS_SCSI_HOST_PATH>/<host>/scan`, the file `scan_scsi_bus`
+/// writes.
+pub fn sysfs_scsi_host_scan_path(host: &[u8]) -> Vec<u8> {
+    let mut out = bytes_of(SYSFS_SCSI_HOST_PATH);
+    out.push(b'/');
+    for i in 0..host.len() {
+        out.push(host[i]);
+    }
+    let tail = b"/scan";
+    for i in 0..tail.len() {
+        out.push(tail[i]);
+    }
+    out
+}
+
+/// `<SYSFS_BUS_PCI_PATH>/devices/<DDDD:BB:SS.F>`.
+pub fn pci_device_sysfs_dir(addr: &PciAddress) -> Vec<u8> {
+    let mut out = bytes_of(SYSFS_BUS_PCI_PATH);
+    let tail = b"/devices/";
+    for i in 0..tail.len() {
+        out.push(tail[i]);
+    }
+    let text = format_pci_address(addr);
+    for i in 0..text.len() {
+        out.push(text[i]);
+    }
+    out
+}
+
+/// `<pci_device_sysfs_dir>/iommu_group`, the symlink read for a VFIO
+/// device's IOMMU group.
+pub fn pci_iommu_group_sysfs_path(addr: &PciAddress) -> Vec<u8> {
+    let mut out = pci_device_sysfs_dir(addr);
+    let tail = b"/iommu_group";
+    for i in 0..tail.len() {
+        out.push(tail[i]);
+    }
+    out
+}
+
+/// `/devices/virtual/vfio/<group>`, the uevent devpath `VfioMatcher`
+/// waits for.
+pub fn vfio_devpath(group: u32) -> Vec<u8> {
+    let mut out = bytes_of(b"/devices/virtual/vfio/");
+    out = put_decimal_u32(out, group);
+    out
+}
+
+#[cfg(test)]
+fn splitmix(state: u64) -> (u64, u64) {
+    let next = state.wrapping_add(0x9E3779B97F4A7C15);
+    let mut z = next;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    let value = z ^ (z >> 31);
+    (next, value)
+}
+
+#[test]
+fn alignment_length_and_bounds_contracts()
+    panics_only_if { ⊤ }
+{
+    assert!(align4(0) == 0);
+    assert!(align4(1) == 4);
+    assert!(align4(3) == 4);
+    assert!(align4(4) == 4);
+    assert!(align4(5) == 8);
+    assert!(align4(8) == 8);
+    assert!(nlmsg_total(0) == 16);
+    assert!(nlmsg_total(8) == 24);
+    assert!(attr_total_len(0) == 4);
+    assert!(attr_total_len(1) == 8);
+    assert!(attr_total_len(4) == 8);
+    assert!(attr_total_len(5) == 12);
+    assert!(read_u8_at(&[7], 0) == Some(7));
+    assert!(read_u8_at(&[7], 1).is_none());
+    assert!(read_u16_le_at(&[1, 2], 0) == Some(513));
+    assert!(read_u16_le_at(&[1, 2], 1).is_none());
+    assert!(read_u32_le_at(&[1, 0, 0, 0], 0) == Some(1));
+    assert!(read_u32_le_at(&[1, 0, 0], 0).is_none());
+    assert!(bytes_eq(b"abc", b"abc"));
+    assert!(!bytes_eq(b"abc", b"abd"));
+    assert!(!bytes_eq(b"abc", b"ab"));
+}
+
+#[test]
+fn hex_digit_roundtrips_and_address_text()
+    panics_only_if { ⊤ }
+{
+    for i in 0..16u8 {
+        assert!(hex_roundtrip(i));
+        assert!(hex_value(hex_digit(i)) == Some(i));
+        assert!(hex_value(hex_digit_upper(i)) == Some(i));
+    }
+    assert!(!hex_roundtrip(16));
+    assert!(hex_roundtrip(255) == false);
+    assert!(parse_hex_u32(b"1f", 31) == Some(31));
+    assert!(parse_hex_u32(b"0x", 255).is_none());
+    assert!(parse_hex_u32(b"100", 255).is_none());
+    assert!(parse_decimal_u32(b"0") == Some(0));
+    assert!(parse_decimal_u32(b"4294967295") == Some(4294967295));
+    assert!(parse_decimal_u32(b"4294967296").is_none());
+    assert!(parse_decimal_u32(b"").is_none());
+    assert!(parse_decimal_u32(b"12a").is_none());
+    assert!(parse_decimal_u64(b"18446744073709551615") == Some(18446744073709551615));
+    assert!(parse_decimal_u64(b"18446744073709551616").is_none());
+
+    // The examples from netlink.rs's own tests.
+    assert!(bytes_eq(&format_address(&[1, 2, 3, 4]).unwrap(), b"1.2.3.4"));
+    assert!(bytes_eq(&format_address(&[1, 2, 3, 4, 5, 10]).unwrap(), b"01:02:03:04:05:0A"));
+    assert!(bytes_eq(
+        &parse_mac_address(b"AB:0C:DE:12:34:56").unwrap(),
+        &[0xAB, 0x0C, 0xDE, 0x12, 0x34, 0x56]
+    ));
+    assert!(parse_mac_address(b"AB:0C:DE:12:34").is_none());
+    assert!(parse_mac_address(b"AB:0C:DE:12:34:56:78").is_none());
+    assert!(parse_mac_address(b"GG:0C:DE:12:34:56").is_none());
+    assert!(format_address(&[1, 2, 3]).is_none());
+}
+
+#[test]
+fn ipv4_and_ipv6_format_and_parse_roundtrip()
+    panics_only_if { ⊤ }
+{
+    assert!(bytes_eq(&format_ipv4(&[0, 0, 0, 0]).unwrap(), b"0.0.0.0"));
+    assert!(bytes_eq(&format_ipv4(&[192, 168, 1, 5]).unwrap(), b"192.168.1.5"));
+    assert!(bytes_eq(&format_ipv4(&[255, 255, 255, 255]).unwrap(), b"255.255.255.255"));
+    assert!(bytes_eq(&parse_ipv4(b"192.168.1.5").unwrap(), &[192, 168, 1, 5]));
+    assert!(parse_ipv4(b"256.1.1.1").is_none());
+    assert!(parse_ipv4(b"01.2.3.4").is_none());
+    assert!(parse_ipv4(b"1.2.3").is_none());
+    assert!(parse_ipv4(b"1.2.3.4.5").is_none());
+    assert!(parse_ipv4(b"1.2.3.-1").is_none());
+    assert!(parse_ipv4(b"").is_none());
+
+    // Deterministic property: every sampled IPv4 address formats and parses
+    // back to the same four bytes.
+    let mut state = 0x0123456789ABCDEFu64;
+    for _ in 0..2000u32 {
+        let mut ip = Vec::new();
+        for _ in 0..4 {
+            let (next, value) = splitmix(state);
+            state = next;
+            ip.push((value % 256) as u8);
+        }
+        let text = format_ipv4(&ip).unwrap();
+        let back = parse_ipv4(&text).unwrap();
+        assert!(bytes_eq(&ip, &back));
+    }
+
+    assert!(bytes_eq(&format_ipv6(&[0u8; 16]).unwrap(), b"::"));
+    let mut loopback = [0u8; 16];
+    loopback[15] = 1;
+    assert!(bytes_eq(&format_ipv6(&loopback).unwrap(), b"::1"));
+    assert!(bytes_eq(&parse_ipv6(b"::").unwrap(), &[0u8; 16]));
+    assert!(bytes_eq(&parse_ipv6(b"::1").unwrap(), &loopback));
+
+    let text = format_ipv6(&parse_ipv6(b"2001:0db8:0000:0000:0001:0000:0000:0001").unwrap()).unwrap();
+    assert!(bytes_eq(&text, b"2001:db8::1:0:0:1"));
+    let text = format_ipv6(&parse_ipv6(b"1:0:0:2:0:0:0:3").unwrap()).unwrap();
+    assert!(bytes_eq(&text, b"1:0:0:2::3"));
+    let text = format_ipv6(&parse_ipv6(b"2001:db8:0:1:1:1:1:1").unwrap()).unwrap();
+    assert!(bytes_eq(&text, b"2001:db8:0:1:1:1:1:1"));
+    let text = format_ipv6(&parse_ipv6(b"::ffff:192.0.2.128").unwrap()).unwrap();
+    assert!(bytes_eq(&text, b"::ffff:192.0.2.128"));
+    let text = format_ipv6(&parse_ipv6(b"::ffff:c000:0280").unwrap()).unwrap();
+    assert!(bytes_eq(&text, b"::ffff:192.0.2.128"));
+
+    assert!(parse_ipv6(b"").is_none());
+    assert!(parse_ipv6(b":").is_none());
+    assert!(parse_ipv6(b":::").is_none());
+    assert!(parse_ipv6(b"1:2:3:4:5:6:7").is_none());
+    assert!(parse_ipv6(b"1:2:3:4:5:6:7:8:9").is_none());
+    assert!(parse_ipv6(b"1:2:3:4:5:6:7:8::").is_none());
+    assert!(parse_ipv6(b"2001::db8::1").is_none());
+    assert!(parse_ipv6(b"1::2:3:4:5:6:7:8").is_none());
+    assert!(parse_ipv6(b"gggg::1").is_none());
+    assert!(parse_ipv6(b"1.2.3.4::").is_none());
+    assert!(parse_ipv6(b"1:2:3:4:5:6:7:1.2.3.4").is_none());
+    assert!(bytes_eq(&parse_ipv6(b"1:2:3:4:5:6:192.0.2.4").unwrap(), &parse_ipv6(b"1:2:3:4:5:6:c000:204").unwrap()));
+
+    // Deterministic property: every sampled IPv6 address formats and parses
+    // back to the same sixteen bytes, including mapped and compressed forms.
+    let mut state = 0xFEDCBA9876543210u64;
+    for _ in 0..2000u32 {
+        let mut ip = Vec::new();
+        for _ in 0..16 {
+            let (next, value) = splitmix(state);
+            state = next;
+            ip.push((value % 256) as u8);
+        }
+        let text = format_ipv6(&ip).unwrap();
+        let back = parse_ipv6(&text).unwrap();
+        assert!(bytes_eq(&ip, &back));
+    }
+
+    assert!(bytes_eq(&parse_ip(b"10.0.0.1").unwrap(), &[10, 0, 0, 1]));
+    assert!(parse_ip(b"10.0.0.256").is_none());
+    assert!(bytes_eq(&parse_ip(b"2001:db8::1").unwrap(), &parse_ipv6(b"2001:db8::1").unwrap()));
+}
+
+#[test]
+fn pci_and_scsi_address_tests()
+    panics_only_if { ⊤ }
+{
+    // SlotFn: the cases from pci.rs's own tests.
+    let zero = slotfn_new(0, 0).unwrap();
+    assert!(bytes_eq(&format_slotfn(&zero), b"00.0"));
+    assert!(bytes_eq(
+        &format_slotfn(&parse_slotfn(b"00").unwrap()),
+        b"00.0"
+    ));
+    let max = slotfn_new(31, 7).unwrap();
+    assert!(parse_slotfn(b"1f.7") == Some(max));
+    assert!(slotfn_new(32, 0).is_none());
+    assert!(slotfn_new(0, 8).is_none());
+    assert!(parse_slotfn(b"20.0").is_none());
+    assert!(parse_slotfn(b"20").is_none());
+    assert!(parse_slotfn(b"xy.0").is_none());
+    assert!(parse_slotfn(b"00.8").is_none());
+    assert!(parse_slotfn(b"").is_none());
+    assert!(parse_slotfn(b"00.0.0").is_none());
+    assert!(parse_slotfn(b"00.0/").is_none());
+
+    // Every valid slot/function pair round-trips through its text.
+    for slot in 0..32u32 {
+        for function in 0..8u32 {
+            let sf = slotfn_new(slot, function).unwrap();
+            let back = parse_slotfn(&format_slotfn(&sf)).unwrap();
+            assert!(back == sf);
+        }
+    }
+
+    // PCI addresses: the cases from pci.rs's own tests.
+    let addr = pci_address_new(0, 0, zero);
+    assert!(bytes_eq(&format_pci_address(&addr), b"0000:00:00.0"));
+    assert!(parse_pci_address(b"0000:00:00.0").unwrap() == addr);
+    let addr_max = pci_address_new(65535, 255, max);
+    assert!(bytes_eq(&format_pci_address(&addr_max), b"ffff:ff:1f.7"));
+    assert!(parse_pci_address(b"ffff:ff:1f.7").unwrap() == addr_max);
+    assert!(parse_pci_address(b"10000:00:00.0").is_none());
+    assert!(parse_pci_address(b"0000:100:00.0").is_none());
+    assert!(parse_pci_address(b"0000:00:20.0").is_none());
+    assert!(parse_pci_address(b"0000:00:00.8").is_none());
+    assert!(parse_pci_address(b"xyz").is_none());
+    assert!(parse_pci_address(b"xyxy:xy:xy.z").is_none());
+    assert!(parse_pci_address(b"0000:00:00.0:00").is_none());
+
+    // PCI paths and dev-tree paths (linux_abi.rs's tests).
+    let sf3 = slotfn_new(3, 0).unwrap();
+    let sf4 = slotfn_new(4, 0).unwrap();
+    let sf5 = slotfn_new(5, 0).unwrap();
+    let path = vec![sf3, sf4, sf5];
+    assert!(bytes_eq(&format_pci_path(&path), b"03.0/04.0/05.0"));
+    let parsed_path = parse_pci_path(b"03/04/05").unwrap();
+    assert!(parsed_path.len() == 3 && parsed_path[0] == sf3 && parsed_path[1] == sf4 && parsed_path[2] == sf5);
+    assert!(parse_pci_path(b"").is_none());
+    assert!(parse_pci_path(b"//").is_none());
+    assert!(parse_pci_path(b"20").is_none());
+    assert!(parse_pci_path(b"00.8").is_none());
+
+    let (root, quiet) = pcipath_from_dev_tree_path(b"02/01").unwrap();
+    assert!(bytes_eq(&root, b"00") && quiet.len() == 2);
+    assert!(quiet[0].slot == 0x02 && quiet[1].slot == 0x01);
+    let (root, quiet) = pcipath_from_dev_tree_path(b"02/00/01").unwrap();
+    assert!(bytes_eq(&root, b"00") && quiet.len() == 3);
+    let (root, quiet) = pcipath_from_dev_tree_path(b"20/00/02").unwrap();
+    assert!(bytes_eq(&root, b"20") && quiet.len() == 2);
+    assert!(quiet[0].slot == 0x00 && quiet[1].slot == 0x02);
+
+    assert!(bytes_eq(&create_pci_root_bus_path(b"00"), b"/devices/pci0000:00"));
+    assert!(bytes_eq(&pci_root_bus_sysfs_path(b"00"), b"/sys/devices/pci0000:00"));
+
+    let mut buses = Vec::new();
+    buses.push(bytes_of(b"0000:00"));
+    buses.push(bytes_of(b"0000:01"));
+    let slots = vec![slotfn_new(0, 0).unwrap(), slotfn_new(0, 0).unwrap()];
+    assert!(bytes_eq(
+        &pci_sysfs_relpath(&buses, &slots).unwrap(),
+        b"/0000:00:00.0/0000:01:00.0"
+    ));
+    assert!(bytes_eq(
+        &pci_sysfs_path(b"00", &buses, &slots).unwrap(),
+        b"/sys/devices/pci0000:00/0000:00:00.0/0000:01:00.0"
+    ));
+
+    let sf6 = slotfn_new(6, 0).unwrap();
+    let addr6 = pci_address_new(0, 0, sf6);
+    assert!(pci_addr_from_sysfs_path(b"/sys/devices/pci0000:00/0000:00:06.0").unwrap() == addr6);
+    assert!(pci_addr_from_sysfs_path(b"/sys/devices/pci0000:00/0000:00:06.0/").unwrap() == addr6);
+    assert!(pci_addr_from_sysfs_path(b"/").is_none());
+    assert!(pci_addr_from_uevent_devpath(b"/devices/pci0000:00/0000:00:06.0").unwrap() == addr6);
+    assert!(pci_addr_from_uevent_devpath(b"/devices/pci0000:00/0000:00:06.0/").is_none());
+
+    assert!(bytes_eq(&pci_bus_tag(&pci_address_new(0, 1, zero)), b"0000:01"));
+    let mut same_bus = Vec::new();
+    same_bus.push(pci_address_new(0, 1, zero));
+    same_bus.push(pci_address_new(0, 1, sf3));
+    assert!(bytes_eq(&unique_pci_bus(&same_bus).unwrap(), b"0000:01"));
+    let mut two_buses = Vec::new();
+    two_buses.push(pci_address_new(0, 1, zero));
+    two_buses.push(pci_address_new(0, 2, zero));
+    assert!(unique_pci_bus(&two_buses).is_none());
+    assert!(unique_pci_bus(&[]).is_none());
+
+    // The kernel modalias forms, with and without subsystem ids.
+    let modalias = PciModalias {
+        vendor: 0x8086,
+        device: 0x153b,
+        subvendor: 0x1028,
+        subdevice: 0x0857,
+        base_class: 2,
+        sub_class: 0,
+        interface: 0,
+    };
+    let text = format_pci_modalias(&modalias);
+    assert!(bytes_eq(&text, b"pci:v00008086d0000153Bsv00001028sd00000857bc02sc00i00"));
+    assert!(parse_pci_modalias(&text).unwrap() == modalias);
+    let bare = PciModalias {
+        vendor: 0x8086,
+        device: 0x1000,
+        subvendor: 0,
+        subdevice: 0,
+        base_class: 2,
+        sub_class: 0,
+        interface: 0,
+    };
+    let bare_text = format_pci_modalias(&bare);
+    assert!(bytes_eq(&bare_text, b"pci:v00008086d00001000bc02sc00i00"));
+    assert!(parse_pci_modalias(&bare_text).unwrap() == bare);
+    assert!(parse_pci_modalias(b"pci:v00008086d00001000").is_none());
+    assert!(parse_pci_modalias(b"pci:v00008086d00001000bc02sc00i0").is_none());
+    assert!(parse_pci_modalias(b"usb:v0000").is_none());
+    assert!(parse_pci_modalias(b"pci:vGGGGGGGGd00001000bc02sc00i00").is_none());
+
+    // SCSI addresses and the handler's formats.
+    let scsi = parse_scsi_address(b"2:0").unwrap();
+    assert!(scsi.id == 2 && scsi.lun == 0 && scsi.host == 0 && scsi.channel == 0);
+    assert!(bytes_eq(&format_scsi_address(&scsi), b"2:0"));
+    assert!(bytes_eq(&format_scsi_core_address(&scsi), b"0:0:2:0"));
+    assert!(bytes_eq(&scsi_path_suffix(&scsi), b"/0:0:2:0"));
+    assert!(bytes_eq(&scsi_scan_data(&scsi), b"0 2 0"));
+    assert!(bytes_eq(&scsi_target_name(&scsi), b"target0:0:2"));
+    let scsi4 = parse_scsi_core_address(b"0:0:2:0").unwrap();
+    assert!(scsi4 == scsi);
+    assert!(parse_scsi_address(b"").is_none());
+    assert!(parse_scsi_address(b"0").is_none());
+    assert!(parse_scsi_address(b"0:0:0").is_none());
+    assert!(parse_scsi_address(b"a:0").is_none());
+    assert!(parse_scsi_core_address(b"0:0:2").is_none());
+}
+
+#[test]
+fn link_messages_match_expected_bytes()
+    panics_only_if { ⊤ }
+{
+    let bytes = link_get(2, 0x11223344, 0);
+    let expected: [u8; 32] = [
+        0x20, 0x00, 0x00, 0x00, 0x12, 0x00, 0x05, 0x00,
+        0x44, 0x33, 0x22, 0x11, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&bytes, &expected[0..32]));
+    let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages.len() == 1);
+    assert!(messages[0].header.msg_type == RTM_GETLINK);
+    assert!(messages[0].header.flags == FLAGS_REQUEST_ACK);
+    assert!(messages[0].header.seq == 0x11223344);
+    match &messages[0].body {
+        NlBody::Data(_) => {}
+        _ => panic!(),
+    }
+
+    let bytes = link_dump(9, 1);
+    let expected: [u8; 32] = [
+        0x20, 0x00, 0x00, 0x00, 0x12, 0x00, 0x01, 0x03,
+        0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&bytes, &expected[0..32]));
+
+    let bytes = link_get_by_name(b"lo", 5, 9);
+    let expected: [u8; 40] = [
+        0x28, 0x00, 0x00, 0x00, 0x12, 0x00, 0x05, 0x00,
+        0x05, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x07, 0x00, 0x03, 0x00, 0x6c, 0x6f, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&bytes, &expected[0..40]));
+
+    let spec = LinkSet {
+        index: 3,
+        name: bytes_of(b"eth0"),
+        mtu: Some(1500),
+        mac: Vec::new(),
+        arp: Some(true),
+        up: Some(true),
+        kind: Vec::new(),
+    };
+    let bytes = link_set_message(&spec, 0, 0);
+    let expected: [u8; 52] = [
+        0x34, 0x00, 0x00, 0x00, 0x13, 0x00, 0x05, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00, 0x00,
+        0x09, 0x00, 0x03, 0x00, 0x65, 0x74, 0x68, 0x30,
+        0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x04, 0x00,
+        0xdc, 0x05, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&bytes, &expected[0..52]));
+    let messages = parse_netlink_messages(&bytes).unwrap();
+    match &messages[0].body {
+        NlBody::Data(payload) => {
+            let info = decode_link(payload).unwrap();
+            assert!(info.index == 3);
+            assert!(info.mtu == Some(1500));
+            assert!(bytes_eq(&info.name, b"eth0"));
+            assert!(link_is_up(&info));
+            assert!(!link_noarp(&info));
+        }
+        _ => panic!(),
+    }
+
+    let bytes = link_set_arp(3, false, 0, 0);
+    let expected: [u8; 32] = [
+        0x20, 0x00, 0x00, 0x00, 0x13, 0x00, 0x05, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        0x80, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&bytes, &expected[0..32]));
+
+    let bytes = link_create_veth(b"veth0", b"veth1", 0, 0);
+    let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages[0].header.msg_type == RTM_NEWLINK);
+    assert!(messages[0].header.flags == FLAGS_CREATE);
+    match &messages[0].body {
+        NlBody::Data(payload) => {
+            let info = decode_link(payload).unwrap();
+            assert!(bytes_eq(&info.name, b"veth0"));
+            assert!(bytes_eq(&info.kind, b"veth"));
+            assert!(bytes_eq(&info.peer_name, b"veth1"));
+        }
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn address_route_neighbour_bytes_and_roundtrip()
+    panics_only_if { ⊤ }
+{
+    let spec = AddressSpec {
+        index: 2,
+        address: bytes_of(&[192, 168, 1, 5]),
+        prefix_len: 24,
+        flags: 0,
+        scope: 0,
+        broadcast: Vec::new(),
+        label: Vec::new(),
+        local: Vec::new(),
+    };
+    let bytes = address_replace(&spec, 1, 0).unwrap();
+    let expected: [u8; 40] = [
+        0x28, 0x00, 0x00, 0x00, 0x14, 0x00, 0x05, 0x05,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x18, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x01, 0x00, 0xc0, 0xa8, 0x01, 0x05,
+        0x08, 0x00, 0x02, 0x00, 0xc0, 0xa8, 0x01, 0x05,
+    ];
+    assert!(bytes_eq(&bytes, &expected[0..40]));
+    let messages = parse_netlink_messages(&bytes).unwrap();
+    match &messages[0].body {
+        NlBody::Data(payload) => {
+            let info = decode_address(payload).unwrap();
+            assert!(info.family == AF_INET);
+            assert!(info.prefix_len == 24);
+            assert!(info.index == 2);
+            assert!(bytes_eq(&info.address, &[192, 168, 1, 5]));
+            assert!(bytes_eq(&info.local, &[192, 168, 1, 5]));
+            assert!(bytes_eq(&address_text(&info).unwrap(), b"192.168.1.5"));
+        }
+        _ => panic!(),
+    }
+
+    let dump = address_dump(AF_INET, 0, 3, 0);
+    let expected: [u8; 24] = [
+        0x18, 0x00, 0x00, 0x00, 0x16, 0x00, 0x01, 0x03,
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&dump, &expected[0..24]));
+
+    // IPv4 address with broadcast, scope, flags and label.
+    let v4_flags = AddressSpec {
+        index: 4,
+        address: bytes_of(&[10, 0, 0, 2]),
+        prefix_len: 8,
+        flags: 0x100,
+        scope: RT_SCOPE_LINK,
+        broadcast: bytes_of(&[10, 255, 255, 255]),
+        label: bytes_of(b"eth0:1"),
+        local: Vec::new(),
+    };
+    let bytes = address_add(&v4_flags, 0, 0).unwrap();
+    let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages[0].header.flags == FLAGS_CREATE);
+    match &messages[0].body {
+        NlBody::Data(payload) => {
+            let info = decode_address(payload).unwrap();
+            assert!(info.flags == 0x100);
+            assert!(info.scope == RT_SCOPE_LINK);
+            assert!(bytes_eq(&info.label, b"eth0:1"));
+            assert!(bytes_eq(&info.broadcast, &[10, 255, 255, 255]));
+        }
+        _ => panic!(),
+    }
+    let bad = AddressSpec {
+        index: 1,
+        address: bytes_of(&[1, 2, 3, 4]),
+        prefix_len: 33,
+        flags: 0,
+        scope: 0,
+        broadcast: Vec::new(),
+        label: Vec::new(),
+        local: Vec::new(),
+    };
+    assert!(address_replace(&bad, 0, 0).is_none());
+
+    // IPv6 address replace.
+    let mut v6 = [0u8; 16];
+    v6[0] = 0x20;
+    v6[1] = 0x01;
+    v6[15] = 0x01;
+    let v6_spec = AddressSpec {
+        index: 5,
+        address: bytes_of(&v6),
+        prefix_len: 64,
+        flags: 0,
+        scope: RT_SCOPE_UNIVERSE,
+        broadcast: Vec::new(),
+        label: Vec::new(),
+        local: Vec::new(),
+    };
+    let bytes = address_replace(&v6_spec, 0, 0).unwrap();
+    let messages = parse_netlink_messages(&bytes).unwrap();
+    match &messages[0].body {
+        NlBody::Data(payload) => {
+            let info = decode_address(payload).unwrap();
+            assert!(info.family == AF_INET6);
+            assert!(bytes_eq(&info.address, &v6));
+            assert!(bytes_eq(&address_text(&info).unwrap(), b"2001::1"));
+        }
+        _ => panic!(),
+    }
+
+    // Route replace bytes.
+    let mut route = route_spec_basic(
+        AF_INET,
+        &[198, 51, 100, 0],
+        24,
+        &[192, 0, 2, 1],
+        5,
+        RT_SCOPE_UNIVERSE,
+        0,
+    );
+    route.mtu = 1400;
+    let bytes = route_replace(&route, 0, 0).unwrap();
+    let expected: [u8; 64] = [
+        0x40, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x05,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x18, 0x00, 0x00, 0xfe, 0x03, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x01, 0x00, 0xc6, 0x33, 0x64, 0x00,
+        0x08, 0x00, 0x05, 0x00, 0xc0, 0x00, 0x02, 0x01,
+        0x08, 0x00, 0x04, 0x00, 0x05, 0x00, 0x00, 0x00,
+        0x0c, 0x00, 0x08, 0x00, 0x08, 0x00, 0x02, 0x00,
+        0x78, 0x05, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&bytes, &expected[0..64]));
+    let messages = parse_netlink_messages(&bytes).unwrap();
+    match &messages[0].body {
+        NlBody::Data(payload) => {
+            let info = decode_route(payload).unwrap();
+            assert!(info.family == AF_INET);
+            assert!(info.dest_len == 24);
+            assert!(info.table == RT_TABLE_MAIN);
+            assert!(info.protocol == RTPROT_BOOT);
+            assert!(info.route_type == RTN_UNICAST);
+            assert!(bytes_eq(&info.dest, &[198, 51, 100, 0]));
+            assert!(bytes_eq(&info.gateway, &[192, 0, 2, 1]));
+            assert!(info.oif == 5);
+            assert!(info.mtu == Some(1400));
+            assert!(route_is_main(&info));
+            assert!(bytes_eq(&route_rust_destination(&info), b"0.0.0.0"));
+            assert!(bytes_eq(&route_rust_gateway(&info), b"192.0.2.1"));
+        }
+        _ => panic!(),
+    }
+
+    let route6 = route_spec_basic(AF_INET6, &parse_ipv6(b"2001:db8:1::").unwrap(), 48, &parse_ipv6(b"2001:db8::1").unwrap(), 2, RT_SCOPE_UNIVERSE, 0);
+    let bytes = route_replace(&route6, 0, 0).unwrap();
+    let messages = parse_netlink_messages(&bytes).unwrap();
+    match &messages[0].body {
+        NlBody::Data(payload) => {
+            let info = decode_route(payload).unwrap();
+            assert!(info.family == AF_INET6);
+            assert!(info.dest_len == 48);
+            assert!(bytes_eq(&route_rust_gateway(&info), b"2001:db8::1"));
+        }
+        _ => panic!(),
+    }
+
+    let dump = route_dump(AF_INET6, 0, 0);
+    let expected: [u8; 28] = [
+        0x1c, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x01, 0x03,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&dump, &expected[0..28]));
+
+    // Multipath route bytes and decode.
+    let mut mp_route = route_spec_basic(AF_INET, b"", 0, b"", 0, RT_SCOPE_UNIVERSE, 0);
+    let mut hop1 = MultipathNextHop {
+        ifindex: 2,
+        flags: 0,
+        hops: 0,
+        gateway: bytes_of(&[10, 0, 0, 1]),
+    };
+    let hop2 = MultipathNextHop {
+        ifindex: 3,
+        flags: 0,
+        hops: 0,
+        gateway: Vec::new(),
+    };
+    mp_route.multipath.push(hop1);
+    mp_route.multipath.push(hop2);
+    let bytes = route_replace(&mp_route, 0, 0).unwrap();
+    let expected: [u8; 56] = [
+        0x38, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x05,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0xfe, 0x03, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00,
+        0x1c, 0x00, 0x09, 0x00,
+        0x10, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x05, 0x00, 0x0a, 0x00, 0x00, 0x01,
+        0x08, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&bytes, &expected[0..56]));
+    let messages = parse_netlink_messages(&bytes).unwrap();
+    match &messages[0].body {
+        NlBody::Data(payload) => {
+            let info = decode_route(payload).unwrap();
+            assert!(info.multipath.len() == 2);
+            assert!(info.multipath[0].ifindex == 2);
+            assert!(bytes_eq(&info.multipath[0].gateway, &[10, 0, 0, 1]));
+            assert!(info.multipath[1].ifindex == 3);
+            assert!(info.multipath[1].gateway.is_empty());
+        }
+        _ => panic!(),
+    }
+    let mut hop_bad = MultipathNextHop {
+        ifindex: 9,
+        flags: 0,
+        hops: 0,
+        gateway: bytes_of(&[1, 2]),
+    };
+    let mut bad_mp = route_spec_basic(AF_INET, b"", 0, b"", 0, 0, 0);
+    bad_mp.multipath.push(hop_bad);
+    assert!(route_replace(&bad_mp, 0, 0).is_none());
+
+    // Neighbour replace bytes.
+    let neigh = NeighbourSpec {
+        index: 7,
+        address: bytes_of(&[192, 0, 2, 127]),
+        lladdr: bytes_of(&[0x6a, 0x92, 0x3a, 0x59, 0x70, 0xaa]),
+        state: 0x80,
+        flags: 0,
+        neigh_type: 0,
+    };
+    let bytes = neighbour_replace(&neigh, 0, 0).unwrap();
+    let expected: [u8; 48] = [
+        0x30, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x05, 0x05,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
+        0x80, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x01, 0x00, 0xc0, 0x00, 0x02, 0x7f,
+        0x0a, 0x00, 0x03, 0x00, 0x6a, 0x92, 0x3a, 0x59,
+        0x70, 0xaa, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&bytes, &expected[0..48]));
+    let messages = parse_netlink_messages(&bytes).unwrap();
+    match &messages[0].body {
+        NlBody::Data(payload) => {
+            let info = decode_neighbour(payload).unwrap();
+            assert!(info.family == AF_INET);
+            assert!(info.index == 7);
+            assert!(info.state == NUD_PERMANENT);
+            assert!(bytes_eq(&info.dst, &[192, 0, 2, 127]));
+            assert!(bytes_eq(&info.lladdr, &[0x6a, 0x92, 0x3a, 0x59, 0x70, 0xaa]));
+        }
+        _ => panic!(),
+    }
+    assert!(neighbour_state_from_proto(0) == NUD_PERMANENT);
+    assert!(neighbour_state_from_proto(0x21) == 0x21);
+    assert!(neighbour_flags_from_proto(0x1ff) == 0xff);
+}
+
+#[test]
+fn netlink_ack_error_done_and_attributes()
+    panics_only_if { ⊤ }
+{
+    let request = link_get(2, 7, 0);
+    // A literal NLMSG_ERROR ACK: error 0 then the original 16-byte header.
+    let expected: [u8; 36] = [
+        0x24, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x20, 0x00, 0x00, 0x00, 0x12, 0x00, 0x05, 0x00,
+        0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let mut payload = Vec::new();
+    payload = push_u32_le(payload, 0);
+    for i in 0..16 {
+        payload.push(request[i]);
+    }
+    let ack = build_message(NLMSG_ERROR, 0, 7, 0, &payload);
+    assert!(bytes_eq(&ack, &expected[0..36]));
+    let messages = parse_netlink_messages(&ack).unwrap();
+    match &messages[0].body {
+        NlBody::Error(error) => {
+            assert!(error.error == 0);
+            assert!(nl_error_is_ack(error.error));
+            assert!(nl_error_errno(error.error) == 0);
+            assert!(error.header.msg_type == RTM_GETLINK);
+            assert!(error.header.seq == 7);
+            assert!(error.extra.is_empty());
+        }
+        _ => panic!(),
+    }
+
+    // A failing error: -17 (EEXIST) and trailing original payload bytes.
+    let mut err_payload = Vec::new();
+    err_payload = push_u32_le(err_payload, 4294967279);
+    for i in 0..16 {
+        err_payload.push(request[i]);
+    }
+    err_payload.push(1);
+    err_payload.push(2);
+    let err_bytes = build_message(NLMSG_ERROR, 0, 7, 0, &err_payload);
+    let messages = parse_netlink_messages(&err_bytes).unwrap();
+    match &messages[0].body {
+        NlBody::Error(error) => {
+            assert!(error.error == -17);
+            assert!(!nl_error_is_ack(error.error));
+            assert!(nl_error_errno(error.error) == 17);
+            assert!(error.extra.len() == 2 && error.extra[0] == 1 && error.extra[1] == 2);
+        }
+        _ => panic!(),
+    }
+
+    // NLMSG_DONE empty and with an error word.
+    let done = build_message(NLMSG_DONE, NLM_F_MULTI, 7, 0, &[]);
+    let expected_done: [u8; 16] = [
+        0x10, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00,
+        0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert!(bytes_eq(&done, &expected_done[0..16]));
+    let messages = parse_netlink_messages(&done).unwrap();
+    match &messages[0].body {
+        NlBody::Done(done_body) => assert!(done_body.error == 0),
+        _ => panic!(),
+    }
+    let done_word = build_message(NLMSG_DONE, NLM_F_MULTI, 7, 0, &[0, 0, 0, 0]);
+    assert!(done_word.len() == 20);
+    let messages = parse_netlink_messages(&done_word).unwrap();
+    match &messages[0].body {
+        NlBody::Done(done_body) => assert!(done_body.error == 0),
+        _ => panic!(),
+    }
+
+    // Two messages in one buffer.
+    let mut both = Vec::new();
+    for i in 0..request.len() {
+        both.push(request[i]);
+    }
+    for i in 0..done.len() {
+        both.push(done[i]);
+    }
+    let messages = parse_netlink_messages(&both).unwrap();
+    assert!(messages.len() == 2);
+
+    // Attributes: nested, flagged, unknown type, trailing pad.
+    let mut attrs = Vec::new();
+    attrs = put_attr_cstr(attrs, IFLA_IFNAME, b"lo");
+    attrs = put_attr_u32(attrs, IFLA_MTU, 65536);
+    let parsed = parse_attrs(&attrs).unwrap();
+    assert!(parsed.len() == 2);
+    assert!(parsed[0].kind == IFLA_IFNAME && !parsed[0].nested);
+    assert!(bytes_eq(&attr_text(&parsed[0].data), b"lo"));
+    assert!(attr_u32(&parsed[1].data) == Some(65536));
+    let data = parsed[0].data.clone();
+    assert!(data.len() == 3 && data[2] == 0);
+
+    let raw: [u8; 8] = [0x08, 0x00, 0x34, 0xd2, 0x01, 0x02, 0x03, 0x04];
+    let parsed = parse_attrs(&raw).unwrap();
+    assert!(parsed.len() == 1);
+    assert!(parsed[0].kind == 0x1234);
+    assert!(parsed[0].nested);
+    assert!(parsed[0].net_byteorder);
+    assert!(bytes_eq(&parsed[0].data, &[1, 2, 3, 4]));
+
+    let nested_payload = put_attr_cstr(Vec::new(), IFLA_INFO_KIND, b"veth");
+    let nested = put_attr_nested(Vec::new(), IFLA_LINKINFO, &nested_payload);
+    let parsed = parse_attrs(&nested).unwrap();
+    assert!(parsed.len() == 1 && parsed[0].kind == IFLA_LINKINFO);
+    let inner = parse_attrs(&parsed[0].data).unwrap();
+    assert!(inner.len() == 1 && bytes_eq(&attr_text(&inner[0].data), b"veth"));
+
+    // Malformed attributes are refused, never trap.
+    assert!(parse_attrs(&[0x03, 0x00, 0x01, 0x00]).is_none());
+    assert!(parse_attrs(&[0x08, 0x00, 0x01, 0x00, 1, 2, 3]).is_none());
+    assert!(parse_attrs(&[0x05, 0x00, 0x01, 0x00, 1, 2, 0, 0, 0]).is_none());
+    assert!(parse_attrs(&[0x04, 0x00, 0x01]).is_none());
+    let ending_no_pad = [0x05, 0x00, 0x01, 0x00, 9];
+    assert!(parse_attrs(&ending_no_pad).is_some());
+}
+
+#[test]
+fn uevent_parsing_and_matchers()
+    panics_only_if { ⊤ }
+{
+    let raw = b"add@/devices/pci0000:00/0000:00:07.0\0ACTION=add\0DEVPATH=/devices/pci0000:00/0000:00:07.0\0SUBSYSTEM=block\0DEVNAME=sda\0MAJOR=8\0MINOR=0\0SEQNUM=42\0INTERFACE=eth0\0OTHER=x\0";
+    let event = parse_uevent(raw).unwrap();
+    assert!(bytes_eq(&event.action, b"add"));
+    assert!(bytes_eq(&event.devpath, b"/devices/pci0000:00/0000:00:07.0"));
+    assert!(bytes_eq(&event.subsystem, b"block"));
+    assert!(bytes_eq(&event.devname, b"sda"));
+    assert!(uevent_major(&event) == Some(8));
+    assert!(uevent_minor(&event) == Some(0));
+    assert!(uevent_seqnum(&event) == Some(42));
+    assert!(bytes_eq(&event.interface, b"eth0"));
+    assert!(bytes_eq(&uevent_property(&event, b"OTHER").unwrap(), b"x"));
+    assert!(!uevent_is_remove(&event));
+    assert!(uevent_is_add(&event));
+    assert!(parse_uevent_datagram(raw, 0).is_some());
+    assert!(parse_uevent_datagram(raw, 1).is_none());
+    assert!(parse_uevent_datagram(raw, 4294967295).is_none());
+    assert!(parse_uevent(&[0xff, 0, 0xfe]).is_none());
+    assert!(valid_utf8(b"ascii"));
+    assert!(valid_utf8(&[0xc3, 0xa9]));
+    assert!(!valid_utf8(&[0xc0, 0x80]));
+    assert!(!valid_utf8(&[0xed, 0xa0, 0x80]));
+    assert!(!valid_utf8(&[0xf4, 0x90, 0x80, 0x80]));
+    assert!(!valid_utf8(&[0xe2, 0x82]));
+
+    // The uevent is re-encoded and parsed again with the same fields.
+    let encoded = encode_uevent(&event);
+    let again = parse_uevent(&encoded).unwrap();
+    assert!(bytes_eq(&again.action, b"add"));
+    assert!(bytes_eq(&again.devpath, &event.devpath));
+    assert!(bytes_eq(&again.devname, b"sda"));
+    assert!(uevent_seqnum(&again) == Some(42));
+
+    // Message without the action@devpath prefix still decodes by keys.
+    let plain = b"ACTION=remove\0DEVPATH=/devices/x\0SUBSYSTEM=net\0";
+    let removed = parse_uevent(plain).unwrap();
+    assert!(uevent_is_remove(&removed));
+    assert!(bytes_eq(&removed.devpath, b"/devices/x"));
+    assert!(bytes_eq(&removed.subsystem, b"net"));
+
+    // ScsiBlockMatcher cases from scsi_device_handler.rs.
+    let scsi_devpath = b"/devices/pci0000:00/0000:00:00.0/virtio0/host0/target0:0:0/0:0:0:0/block/sda";
+    let mut scsi_uev = Uevent {
+        action: bytes_of(b"add"),
+        devpath: bytes_of(scsi_devpath),
+        devname: bytes_of(b"sda"),
+        subsystem: bytes_of(b"block"),
+        seqnum: Vec::new(),
+        interface: Vec::new(),
+        major: Vec::new(),
+        minor: Vec::new(),
+        properties: Vec::new(),
+    };
+    assert!(uevent_matches_scsi_block(&scsi_uev, b"0:0"));
+    assert!(!uevent_matches_scsi_block(&scsi_uev, b"2:0"));
+    scsi_uev.devpath = bytes_of(b"/devices/pci0000:00/0000:00:00.0/virtio0/host0/target0:0:1/0:0:1:0/block/sdc");
+    scsi_uev.devname = bytes_of(b"sdc");
+    assert!(!uevent_matches_scsi_block(&scsi_uev, b"0:0"));
+    assert!(uevent_matches_scsi_block(&scsi_uev, b"1:0"));
+    scsi_uev.devpath = bytes_of(b"/devices/pci0000:00/0000:00:00.0/virtio0/host0/target0:0:0/0:0:0:0/block/sda/sda1");
+    scsi_uev.devname = bytes_of(b"sda1");
+    assert!(!uevent_matches_scsi_block(&scsi_uev, b"0:0"));
+    scsi_uev.devpath = bytes_of(scsi_devpath);
+    scsi_uev.devname = bytes_of(b"sda");
+    scsi_uev.subsystem = bytes_of(b"net");
+    assert!(!uevent_matches_scsi_block(&scsi_uev, b"0:0"));
+
+    // VirtioBlkPciMatcher / NetPciMatcher / VfioMatcher / block suffix.
+    let mut blk = Uevent {
+        action: bytes_of(b"add"),
+        devpath: bytes_of(b"/devices/pci0000:00/0000:00:0a.0/virtio4/block/vda"),
+        devname: bytes_of(b"vda"),
+        subsystem: bytes_of(b"block"),
+        seqnum: Vec::new(),
+        interface: Vec::new(),
+        major: Vec::new(),
+        minor: Vec::new(),
+        properties: Vec::new(),
+    };
+    assert!(uevent_matches_virtio_blk_pci(&blk, b"/devices/pci0000:00/0000:00:0a.0"));
+    assert!(!uevent_matches_virtio_blk_pci(&blk, b"/devices/pci0000:00/0000:00:0b.0"));
+    assert!(uevent_matches_block_suffix(&blk, b"vda"));
+    assert!(!uevent_matches_block_suffix(&blk, b"vdb"));
+    blk.devpath = bytes_of(b"/devices/pci0000:00/0000:00:0a.0/virtio4/block/vda/vda1");
+    assert!(!uevent_matches_virtio_blk_pci(&blk, b"/devices/pci0000:00/0000:00:0a.0"));
+
+    let mut net = Uevent {
+        action: bytes_of(b"add"),
+        devpath: bytes_of(b"/devices/pci0000:00/0000:00:07.0/net/eth0"),
+        devname: bytes_of(b"eth0"),
+        subsystem: bytes_of(b"net"),
+        seqnum: Vec::new(),
+        interface: bytes_of(b"eth0"),
+        major: Vec::new(),
+        minor: Vec::new(),
+        properties: Vec::new(),
+    };
+    assert!(uevent_matches_pci_net(&net, b"/devices/pci0000:00/0000:00:07.0"));
+    assert!(!uevent_matches_pci_net(&net, b"/devices/pci0000:00/0000:00:08.0"));
+    net.interface = Vec::new();
+    assert!(!uevent_matches_pci_net(&net, b"/devices/pci0000:00/0000:00:07.0"));
+    net.interface = bytes_of(b"eth0");
+    net.action = bytes_of(b"remove");
+    assert!(!uevent_matches_pci_net(&net, b"/devices/pci0000:00/0000:00:07.0"));
+
+    let vfio = Uevent {
+        action: bytes_of(b"add"),
+        devpath: bytes_of(b"/devices/virtual/vfio/12"),
+        devname: bytes_of(b"vfio"),
+        subsystem: bytes_of(b"vfio"),
+        seqnum: Vec::new(),
+        interface: Vec::new(),
+        major: Vec::new(),
+        minor: Vec::new(),
+        properties: Vec::new(),
+    };
+    assert!(uevent_matches_vfio(&vfio, 12));
+    assert!(!uevent_matches_vfio(&vfio, 13));
+    assert!(uevent_matches_devpath(&vfio, b"/devices/virtual/vfio/12"));
+    assert!(!uevent_matches_devpath(&vfio, b"/devices/virtual/vfio/1"));
+}
+
+#[test]
+fn device_paths_and_sockaddr_nl()
+    panics_only_if { ⊤ }
+{
+    assert!(bytes_eq(&device_node_path(b"sda"), b"/dev/sda"));
+    assert!(bytes_eq(&sysfs_net_path(b"eth0"), b"/sys/class/net/eth0"));
+    assert!(bytes_eq(&sysfs_scsi_host_scan_path(b"host0"), b"/sys/class/scsi_host/host0/scan"));
+    let sf = pci_address_new(0, 2, slotfn_new(0, 0).unwrap());
+    assert!(bytes_eq(&pci_device_sysfs_dir(&sf), b"/sys/bus/pci/devices/0000:02:00.0"));
+    assert!(bytes_eq(&pci_iommu_group_sysfs_path(&sf), b"/sys/bus/pci/devices/0000:02:00.0/iommu_group"));
+    assert!(bytes_eq(&vfio_devpath(12), b"/devices/virtual/vfio/12"));
+
+    let sa = sockaddr_nl(0, 1);
+    assert!(sa.len() == 12);
+    assert!(sa[0] == 16 && sa[1] == 0 && sa[2] == 0 && sa[3] == 0);
+    assert!(sa[4] == 0 && sa[5] == 0 && sa[6] == 0 && sa[7] == 0);
+    assert!(sa[8] == 1 && sa[9] == 0 && sa[10] == 0 && sa[11] == 0);
+    let parsed = parse_sockaddr_nl(&sa).unwrap();
+    assert!(parsed.family == AF_NETLINK && parsed.pid == 0 && parsed.groups == 1);
+    let mut bad = Vec::new();
+    bad.push(2);
+    bad.push(0);
+    for _ in 0..10 {
+        bad.push(0);
+    }
+    assert!(parse_sockaddr_nl(&bad).is_none());
+    assert!(parse_sockaddr_nl(&sa[0..11]).is_none());
+    assert!(uevent_sender_is_kernel(0));
+    assert!(!uevent_sender_is_kernel(1));
+}
+
+#[test]
+fn decoder_truncation_bad_length_and_unknown_types()
+    panics_only_if { ⊤ }
+{
+    // Truncated or malformed headers.
+    assert!(parse_nlmsghdr(&[]).is_none());
+    assert!(parse_nlmsghdr(&[0u8; 15]).is_none());
+    let mut bad = [0u8; 16];
+    bad[0] = 15; // length below 16
+    assert!(parse_nlmsghdr(&bad).is_none());
+    let mut ok = [0u8; 16];
+    ok[0] = 16;
+    ok[4] = 0x34;
+    ok[5] = 0x12;
+    assert!(parse_nlmsghdr(&ok).unwrap().msg_type == 0x1234);
+
+    assert!(parse_netlink_messages(&[]).unwrap().is_empty());
+    assert!(parse_netlink_messages(&[0u8; 15]).is_none());
+    assert!(parse_netlink_messages(&bad).is_none());
+    // A length past the end, and a trailing fragment.
+    let mut past = [0u8; 16];
+    past[0] = 20;
+    assert!(parse_netlink_messages(&past).is_none());
+    let mut frag = [0u8; 17];
+    frag[0] = 16;
+    frag[4] = 0x12;
+    assert!(parse_netlink_messages(&frag).is_none());
+    // Unknown message type (below RTM_BASE and in the RTM range): both are
+    // preserved, never refused.
+    let unknown_low = build_message(9, 0, 0, 0, &[1, 2, 3, 4]);
+    let messages = parse_netlink_messages(&unknown_low).unwrap();
+    match &messages[0].body {
+        NlBody::Unknown(data) => assert!(bytes_eq(data, &[1, 2, 3, 4])),
+        _ => panic!(),
+    }
+    let unknown_high = build_message(0x1234, 0, 0, 0, &[5, 6]);
+    let messages = parse_netlink_messages(&unknown_high).unwrap();
+    match &messages[0].body {
+        NlBody::Data(data) => assert!(bytes_eq(data, &[5, 6])),
+        _ => panic!(),
+    }
+    // Malformed ERROR and DONE bodies.
+    let short_error = build_message(NLMSG_ERROR, 0, 0, 0, &[0u8; 19]);
+    assert!(parse_netlink_messages(&short_error).is_none());
+    let short_done = build_message(NLMSG_DONE, 0, 0, 0, &[0, 0]);
+    assert!(parse_netlink_messages(&short_done).is_none());
+    assert!(decode_nlmsgerr(&[0u8; 19]).is_none());
+    assert!(decode_done(&[0, 0]).is_none());
+    assert!(decode_done(&[]).unwrap().error == 0);
+    assert!(parse_netlink_messages(&build_message(NLMSG_NOOP, 0, 0, 0, &[])).is_some());
+    assert!(parse_netlink_messages(&build_message(NLMSG_OVERRUN, 0, 0, 0, &[])).is_some());
+
+    // Fixed-body decoders refuse truncated headers and malformed trailers.
+    assert!(parse_ifinfomsg(&[0u8; 15]).is_none());
+    assert!(parse_ifaddrmsg(&[0u8; 7]).is_none());
+    assert!(parse_rtmsg(&[0u8; 11]).is_none());
+    assert!(parse_ndmsg(&[0u8; 11]).is_none());
+    assert!(decode_link(&[0u8; 15]).is_none());
+    assert!(decode_link(&[0u8; 16]).is_some());
+    assert!(decode_address(&[0u8; 7]).is_none());
+    assert!(decode_address(&[0u8; 8]).is_some());
+    assert!(decode_route(&[0u8; 11]).is_none());
+    assert!(decode_route(&[0u8; 12]).is_some());
+    assert!(decode_neighbour(&[0u8; 11]).is_none());
+    assert!(decode_neighbour(&[0u8; 12]).is_some());
+    // A malformed nested attribute inside a link-info message is refused.
+    let mut bad_link_payload = ifinfomsg_bytes(AF_UNSPEC, 0, 1, 0, 0);
+    let bad_nested: [u8; 6] = [0x03, 0x00, 0x01, 0x00, 0x00, 0x00];
+    bad_link_payload = put_attr_data(bad_link_payload, IFLA_LINKINFO, &bad_nested);
+    assert!(decode_link(&bad_link_payload).is_none());
+    // Malformed multipath blocks.
+    assert!(parse_multipath(&[]).unwrap().is_empty());
+    assert!(parse_multipath(&[0u8; 7]).is_none());
+    let bad_hop: [u8; 8] = [0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+    assert!(parse_multipath(&bad_hop).is_none());
+    let long_hop: [u8; 8] = [0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
+    assert!(parse_multipath(&long_hop).is_none());
+    let bad_hop_attr: [u8; 16] = [
+        0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x03, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert!(parse_multipath(&bad_hop_attr).is_none());
+    // Malformed nested metrics in a route.
+    let mut bad_route_payload = rtmsg_bytes(AF_INET, 0, 0, 0, RT_TABLE_MAIN, RTPROT_BOOT, 0, RTN_UNICAST, 0);
+    bad_route_payload = put_attr_data(bad_route_payload, RTA_METRICS, &[0x03, 0x00, 0x02, 0x00]);
+    assert!(decode_route(&bad_route_payload).is_none());
+    // Unknown attributes survive decode and do not make a message fail.
+    let mut with_unknown = ifinfomsg_bytes(AF_UNSPEC, 0, 1, 0, 0);
+    with_unknown = put_attr_data(with_unknown, 0x3fff, &[9, 8, 7, 6]);
+    assert!(decode_link(&with_unknown).unwrap().attrs.len() == 1);
+}
+
+#[test]
+fn deterministic_fuzz_every_decoder_is_total()
+    panics_only_if { ⊤ }
+{
+    let mut state = 0x243F6A8885A308D3u64;
+    for round in 0..8000u32 {
+        let (next, pick) = splitmix(state);
+        state = next;
+        let length = (pick % 80) as usize;
+        let mut bytes = Vec::new();
+        for _ in 0..length {
+            let (next2, value) = splitmix(state);
+            state = next2;
+            bytes.push((value % 256) as u8);
+        }
+        let _ = parse_nlmsghdr(&bytes);
+        let _ = parse_netlink_messages(&bytes);
+        let _ = parse_attrs(&bytes);
+        let _ = decode_nlmsgerr(&bytes);
+        let _ = decode_done(&bytes);
+        let _ = decode_nl_body(24, &bytes);
+        let _ = parse_ifinfomsg(&bytes);
+        let _ = parse_ifaddrmsg(&bytes);
+        let _ = parse_rtmsg(&bytes);
+        let _ = parse_ndmsg(&bytes);
+        let _ = decode_link(&bytes);
+        let _ = decode_address(&bytes);
+        let _ = decode_route(&bytes);
+        let _ = decode_neighbour(&bytes);
+        let _ = parse_multipath(&bytes);
+        let _ = parse_uevent(&bytes);
+        let _ = parse_uevent_datagram(&bytes, 0);
+        let _ = parse_sockaddr_nl(&bytes);
+        let _ = parse_ipv4(&bytes);
+        let _ = parse_ipv6(&bytes);
+        let _ = parse_ip(&bytes);
+        let _ = parse_mac_address(&bytes);
+        let _ = parse_slotfn(&bytes);
+        let _ = parse_pci_address(&bytes);
+        let _ = parse_pci_path(&bytes);
+        let _ = pcipath_from_dev_tree_path(&bytes);
+        let _ = pci_addr_from_sysfs_path(&bytes);
+        let _ = pci_addr_from_uevent_devpath(&bytes);
+        let _ = parse_pci_modalias(&bytes);
+        let _ = parse_scsi_address(&bytes);
+        let _ = parse_scsi_core_address(&bytes);
+        let _ = format_address(&bytes);
+        let _ = format_ip(&bytes);
+        let _ = valid_utf8(&bytes);
+        // Mutations of a valid link message exercise the parsers deeper.
+        if round % 4 == 0 {
+            let mut valid = link_get(2, round, 0);
+            if !valid.is_empty() {
+                let (next3, place) = splitmix(state);
+                state = next3;
+                let at = (place % (valid.len() as u64)) as usize;
+                valid[at] = (place % 256) as u8;
+            }
+            let _ = parse_netlink_messages(&valid);
+        }
+        if round % 4 == 1 {
+            let mut valid = link_set_name(3, b"eth0", round, 0);
+            let (next3, place) = splitmix(state);
+            state = next3;
+            let at = (place % (valid.len() as u64)) as usize;
+            valid[at] = (place % 256) as u8;
+            let _ = parse_netlink_messages(&valid);
+        }
+    }
+}

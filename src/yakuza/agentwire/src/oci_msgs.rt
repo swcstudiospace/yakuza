@@ -1,0 +1,1447 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The typed messages from oci.proto (inventory §2.7: 31 shapes).
+
+use crate::{
+    bool_field, decode_schema, decode_string_pairs, encode_string_pairs, field_bytes,
+    int64_field, put_bytes_field, put_field_bool, put_field_i64, put_field_string,
+    put_field_u32, put_field_uint, put_repeated_strings, put_repeated_u32, repeated_bytes,
+    repeated_u32_field, text_field, u32_field, varint_field, StringPair, MSG_BOX, MSG_HOOK,
+    MSG_HOOKS, MSG_LINUX, MSG_LINUX_BLOCK_IO, MSG_LINUX_CAPABILITIES, MSG_LINUX_CPU,
+    MSG_LINUX_DEVICE, MSG_LINUX_DEVICE_CGROUP, MSG_LINUX_HUGEPAGE_LIMIT, MSG_LINUX_ID_MAPPING,
+    MSG_LINUX_INTERFACE_PRIORITY, MSG_LINUX_INTEL_RDT, MSG_LINUX_MEMORY, MSG_LINUX_NAMESPACE,
+    MSG_LINUX_NETWORK, MSG_LINUX_PIDS, MSG_LINUX_RESOURCES, MSG_LINUX_SECCOMP,
+    MSG_LINUX_SECCOMP_ARG, MSG_LINUX_SYSCALL, MSG_LINUX_THROTTLE_DEVICE, MSG_LINUX_WEIGHT_DEVICE,
+    MSG_MOUNT, MSG_POSIX_RLIMIT, MSG_PROCESS, MSG_ROOT, MSG_SOLARIS, MSG_SPEC, MSG_USER,
+    MSG_WINDOWS,
+};
+
+/// `Spec`.
+#[derive(Clone, Drop)]
+pub struct Spec {
+    pub version: Vec<u8>,
+    pub process: Option<Process>,
+    pub root: Option<Root>,
+    pub hostname: Vec<u8>,
+    pub mounts: Vec<Mount>,
+    pub hooks: Option<Hooks>,
+    pub annotations: Vec<StringPair>,
+    pub linux: Option<Linux>,
+    pub solaris: Option<Solaris>,
+    pub windows: Option<Windows>,
+}
+
+pub fn decode_spec(bytes: &[u8]) -> Option<Spec> {
+    let fields = match decode_schema(MSG_SPEC, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let process = match field_bytes(&fields, 2) {
+        Some(data) => match decode_process(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let root = match field_bytes(&fields, 3) {
+        Some(data) => match decode_root(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let mut mounts = Vec::new();
+    let encoded_mounts = repeated_bytes(&fields, 5);
+    for i in 0..encoded_mounts.len() {
+        match decode_mount(encoded_mounts[i].as_slice()) {
+            Some(value) => mounts.push(value),
+            None => return None,
+        }
+    }
+    let hooks = match field_bytes(&fields, 6) {
+        Some(data) => match decode_hooks(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let annotations = match decode_string_pairs(&fields, 7) {
+        Some(pairs) => pairs,
+        None => return None,
+    };
+    let linux = match field_bytes(&fields, 8) {
+        Some(data) => match decode_linux(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let solaris = match field_bytes(&fields, 9) {
+        Some(data) => match decode_solaris(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let windows = match field_bytes(&fields, 10) {
+        Some(data) => match decode_windows(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(Spec {
+        version: text_field(&fields, 1),
+        process: process,
+        root: root,
+        hostname: text_field(&fields, 4),
+        mounts: mounts,
+        hooks: hooks,
+        annotations: annotations,
+        linux: linux,
+        solaris: solaris,
+        windows: windows,
+    })
+}
+
+pub fn encode_spec(message: &Spec) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.version);
+    if let Some(inner) = &message.process {
+        let body = encode_process(inner);
+        out = put_bytes_field(out, 2, &body);
+    }
+    if let Some(inner) = &message.root {
+        let body = encode_root(inner);
+        out = put_bytes_field(out, 3, &body);
+    }
+    out = put_field_string(out, 4, &message.hostname);
+    for i in 0..message.mounts.len() {
+        let body = encode_mount(&message.mounts[i]);
+        out = put_bytes_field(out, 5, &body);
+    }
+    if let Some(inner) = &message.hooks {
+        let body = encode_hooks(inner);
+        out = put_bytes_field(out, 6, &body);
+    }
+    out = encode_string_pairs(out, 7, &message.annotations);
+    if let Some(inner) = &message.linux {
+        let body = encode_linux(inner);
+        out = put_bytes_field(out, 8, &body);
+    }
+    if let Some(inner) = &message.solaris {
+        let body = encode_solaris(inner);
+        out = put_bytes_field(out, 9, &body);
+    }
+    if let Some(inner) = &message.windows {
+        let body = encode_windows(inner);
+        out = put_bytes_field(out, 10, &body);
+    }
+    out
+}
+
+/// `Process`.
+#[derive(Clone, Drop)]
+pub struct Process {
+    pub terminal: bool,
+    pub console_size: Option<Box>,
+    pub user: Option<User>,
+    pub args: Vec<Vec<u8>>,
+    pub env: Vec<Vec<u8>>,
+    pub cwd: Vec<u8>,
+    pub capabilities: Option<LinuxCapabilities>,
+    pub rlimits: Vec<POSIXRlimit>,
+    pub no_new_privileges: bool,
+    pub apparmor_profile: Vec<u8>,
+    pub oom_score_adj: i64,
+    pub selinux_label: Vec<u8>,
+}
+
+pub fn decode_process(bytes: &[u8]) -> Option<Process> {
+    let fields = match decode_schema(MSG_PROCESS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let console_size = match field_bytes(&fields, 2) {
+        Some(data) => match decode_box(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let user = match field_bytes(&fields, 3) {
+        Some(data) => match decode_user(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let capabilities = match field_bytes(&fields, 7) {
+        Some(data) => match decode_linux_capabilities(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let mut rlimits = Vec::new();
+    let encoded_rlimits = repeated_bytes(&fields, 8);
+    for i in 0..encoded_rlimits.len() {
+        match decode_posix_rlimit(encoded_rlimits[i].as_slice()) {
+            Some(value) => rlimits.push(value),
+            None => return None,
+        }
+    }
+    Some(Process {
+        terminal: bool_field(&fields, 1),
+        console_size: console_size,
+        user: user,
+        args: repeated_bytes(&fields, 4),
+        env: repeated_bytes(&fields, 5),
+        cwd: text_field(&fields, 6),
+        capabilities: capabilities,
+        rlimits: rlimits,
+        no_new_privileges: bool_field(&fields, 9),
+        apparmor_profile: text_field(&fields, 10),
+        oom_score_adj: int64_field(&fields, 11),
+        selinux_label: text_field(&fields, 12),
+    })
+}
+
+pub fn encode_process(message: &Process) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bool(out, 1, message.terminal);
+    if let Some(inner) = &message.console_size {
+        let body = encode_box(inner);
+        out = put_bytes_field(out, 2, &body);
+    }
+    if let Some(inner) = &message.user {
+        let body = encode_user(inner);
+        out = put_bytes_field(out, 3, &body);
+    }
+    out = put_repeated_strings(out, 4, &message.args);
+    out = put_repeated_strings(out, 5, &message.env);
+    out = put_field_string(out, 6, &message.cwd);
+    if let Some(inner) = &message.capabilities {
+        let body = encode_linux_capabilities(inner);
+        out = put_bytes_field(out, 7, &body);
+    }
+    for i in 0..message.rlimits.len() {
+        let body = encode_posix_rlimit(&message.rlimits[i]);
+        out = put_bytes_field(out, 8, &body);
+    }
+    out = put_field_bool(out, 9, message.no_new_privileges);
+    out = put_field_string(out, 10, &message.apparmor_profile);
+    out = put_field_i64(out, 11, message.oom_score_adj);
+    out = put_field_string(out, 12, &message.selinux_label);
+    out
+}
+
+/// `Box`.
+#[derive(Clone, Drop)]
+pub struct Box {
+    pub height: u32,
+    pub width: u32,
+}
+
+pub fn decode_box(bytes: &[u8]) -> Option<Box> {
+    let fields = match decode_schema(MSG_BOX, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(Box {
+        height: u32_field(&fields, 1),
+        width: u32_field(&fields, 2),
+    })
+}
+
+pub fn encode_box(message: &Box) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_u32(out, 1, message.height);
+    out = put_field_u32(out, 2, message.width);
+    out
+}
+
+/// `User`.
+#[derive(Clone, Drop)]
+pub struct User {
+    pub uid: u32,
+    pub gid: u32,
+    pub additional_gids: Vec<u32>,
+    pub username: Vec<u8>,
+}
+
+pub fn decode_user(bytes: &[u8]) -> Option<User> {
+    let fields = match decode_schema(MSG_USER, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let additional_gids = match repeated_u32_field(&fields, 3) {
+        Some(values) => values,
+        None => return None,
+    };
+    Some(User {
+        uid: u32_field(&fields, 1),
+        gid: u32_field(&fields, 2),
+        additional_gids: additional_gids,
+        username: text_field(&fields, 4),
+    })
+}
+
+pub fn encode_user(message: &User) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_u32(out, 1, message.uid);
+    out = put_field_u32(out, 2, message.gid);
+    out = put_repeated_u32(out, 3, &message.additional_gids);
+    out = put_field_string(out, 4, &message.username);
+    out
+}
+
+/// `LinuxCapabilities`.
+#[derive(Clone, Drop)]
+pub struct LinuxCapabilities {
+    pub bounding: Vec<Vec<u8>>,
+    pub effective: Vec<Vec<u8>>,
+    pub inheritable: Vec<Vec<u8>>,
+    pub permitted: Vec<Vec<u8>>,
+    pub ambient: Vec<Vec<u8>>,
+}
+
+pub fn decode_linux_capabilities(bytes: &[u8]) -> Option<LinuxCapabilities> {
+    let fields = match decode_schema(MSG_LINUX_CAPABILITIES, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxCapabilities {
+        bounding: repeated_bytes(&fields, 1),
+        effective: repeated_bytes(&fields, 2),
+        inheritable: repeated_bytes(&fields, 3),
+        permitted: repeated_bytes(&fields, 4),
+        ambient: repeated_bytes(&fields, 5),
+    })
+}
+
+pub fn encode_linux_capabilities(message: &LinuxCapabilities) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_repeated_strings(out, 1, &message.bounding);
+    out = put_repeated_strings(out, 2, &message.effective);
+    out = put_repeated_strings(out, 3, &message.inheritable);
+    out = put_repeated_strings(out, 4, &message.permitted);
+    out = put_repeated_strings(out, 5, &message.ambient);
+    out
+}
+
+/// `POSIXRlimit`.
+#[derive(Clone, Drop)]
+pub struct POSIXRlimit {
+    pub type_name: Vec<u8>,
+    pub hard: u64,
+    pub soft: u64,
+}
+
+pub fn decode_posix_rlimit(bytes: &[u8]) -> Option<POSIXRlimit> {
+    let fields = match decode_schema(MSG_POSIX_RLIMIT, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(POSIXRlimit {
+        type_name: text_field(&fields, 1),
+        hard: varint_field(&fields, 2),
+        soft: varint_field(&fields, 3),
+    })
+}
+
+pub fn encode_posix_rlimit(message: &POSIXRlimit) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.type_name);
+    out = put_field_uint(out, 2, message.hard);
+    out = put_field_uint(out, 3, message.soft);
+    out
+}
+
+/// `Mount`.
+#[derive(Clone, Drop)]
+pub struct Mount {
+    pub destination: Vec<u8>,
+    pub source: Vec<u8>,
+    pub type_name: Vec<u8>,
+    pub options: Vec<Vec<u8>>,
+}
+
+pub fn decode_mount(bytes: &[u8]) -> Option<Mount> {
+    let fields = match decode_schema(MSG_MOUNT, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(Mount {
+        destination: text_field(&fields, 1),
+        source: text_field(&fields, 2),
+        type_name: text_field(&fields, 3),
+        options: repeated_bytes(&fields, 4),
+    })
+}
+
+pub fn encode_mount(message: &Mount) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.destination);
+    out = put_field_string(out, 2, &message.source);
+    out = put_field_string(out, 3, &message.type_name);
+    out = put_repeated_strings(out, 4, &message.options);
+    out
+}
+
+/// `Root`.
+#[derive(Clone, Drop)]
+pub struct Root {
+    pub path: Vec<u8>,
+    pub readonly: bool,
+}
+
+pub fn decode_root(bytes: &[u8]) -> Option<Root> {
+    let fields = match decode_schema(MSG_ROOT, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(Root {
+        path: text_field(&fields, 1),
+        readonly: bool_field(&fields, 2),
+    })
+}
+
+pub fn encode_root(message: &Root) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.path);
+    out = put_field_bool(out, 2, message.readonly);
+    out
+}
+
+/// `Hooks`.
+#[derive(Clone, Drop)]
+pub struct Hooks {
+    pub prestart: Vec<Hook>,
+    pub poststart: Vec<Hook>,
+    pub poststop: Vec<Hook>,
+    pub create_runtime: Vec<Hook>,
+    pub create_container: Vec<Hook>,
+    pub start_container: Vec<Hook>,
+}
+
+pub fn decode_hooks(bytes: &[u8]) -> Option<Hooks> {
+    let fields = match decode_schema(MSG_HOOKS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut prestart = Vec::new();
+    let encoded_prestart = repeated_bytes(&fields, 1);
+    for i in 0..encoded_prestart.len() {
+        match decode_hook(encoded_prestart[i].as_slice()) {
+            Some(value) => prestart.push(value),
+            None => return None,
+        }
+    }
+    let mut poststart = Vec::new();
+    let encoded_poststart = repeated_bytes(&fields, 2);
+    for i in 0..encoded_poststart.len() {
+        match decode_hook(encoded_poststart[i].as_slice()) {
+            Some(value) => poststart.push(value),
+            None => return None,
+        }
+    }
+    let mut poststop = Vec::new();
+    let encoded_poststop = repeated_bytes(&fields, 3);
+    for i in 0..encoded_poststop.len() {
+        match decode_hook(encoded_poststop[i].as_slice()) {
+            Some(value) => poststop.push(value),
+            None => return None,
+        }
+    }
+    let mut create_runtime = Vec::new();
+    let encoded_create_runtime = repeated_bytes(&fields, 4);
+    for i in 0..encoded_create_runtime.len() {
+        match decode_hook(encoded_create_runtime[i].as_slice()) {
+            Some(value) => create_runtime.push(value),
+            None => return None,
+        }
+    }
+    let mut create_container = Vec::new();
+    let encoded_create_container = repeated_bytes(&fields, 5);
+    for i in 0..encoded_create_container.len() {
+        match decode_hook(encoded_create_container[i].as_slice()) {
+            Some(value) => create_container.push(value),
+            None => return None,
+        }
+    }
+    let mut start_container = Vec::new();
+    let encoded_start_container = repeated_bytes(&fields, 6);
+    for i in 0..encoded_start_container.len() {
+        match decode_hook(encoded_start_container[i].as_slice()) {
+            Some(value) => start_container.push(value),
+            None => return None,
+        }
+    }
+    Some(Hooks {
+        prestart: prestart,
+        poststart: poststart,
+        poststop: poststop,
+        create_runtime: create_runtime,
+        create_container: create_container,
+        start_container: start_container,
+    })
+}
+
+pub fn encode_hooks(message: &Hooks) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..message.prestart.len() {
+        let body = encode_hook(&message.prestart[i]);
+        out = put_bytes_field(out, 1, &body);
+    }
+    for i in 0..message.poststart.len() {
+        let body = encode_hook(&message.poststart[i]);
+        out = put_bytes_field(out, 2, &body);
+    }
+    for i in 0..message.poststop.len() {
+        let body = encode_hook(&message.poststop[i]);
+        out = put_bytes_field(out, 3, &body);
+    }
+    for i in 0..message.create_runtime.len() {
+        let body = encode_hook(&message.create_runtime[i]);
+        out = put_bytes_field(out, 4, &body);
+    }
+    for i in 0..message.create_container.len() {
+        let body = encode_hook(&message.create_container[i]);
+        out = put_bytes_field(out, 5, &body);
+    }
+    for i in 0..message.start_container.len() {
+        let body = encode_hook(&message.start_container[i]);
+        out = put_bytes_field(out, 6, &body);
+    }
+    out
+}
+
+/// `Hook`.
+#[derive(Clone, Drop)]
+pub struct Hook {
+    pub path: Vec<u8>,
+    pub args: Vec<Vec<u8>>,
+    pub env: Vec<Vec<u8>>,
+    pub timeout: i64,
+}
+
+pub fn decode_hook(bytes: &[u8]) -> Option<Hook> {
+    let fields = match decode_schema(MSG_HOOK, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(Hook {
+        path: text_field(&fields, 1),
+        args: repeated_bytes(&fields, 2),
+        env: repeated_bytes(&fields, 3),
+        timeout: int64_field(&fields, 4),
+    })
+}
+
+pub fn encode_hook(message: &Hook) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.path);
+    out = put_repeated_strings(out, 2, &message.args);
+    out = put_repeated_strings(out, 3, &message.env);
+    out = put_field_i64(out, 4, message.timeout);
+    out
+}
+
+/// `Linux`.
+#[derive(Clone, Drop)]
+pub struct Linux {
+    pub uid_mappings: Vec<LinuxIDMapping>,
+    pub gid_mappings: Vec<LinuxIDMapping>,
+    pub sysctl: Vec<StringPair>,
+    pub resources: Option<LinuxResources>,
+    pub cgroups_path: Vec<u8>,
+    pub namespaces: Vec<LinuxNamespace>,
+    pub devices: Vec<LinuxDevice>,
+    pub seccomp: Option<LinuxSeccomp>,
+    pub rootfs_propagation: Vec<u8>,
+    pub masked_paths: Vec<Vec<u8>>,
+    pub readonly_paths: Vec<Vec<u8>>,
+    pub mount_label: Vec<u8>,
+    pub intel_rdt: Option<LinuxIntelRdt>,
+}
+
+pub fn decode_linux(bytes: &[u8]) -> Option<Linux> {
+    let fields = match decode_schema(MSG_LINUX, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut uid_mappings = Vec::new();
+    let encoded_uid = repeated_bytes(&fields, 1);
+    for i in 0..encoded_uid.len() {
+        match decode_linux_id_mapping(encoded_uid[i].as_slice()) {
+            Some(value) => uid_mappings.push(value),
+            None => return None,
+        }
+    }
+    let mut gid_mappings = Vec::new();
+    let encoded_gid = repeated_bytes(&fields, 2);
+    for i in 0..encoded_gid.len() {
+        match decode_linux_id_mapping(encoded_gid[i].as_slice()) {
+            Some(value) => gid_mappings.push(value),
+            None => return None,
+        }
+    }
+    let sysctl = match decode_string_pairs(&fields, 3) {
+        Some(pairs) => pairs,
+        None => return None,
+    };
+    let resources = match field_bytes(&fields, 4) {
+        Some(data) => match decode_linux_resources(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let mut namespaces = Vec::new();
+    let encoded_namespaces = repeated_bytes(&fields, 6);
+    for i in 0..encoded_namespaces.len() {
+        match decode_linux_namespace(encoded_namespaces[i].as_slice()) {
+            Some(value) => namespaces.push(value),
+            None => return None,
+        }
+    }
+    let mut devices = Vec::new();
+    let encoded_devices = repeated_bytes(&fields, 7);
+    for i in 0..encoded_devices.len() {
+        match decode_linux_device(encoded_devices[i].as_slice()) {
+            Some(value) => devices.push(value),
+            None => return None,
+        }
+    }
+    let seccomp = match field_bytes(&fields, 8) {
+        Some(data) => match decode_linux_seccomp(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let intel_rdt = match field_bytes(&fields, 13) {
+        Some(data) => match decode_linux_intel_rdt(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(Linux {
+        uid_mappings: uid_mappings,
+        gid_mappings: gid_mappings,
+        sysctl: sysctl,
+        resources: resources,
+        cgroups_path: text_field(&fields, 5),
+        namespaces: namespaces,
+        devices: devices,
+        seccomp: seccomp,
+        rootfs_propagation: text_field(&fields, 9),
+        masked_paths: repeated_bytes(&fields, 10),
+        readonly_paths: repeated_bytes(&fields, 11),
+        mount_label: text_field(&fields, 12),
+        intel_rdt: intel_rdt,
+    })
+}
+
+pub fn encode_linux(message: &Linux) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..message.uid_mappings.len() {
+        let body = encode_linux_id_mapping(&message.uid_mappings[i]);
+        out = put_bytes_field(out, 1, &body);
+    }
+    for i in 0..message.gid_mappings.len() {
+        let body = encode_linux_id_mapping(&message.gid_mappings[i]);
+        out = put_bytes_field(out, 2, &body);
+    }
+    out = encode_string_pairs(out, 3, &message.sysctl);
+    if let Some(inner) = &message.resources {
+        let body = encode_linux_resources(inner);
+        out = put_bytes_field(out, 4, &body);
+    }
+    out = put_field_string(out, 5, &message.cgroups_path);
+    for i in 0..message.namespaces.len() {
+        let body = encode_linux_namespace(&message.namespaces[i]);
+        out = put_bytes_field(out, 6, &body);
+    }
+    for i in 0..message.devices.len() {
+        let body = encode_linux_device(&message.devices[i]);
+        out = put_bytes_field(out, 7, &body);
+    }
+    if let Some(inner) = &message.seccomp {
+        let body = encode_linux_seccomp(inner);
+        out = put_bytes_field(out, 8, &body);
+    }
+    out = put_field_string(out, 9, &message.rootfs_propagation);
+    out = put_repeated_strings(out, 10, &message.masked_paths);
+    out = put_repeated_strings(out, 11, &message.readonly_paths);
+    out = put_field_string(out, 12, &message.mount_label);
+    if let Some(inner) = &message.intel_rdt {
+        let body = encode_linux_intel_rdt(inner);
+        out = put_bytes_field(out, 13, &body);
+    }
+    out
+}
+
+/// `Windows`.
+#[derive(Clone, Drop)]
+pub struct Windows {
+    pub dummy: Vec<u8>,
+}
+
+pub fn decode_windows(bytes: &[u8]) -> Option<Windows> {
+    let fields = match decode_schema(MSG_WINDOWS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(Windows {
+        dummy: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_windows(message: &Windows) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.dummy);
+    out
+}
+
+/// `Solaris`.
+#[derive(Clone, Drop)]
+pub struct Solaris {
+    pub dummy: Vec<u8>,
+}
+
+pub fn decode_solaris(bytes: &[u8]) -> Option<Solaris> {
+    let fields = match decode_schema(MSG_SOLARIS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(Solaris {
+        dummy: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_solaris(message: &Solaris) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.dummy);
+    out
+}
+
+/// `LinuxIDMapping`.
+#[derive(Clone, Drop)]
+pub struct LinuxIDMapping {
+    pub host_id: u32,
+    pub container_id: u32,
+    pub size: u32,
+}
+
+pub fn decode_linux_id_mapping(bytes: &[u8]) -> Option<LinuxIDMapping> {
+    let fields = match decode_schema(MSG_LINUX_ID_MAPPING, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxIDMapping {
+        host_id: u32_field(&fields, 1),
+        container_id: u32_field(&fields, 2),
+        size: u32_field(&fields, 3),
+    })
+}
+
+pub fn encode_linux_id_mapping(message: &LinuxIDMapping) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_u32(out, 1, message.host_id);
+    out = put_field_u32(out, 2, message.container_id);
+    out = put_field_u32(out, 3, message.size);
+    out
+}
+
+/// `LinuxNamespace`.
+#[derive(Clone, Drop)]
+pub struct LinuxNamespace {
+    pub type_name: Vec<u8>,
+    pub path: Vec<u8>,
+}
+
+pub fn decode_linux_namespace(bytes: &[u8]) -> Option<LinuxNamespace> {
+    let fields = match decode_schema(MSG_LINUX_NAMESPACE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxNamespace {
+        type_name: text_field(&fields, 1),
+        path: text_field(&fields, 2),
+    })
+}
+
+pub fn encode_linux_namespace(message: &LinuxNamespace) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.type_name);
+    out = put_field_string(out, 2, &message.path);
+    out
+}
+
+/// `LinuxDevice`.
+#[derive(Clone, Drop)]
+pub struct LinuxDevice {
+    pub path: Vec<u8>,
+    pub type_name: Vec<u8>,
+    pub major: i64,
+    pub minor: i64,
+    pub file_mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub fn decode_linux_device(bytes: &[u8]) -> Option<LinuxDevice> {
+    let fields = match decode_schema(MSG_LINUX_DEVICE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxDevice {
+        path: text_field(&fields, 1),
+        type_name: text_field(&fields, 2),
+        major: int64_field(&fields, 3),
+        minor: int64_field(&fields, 4),
+        file_mode: u32_field(&fields, 5),
+        uid: u32_field(&fields, 6),
+        gid: u32_field(&fields, 7),
+    })
+}
+
+pub fn encode_linux_device(message: &LinuxDevice) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.path);
+    out = put_field_string(out, 2, &message.type_name);
+    out = put_field_i64(out, 3, message.major);
+    out = put_field_i64(out, 4, message.minor);
+    out = put_field_u32(out, 5, message.file_mode);
+    out = put_field_u32(out, 6, message.uid);
+    out = put_field_u32(out, 7, message.gid);
+    out
+}
+
+/// `LinuxResources`.
+#[derive(Clone, Drop)]
+pub struct LinuxResources {
+    pub devices: Vec<LinuxDeviceCgroup>,
+    pub memory: Option<LinuxMemory>,
+    pub cpu: Option<LinuxCPU>,
+    pub pids: Option<LinuxPids>,
+    pub block_io: Option<LinuxBlockIO>,
+    pub hugepage_limits: Vec<LinuxHugepageLimit>,
+    pub network: Option<LinuxNetwork>,
+}
+
+pub fn decode_linux_resources(bytes: &[u8]) -> Option<LinuxResources> {
+    let fields = match decode_schema(MSG_LINUX_RESOURCES, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut devices = Vec::new();
+    let encoded_devices = repeated_bytes(&fields, 1);
+    for i in 0..encoded_devices.len() {
+        match decode_linux_device_cgroup(encoded_devices[i].as_slice()) {
+            Some(value) => devices.push(value),
+            None => return None,
+        }
+    }
+    let memory = match field_bytes(&fields, 2) {
+        Some(data) => match decode_linux_memory(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let cpu = match field_bytes(&fields, 3) {
+        Some(data) => match decode_linux_cpu(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let pids = match field_bytes(&fields, 4) {
+        Some(data) => match decode_linux_pids(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let block_io = match field_bytes(&fields, 5) {
+        Some(data) => match decode_linux_block_io(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    let mut hugepage_limits = Vec::new();
+    let encoded_hugetlb = repeated_bytes(&fields, 6);
+    for i in 0..encoded_hugetlb.len() {
+        match decode_linux_hugepage_limit(encoded_hugetlb[i].as_slice()) {
+            Some(value) => hugepage_limits.push(value),
+            None => return None,
+        }
+    }
+    let network = match field_bytes(&fields, 7) {
+        Some(data) => match decode_linux_network(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(LinuxResources {
+        devices: devices,
+        memory: memory,
+        cpu: cpu,
+        pids: pids,
+        block_io: block_io,
+        hugepage_limits: hugepage_limits,
+        network: network,
+    })
+}
+
+pub fn encode_linux_resources(message: &LinuxResources) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..message.devices.len() {
+        let body = encode_linux_device_cgroup(&message.devices[i]);
+        out = put_bytes_field(out, 1, &body);
+    }
+    if let Some(inner) = &message.memory {
+        let body = encode_linux_memory(inner);
+        out = put_bytes_field(out, 2, &body);
+    }
+    if let Some(inner) = &message.cpu {
+        let body = encode_linux_cpu(inner);
+        out = put_bytes_field(out, 3, &body);
+    }
+    if let Some(inner) = &message.pids {
+        let body = encode_linux_pids(inner);
+        out = put_bytes_field(out, 4, &body);
+    }
+    if let Some(inner) = &message.block_io {
+        let body = encode_linux_block_io(inner);
+        out = put_bytes_field(out, 5, &body);
+    }
+    for i in 0..message.hugepage_limits.len() {
+        let body = encode_linux_hugepage_limit(&message.hugepage_limits[i]);
+        out = put_bytes_field(out, 6, &body);
+    }
+    if let Some(inner) = &message.network {
+        let body = encode_linux_network(inner);
+        out = put_bytes_field(out, 7, &body);
+    }
+    out
+}
+
+/// `LinuxMemory`.
+#[derive(Clone, Drop)]
+pub struct LinuxMemory {
+    pub limit: i64,
+    pub reservation: i64,
+    pub swap: i64,
+    pub kernel: i64,
+    pub kernel_tcp: i64,
+    pub swappiness: u64,
+    pub disable_oom_killer: bool,
+}
+
+pub fn decode_linux_memory(bytes: &[u8]) -> Option<LinuxMemory> {
+    let fields = match decode_schema(MSG_LINUX_MEMORY, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxMemory {
+        limit: int64_field(&fields, 1),
+        reservation: int64_field(&fields, 2),
+        swap: int64_field(&fields, 3),
+        kernel: int64_field(&fields, 4),
+        kernel_tcp: int64_field(&fields, 5),
+        swappiness: varint_field(&fields, 6),
+        disable_oom_killer: bool_field(&fields, 7),
+    })
+}
+
+pub fn encode_linux_memory(message: &LinuxMemory) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_i64(out, 1, message.limit);
+    out = put_field_i64(out, 2, message.reservation);
+    out = put_field_i64(out, 3, message.swap);
+    out = put_field_i64(out, 4, message.kernel);
+    out = put_field_i64(out, 5, message.kernel_tcp);
+    out = put_field_uint(out, 6, message.swappiness);
+    out = put_field_bool(out, 7, message.disable_oom_killer);
+    out
+}
+
+/// `LinuxCPU`.
+#[derive(Clone, Drop)]
+pub struct LinuxCPU {
+    pub shares: u64,
+    pub quota: i64,
+    pub period: u64,
+    pub realtime_runtime: i64,
+    pub realtime_period: u64,
+    pub cpus: Vec<u8>,
+    pub mems: Vec<u8>,
+}
+
+pub fn decode_linux_cpu(bytes: &[u8]) -> Option<LinuxCPU> {
+    let fields = match decode_schema(MSG_LINUX_CPU, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxCPU {
+        shares: varint_field(&fields, 1),
+        quota: int64_field(&fields, 2),
+        period: varint_field(&fields, 3),
+        realtime_runtime: int64_field(&fields, 4),
+        realtime_period: varint_field(&fields, 5),
+        cpus: text_field(&fields, 6),
+        mems: text_field(&fields, 7),
+    })
+}
+
+pub fn encode_linux_cpu(message: &LinuxCPU) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_uint(out, 1, message.shares);
+    out = put_field_i64(out, 2, message.quota);
+    out = put_field_uint(out, 3, message.period);
+    out = put_field_i64(out, 4, message.realtime_runtime);
+    out = put_field_uint(out, 5, message.realtime_period);
+    out = put_field_string(out, 6, &message.cpus);
+    out = put_field_string(out, 7, &message.mems);
+    out
+}
+
+/// `LinuxWeightDevice`.
+#[derive(Clone, Drop)]
+pub struct LinuxWeightDevice {
+    pub major: i64,
+    pub minor: i64,
+    pub weight: u32,
+    pub leaf_weight: u32,
+}
+
+pub fn decode_linux_weight_device(bytes: &[u8]) -> Option<LinuxWeightDevice> {
+    let fields = match decode_schema(MSG_LINUX_WEIGHT_DEVICE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxWeightDevice {
+        major: int64_field(&fields, 1),
+        minor: int64_field(&fields, 2),
+        weight: u32_field(&fields, 3),
+        leaf_weight: u32_field(&fields, 4),
+    })
+}
+
+pub fn encode_linux_weight_device(message: &LinuxWeightDevice) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_i64(out, 1, message.major);
+    out = put_field_i64(out, 2, message.minor);
+    out = put_field_u32(out, 3, message.weight);
+    out = put_field_u32(out, 4, message.leaf_weight);
+    out
+}
+
+/// `LinuxThrottleDevice`.
+#[derive(Clone, Drop)]
+pub struct LinuxThrottleDevice {
+    pub major: i64,
+    pub minor: i64,
+    pub rate: u64,
+}
+
+pub fn decode_linux_throttle_device(bytes: &[u8]) -> Option<LinuxThrottleDevice> {
+    let fields = match decode_schema(MSG_LINUX_THROTTLE_DEVICE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxThrottleDevice {
+        major: int64_field(&fields, 1),
+        minor: int64_field(&fields, 2),
+        rate: varint_field(&fields, 3),
+    })
+}
+
+pub fn encode_linux_throttle_device(message: &LinuxThrottleDevice) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_i64(out, 1, message.major);
+    out = put_field_i64(out, 2, message.minor);
+    out = put_field_uint(out, 3, message.rate);
+    out
+}
+
+/// `LinuxBlockIO`.
+#[derive(Clone, Drop)]
+pub struct LinuxBlockIO {
+    pub weight: u32,
+    pub leaf_weight: u32,
+    pub weight_device: Vec<LinuxWeightDevice>,
+    pub throttle_read_bps_device: Vec<LinuxThrottleDevice>,
+    pub throttle_write_bps_device: Vec<LinuxThrottleDevice>,
+    pub throttle_read_iops_device: Vec<LinuxThrottleDevice>,
+    pub throttle_write_iops_device: Vec<LinuxThrottleDevice>,
+}
+
+pub fn decode_linux_block_io(bytes: &[u8]) -> Option<LinuxBlockIO> {
+    let fields = match decode_schema(MSG_LINUX_BLOCK_IO, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut weight_device = Vec::new();
+    let encoded_weight = repeated_bytes(&fields, 3);
+    for i in 0..encoded_weight.len() {
+        match decode_linux_weight_device(encoded_weight[i].as_slice()) {
+            Some(value) => weight_device.push(value),
+            None => return None,
+        }
+    }
+    let mut throttle_read_bps_device = Vec::new();
+    let encoded_read_bps = repeated_bytes(&fields, 4);
+    for i in 0..encoded_read_bps.len() {
+        match decode_linux_throttle_device(encoded_read_bps[i].as_slice()) {
+            Some(value) => throttle_read_bps_device.push(value),
+            None => return None,
+        }
+    }
+    let mut throttle_write_bps_device = Vec::new();
+    let encoded_write_bps = repeated_bytes(&fields, 5);
+    for i in 0..encoded_write_bps.len() {
+        match decode_linux_throttle_device(encoded_write_bps[i].as_slice()) {
+            Some(value) => throttle_write_bps_device.push(value),
+            None => return None,
+        }
+    }
+    let mut throttle_read_iops_device = Vec::new();
+    let encoded_read_iops = repeated_bytes(&fields, 6);
+    for i in 0..encoded_read_iops.len() {
+        match decode_linux_throttle_device(encoded_read_iops[i].as_slice()) {
+            Some(value) => throttle_read_iops_device.push(value),
+            None => return None,
+        }
+    }
+    let mut throttle_write_iops_device = Vec::new();
+    let encoded_write_iops = repeated_bytes(&fields, 7);
+    for i in 0..encoded_write_iops.len() {
+        match decode_linux_throttle_device(encoded_write_iops[i].as_slice()) {
+            Some(value) => throttle_write_iops_device.push(value),
+            None => return None,
+        }
+    }
+    Some(LinuxBlockIO {
+        weight: u32_field(&fields, 1),
+        leaf_weight: u32_field(&fields, 2),
+        weight_device: weight_device,
+        throttle_read_bps_device: throttle_read_bps_device,
+        throttle_write_bps_device: throttle_write_bps_device,
+        throttle_read_iops_device: throttle_read_iops_device,
+        throttle_write_iops_device: throttle_write_iops_device,
+    })
+}
+
+pub fn encode_linux_block_io(message: &LinuxBlockIO) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_u32(out, 1, message.weight);
+    out = put_field_u32(out, 2, message.leaf_weight);
+    for i in 0..message.weight_device.len() {
+        let body = encode_linux_weight_device(&message.weight_device[i]);
+        out = put_bytes_field(out, 3, &body);
+    }
+    for i in 0..message.throttle_read_bps_device.len() {
+        let body = encode_linux_throttle_device(&message.throttle_read_bps_device[i]);
+        out = put_bytes_field(out, 4, &body);
+    }
+    for i in 0..message.throttle_write_bps_device.len() {
+        let body = encode_linux_throttle_device(&message.throttle_write_bps_device[i]);
+        out = put_bytes_field(out, 5, &body);
+    }
+    for i in 0..message.throttle_read_iops_device.len() {
+        let body = encode_linux_throttle_device(&message.throttle_read_iops_device[i]);
+        out = put_bytes_field(out, 6, &body);
+    }
+    for i in 0..message.throttle_write_iops_device.len() {
+        let body = encode_linux_throttle_device(&message.throttle_write_iops_device[i]);
+        out = put_bytes_field(out, 7, &body);
+    }
+    out
+}
+
+/// `LinuxPids`.
+#[derive(Clone, Drop)]
+pub struct LinuxPids {
+    pub limit: i64,
+}
+
+pub fn decode_linux_pids(bytes: &[u8]) -> Option<LinuxPids> {
+    let fields = match decode_schema(MSG_LINUX_PIDS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxPids {
+        limit: int64_field(&fields, 1),
+    })
+}
+
+pub fn encode_linux_pids(message: &LinuxPids) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_i64(out, 1, message.limit);
+    out
+}
+
+/// `LinuxDeviceCgroup`.
+#[derive(Clone, Drop)]
+pub struct LinuxDeviceCgroup {
+    pub allow: bool,
+    pub type_name: Vec<u8>,
+    pub major: i64,
+    pub minor: i64,
+    pub access: Vec<u8>,
+}
+
+pub fn decode_linux_device_cgroup(bytes: &[u8]) -> Option<LinuxDeviceCgroup> {
+    let fields = match decode_schema(MSG_LINUX_DEVICE_CGROUP, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxDeviceCgroup {
+        allow: bool_field(&fields, 1),
+        type_name: text_field(&fields, 2),
+        major: int64_field(&fields, 3),
+        minor: int64_field(&fields, 4),
+        access: text_field(&fields, 5),
+    })
+}
+
+pub fn encode_linux_device_cgroup(message: &LinuxDeviceCgroup) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bool(out, 1, message.allow);
+    out = put_field_string(out, 2, &message.type_name);
+    out = put_field_i64(out, 3, message.major);
+    out = put_field_i64(out, 4, message.minor);
+    out = put_field_string(out, 5, &message.access);
+    out
+}
+
+/// `LinuxNetwork`.
+#[derive(Clone, Drop)]
+pub struct LinuxNetwork {
+    pub class_id: u32,
+    pub priorities: Vec<LinuxInterfacePriority>,
+}
+
+pub fn decode_linux_network(bytes: &[u8]) -> Option<LinuxNetwork> {
+    let fields = match decode_schema(MSG_LINUX_NETWORK, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut priorities = Vec::new();
+    let encoded = repeated_bytes(&fields, 2);
+    for i in 0..encoded.len() {
+        match decode_linux_interface_priority(encoded[i].as_slice()) {
+            Some(value) => priorities.push(value),
+            None => return None,
+        }
+    }
+    Some(LinuxNetwork {
+        class_id: u32_field(&fields, 1),
+        priorities: priorities,
+    })
+}
+
+pub fn encode_linux_network(message: &LinuxNetwork) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_u32(out, 1, message.class_id);
+    for i in 0..message.priorities.len() {
+        let body = encode_linux_interface_priority(&message.priorities[i]);
+        out = put_bytes_field(out, 2, &body);
+    }
+    out
+}
+
+/// `LinuxHugepageLimit`.
+#[derive(Clone, Drop)]
+pub struct LinuxHugepageLimit {
+    pub pagesize: Vec<u8>,
+    pub limit: u64,
+}
+
+pub fn decode_linux_hugepage_limit(bytes: &[u8]) -> Option<LinuxHugepageLimit> {
+    let fields = match decode_schema(MSG_LINUX_HUGEPAGE_LIMIT, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxHugepageLimit {
+        pagesize: text_field(&fields, 1),
+        limit: varint_field(&fields, 2),
+    })
+}
+
+pub fn encode_linux_hugepage_limit(message: &LinuxHugepageLimit) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.pagesize);
+    out = put_field_uint(out, 2, message.limit);
+    out
+}
+
+/// `LinuxInterfacePriority`.
+#[derive(Clone, Drop)]
+pub struct LinuxInterfacePriority {
+    pub name: Vec<u8>,
+    pub priority: u32,
+}
+
+pub fn decode_linux_interface_priority(bytes: &[u8]) -> Option<LinuxInterfacePriority> {
+    let fields = match decode_schema(MSG_LINUX_INTERFACE_PRIORITY, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxInterfacePriority {
+        name: text_field(&fields, 1),
+        priority: u32_field(&fields, 2),
+    })
+}
+
+pub fn encode_linux_interface_priority(message: &LinuxInterfacePriority) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.name);
+    out = put_field_u32(out, 2, message.priority);
+    out
+}
+
+/// `LinuxSeccomp`.
+#[derive(Clone, Drop)]
+pub struct LinuxSeccomp {
+    pub default_action: Vec<u8>,
+    pub architectures: Vec<Vec<u8>>,
+    pub flags: Vec<Vec<u8>>,
+    pub syscalls: Vec<LinuxSyscall>,
+}
+
+pub fn decode_linux_seccomp(bytes: &[u8]) -> Option<LinuxSeccomp> {
+    let fields = match decode_schema(MSG_LINUX_SECCOMP, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut syscalls = Vec::new();
+    let encoded = repeated_bytes(&fields, 4);
+    for i in 0..encoded.len() {
+        match decode_linux_syscall(encoded[i].as_slice()) {
+            Some(value) => syscalls.push(value),
+            None => return None,
+        }
+    }
+    Some(LinuxSeccomp {
+        default_action: text_field(&fields, 1),
+        architectures: repeated_bytes(&fields, 2),
+        flags: repeated_bytes(&fields, 3),
+        syscalls: syscalls,
+    })
+}
+
+pub fn encode_linux_seccomp(message: &LinuxSeccomp) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.default_action);
+    out = put_repeated_strings(out, 2, &message.architectures);
+    out = put_repeated_strings(out, 3, &message.flags);
+    for i in 0..message.syscalls.len() {
+        let body = encode_linux_syscall(&message.syscalls[i]);
+        out = put_bytes_field(out, 4, &body);
+    }
+    out
+}
+
+/// `LinuxSeccompArg`.
+#[derive(Clone, Drop)]
+pub struct LinuxSeccompArg {
+    pub index: u64,
+    pub value: u64,
+    pub value_two: u64,
+    pub op: Vec<u8>,
+}
+
+pub fn decode_linux_seccomp_arg(bytes: &[u8]) -> Option<LinuxSeccompArg> {
+    let fields = match decode_schema(MSG_LINUX_SECCOMP_ARG, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxSeccompArg {
+        index: varint_field(&fields, 1),
+        value: varint_field(&fields, 2),
+        value_two: varint_field(&fields, 3),
+        op: text_field(&fields, 4),
+    })
+}
+
+pub fn encode_linux_seccomp_arg(message: &LinuxSeccompArg) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_uint(out, 1, message.index);
+    out = put_field_uint(out, 2, message.value);
+    out = put_field_uint(out, 3, message.value_two);
+    out = put_field_string(out, 4, &message.op);
+    out
+}
+
+/// `LinuxSyscall`.
+#[derive(Clone, Drop)]
+pub struct LinuxSyscall {
+    pub names: Vec<Vec<u8>>,
+    pub action: Vec<u8>,
+    pub errnoret: u32,
+    pub args: Vec<LinuxSeccompArg>,
+}
+
+pub fn decode_linux_syscall(bytes: &[u8]) -> Option<LinuxSyscall> {
+    let fields = match decode_schema(MSG_LINUX_SYSCALL, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut args = Vec::new();
+    let encoded = repeated_bytes(&fields, 4);
+    for i in 0..encoded.len() {
+        match decode_linux_seccomp_arg(encoded[i].as_slice()) {
+            Some(value) => args.push(value),
+            None => return None,
+        }
+    }
+    Some(LinuxSyscall {
+        names: repeated_bytes(&fields, 1),
+        action: text_field(&fields, 2),
+        errnoret: u32_field(&fields, 3),
+        args: args,
+    })
+}
+
+pub fn encode_linux_syscall(message: &LinuxSyscall) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_repeated_strings(out, 1, &message.names);
+    out = put_field_string(out, 2, &message.action);
+    out = put_field_u32(out, 3, message.errnoret);
+    for i in 0..message.args.len() {
+        let body = encode_linux_seccomp_arg(&message.args[i]);
+        out = put_bytes_field(out, 4, &body);
+    }
+    out
+}
+
+/// `LinuxIntelRdt`.
+#[derive(Clone, Drop)]
+pub struct LinuxIntelRdt {
+    pub l3_cache_schema: Vec<u8>,
+}
+
+pub fn decode_linux_intel_rdt(bytes: &[u8]) -> Option<LinuxIntelRdt> {
+    let fields = match decode_schema(MSG_LINUX_INTEL_RDT, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(LinuxIntelRdt {
+        l3_cache_schema: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_linux_intel_rdt(message: &LinuxIntelRdt) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.l3_cache_schema);
+    out
+}

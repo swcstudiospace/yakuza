@@ -360,6 +360,36 @@ jobs:
             "$RUNNER_TEMP/anchor/admission_verify" \
             src/yakuza/anchor_icp/canister/target/wasm32-unknown-unknown/release/yakuza_anchor_canister.wasm
 
+  # Phase 18 (unit 18-10): the policy helper the Rattle guest agent asks before a request, and
+  # the deploy-admission check. An ordinary Rust crate of its own, like the ICP canister.
+  policyd:
+    name: Policy helper (policyd)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read # to check out the code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Check, test and build the policy helper
+        working-directory: src/yakuza/policyd
+        run: |
+          set -euo pipefail
+          rustup component add clippy rustfmt
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked
+      # The built helper against the shipped policy and faults injected between frames.
+      - name: Drive the helper against the shipped policy and injected faults
+        run: bash src/yakuza/toolchain/test-policyd.sh
+
   evm-witness:
     name: EXPchain witness on local chains
     needs: rattle
@@ -521,7 +551,7 @@ jobs:
   gate:
     name: Yakuza CI
     needs:
-      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural, shim-structural, seam-structural, e2e-structural, snapshot-structural]
+      [build-checks, govulncheck, agent-gate, repo-checks, rattle, ledger-proof, solana-anchor, icp-anchor, evm-witness, runtime-gate, baseline-dry-run, harness-structural, shim-structural, seam-structural, e2e-structural, snapshot-structural, policyd]
     if: always()
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
@@ -546,6 +576,7 @@ jobs:
           SEAM: ${{ needs.seam-structural.result }}
           E2E: ${{ needs.e2e-structural.result }}
           SNAPSHOT: ${{ needs.snapshot-structural.result }}
+          POLICYD: ${{ needs.policyd.result }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           PR: ${{ github.event.pull_request.number }}
           CHANGED: ${{ github.event.pull_request.changed_files }}
@@ -559,6 +590,7 @@ jobs:
           [[ "$AGENT_GATE" == success ]] || fail "The agent tests with the verdict gate did not pass: $AGENT_GATE"
           [[ "$REPO_CHECKS" == success ]] || fail "The policy coverage and protocol binding checks did not pass: $REPO_CHECKS"
           [[ "$RUNTIME" == success ]] || fail "The runtime admission gate did not pass: $RUNTIME"
+          [[ "$POLICYD" == success ]] || fail "The policy helper (policyd) tests did not pass: $POLICYD"
           [[ "$BASELINE" == success ]] || fail "The Phase 2 baseline suite dry-run did not pass: $BASELINE"
           [[ "$PARITY" == success ]] || fail "The Phase 16 parity harness structural leg did not pass: $PARITY"
           if [[ "$RATTLE" == success ]]; then

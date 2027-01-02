@@ -1,0 +1,204 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the agent core promises. This file and the contracts in src/ are the
+-- claim; proofs/ only shows that the code meets it.
+--
+-- The gate-order theorem (`gate_plan`): for every request kind and every set
+-- of answers, the returned step list is `plan_steps kind answers`, the
+-- decision is `plan_decision kind answers`, and the redaction flag is
+-- `plan_redact kind answers`. A `WorkStep` appears only after the verdict, the
+-- content policy and (for CreateContainer) the deploy admission answers are
+-- all `Pass`; `AdmissionStep` appears only for CreateContainer; `CommitStep`
+-- appears only after `WorkStep`, only when the work succeeded, and only for
+-- the four state-changing requests (CreateContainer, RemoveContainer,
+-- ExecProcess, CreateSandbox). Health asks nothing and is admitted outside the
+-- gate. Unknown requests, unknown methods and SetPolicy ask nothing and return
+-- no work. The five methods outside the freeze are refused, with no work.
+-- ReadStdout and ReadStderr read first and ask the content policy second; a
+-- non-Pass policy answer redacts the data and returns no error, as the
+-- baseline does. Every non-Pass answer (Deny, Missing, NoServer, Timeout, a
+-- wrong sequence byte, extra bytes, a dead helper) counts as a denial, never
+-- as an allow.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, cond, ◌||◌, ◌&&◌, not
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌
+from Rattle.agentcore.types use
+    Answer, Pass, Deny, Missing, NoServer, Timeout, WrongSequence, ExtraBytes, DeadHelper,
+    RequestKind, Agent, HealthCheck, HealthVersion, UnknownRequest, GateAnswers,
+    Step, VerdictStep, PolicyStep, AdmissionStep, WorkStep, CommitStep,
+    ReadStreamStep, AskPolicyStep, RedactStep,
+    Decision, Admit, Refuse,
+    Error, MissingProcess, MissingContainer, PolicyRefused, AdmissionRefused,
+    Unavailable, Unimplemented, FeatureRefused, InvalidState, AlreadyExists, Internal
+
+-- The status-code table (inventory §2.7, plan §3.5). An unknown process or
+-- exec id is NOT_FOUND (5); an unknown container is INVALID_ARGUMENT (3); a
+-- policy or admission refusal is PERMISSION_DENIED (7); the two existing
+-- UNAVAILABLE and UNIMPLEMENTED cases keep their codes; everything else is
+-- INTERNAL (13) with its text.
+abbrev pub status_code : Error → ℕ
+status_code MissingProcess = 5
+status_code MissingContainer = 3
+status_code PolicyRefused = 7
+status_code AdmissionRefused = 7
+status_code Unavailable = 14
+status_code Unimplemented = 12
+status_code FeatureRefused = 13
+status_code InvalidState = 13
+status_code AlreadyExists = 13
+status_code Internal = 13
+
+-- Only Pass allows. Every fault and every missing or denied answer refuses.
+abbrev pub answer_passes : Answer → Bool
+answer_passes Pass = true
+answer_passes Deny = false
+answer_passes Missing = false
+answer_passes NoServer = false
+answer_passes Timeout = false
+answer_passes WrongSequence = false
+answer_passes ExtraBytes = false
+answer_passes DeadHelper = false
+
+-- CreateContainer (method 0) alone needs deploy admission.
+abbrev pub needs_admission : ℕ → Bool
+needs_admission method = eqb method 0
+
+-- The four state-changing requests commit policy state after success:
+-- CreateContainer (0), RemoveContainer (2), ExecProcess (3), CreateSandbox (28).
+abbrev pub stateful : ℕ → Bool
+stateful method =
+  cond (eqb method 0) true
+    (cond (eqb method 2) true
+      (cond (eqb method 3) true (eqb method 28)))
+
+-- The five methods outside the freeze: UpdateEphemeralMounts (7),
+-- RemoveStaleVirtiofsShareMounts (11), MemAgentMemcgSet (26),
+-- MemAgentCompactSet (27), MemHotplugByProbe (33).
+abbrev pub outside_freeze : ℕ → Bool
+outside_freeze method =
+  cond (eqb method 7) true
+    (cond (eqb method 11) true
+      (cond (eqb method 26) true
+        (cond (eqb method 27) true (eqb method 33))))
+
+-- ReadStdout (14) and ReadStderr (15) read first and ask the content policy second.
+abbrev pub stream_method : ℕ → Bool
+stream_method method = cond (eqb method 14) true (eqb method 15)
+
+-- The steps up to and including the gates that have passed.
+abbrev pub work_base : ℕ → List Step
+work_base method =
+  cond (needs_admission method)
+    [ VerdictStep, PolicyStep, AdmissionStep ]
+    [ VerdictStep, PolicyStep ]
+
+-- The steps after verdict, policy and (where required) admission all passed:
+-- Work, then Commit only on success and only for a state-changing request.
+abbrev pub work_tail : ℕ → GateAnswers → List Step
+work_tail method answers =
+  cond answers.work_ok
+    (cond (stateful method)
+      (work_base method ++ [ WorkStep, CommitStep ])
+      (work_base method ++ [ WorkStep ]))
+    (work_base method ++ [ WorkStep ])
+
+abbrev pub work_steps : ℕ → GateAnswers → List Step
+work_steps method answers =
+  cond (not (answer_passes answers.verdict))
+    [ VerdictStep ]
+    (cond (not (answer_passes answers.policy))
+      [ VerdictStep, PolicyStep ]
+      (cond (needs_admission method)
+        (cond (answer_passes answers.admission)
+          (work_tail method answers)
+          [ VerdictStep, PolicyStep, AdmissionStep ])
+        (work_tail method answers)))
+
+abbrev pub work_decision : ℕ → GateAnswers → Decision
+work_decision method answers =
+  cond (not (answer_passes answers.verdict)) (Refuse PolicyRefused)
+    (cond (not (answer_passes answers.policy)) (Refuse PolicyRefused)
+      (cond (needs_admission method)
+        (cond (answer_passes answers.admission)
+          (cond answers.work_ok Admit (Refuse Internal))
+          (Refuse AdmissionRefused))
+        (cond answers.work_ok Admit (Refuse Internal))))
+
+abbrev pub work_redact : ℕ → GateAnswers → Bool
+work_redact _ _ = false
+
+-- The read-first exception: verdict, then read, then ask policy; a non-Pass
+-- policy answer redacts the data. Verdict or read failure still refuses.
+abbrev pub read_steps : GateAnswers → List Step
+read_steps answers =
+  cond (not (answer_passes answers.verdict)) [ VerdictStep ]
+    (cond (not answers.read_ok) [ VerdictStep, ReadStreamStep ]
+      (cond (not (answer_passes answers.policy))
+        [ VerdictStep, ReadStreamStep, AskPolicyStep, RedactStep ]
+        [ VerdictStep, ReadStreamStep, AskPolicyStep ]))
+
+abbrev pub read_decision : GateAnswers → Decision
+read_decision answers =
+  cond (not (answer_passes answers.verdict)) (Refuse PolicyRefused)
+    (cond (not answers.read_ok) (Refuse Internal) Admit)
+
+abbrev pub read_redact : GateAnswers → Bool
+read_redact answers =
+  cond (not (answer_passes answers.verdict)) false
+    (cond (not answers.read_ok) false (not (answer_passes answers.policy)))
+
+-- SetPolicy (41) never asks; a method number at or above 42 names none; the
+-- five outside-freeze methods are refused by feature, never served.
+abbrev pub agent_steps : ℕ → GateAnswers → List Step
+agent_steps method answers =
+  cond (ltb method 42)
+    (cond (eqb method 41) []
+      (cond (outside_freeze method) []
+        (cond (stream_method method) (read_steps answers) (work_steps method answers))))
+    []
+
+abbrev pub agent_decision : ℕ → GateAnswers → Decision
+agent_decision method answers =
+  cond (ltb method 42)
+    (cond (eqb method 41) (Refuse PolicyRefused)
+      (cond (outside_freeze method) (Refuse FeatureRefused)
+        (cond (stream_method method) (read_decision answers) (work_decision method answers))))
+    (Refuse PolicyRefused)
+
+abbrev pub agent_redact : ℕ → GateAnswers → Bool
+agent_redact method answers =
+  cond (ltb method 42)
+    (cond (eqb method 41) false
+      (cond (outside_freeze method) false
+        (cond (stream_method method) (read_redact answers) false)))
+    false
+
+-- Health is outside the gate: it asks nothing and works even with every
+-- answer denied, missing or faulty.
+abbrev pub plan_steps : RequestKind → GateAnswers → List Step
+plan_steps HealthCheck _ = [ WorkStep ]
+plan_steps HealthVersion _ = [ WorkStep ]
+plan_steps UnknownRequest _ = []
+plan_steps (Agent method) answers = agent_steps method answers
+
+abbrev pub plan_decision : RequestKind → GateAnswers → Decision
+plan_decision HealthCheck _ = Admit
+plan_decision HealthVersion _ = Admit
+plan_decision UnknownRequest _ = Refuse PolicyRefused
+plan_decision (Agent method) answers = agent_decision method answers
+
+abbrev pub plan_redact : RequestKind → GateAnswers → Bool
+plan_redact HealthCheck _ = false
+plan_redact HealthVersion _ = false
+plan_redact UnknownRequest _ = false
+plan_redact (Agent method) answers = agent_redact method answers
+
+-- Two byte strings are equal when they have the same length and the same byte
+-- at every position.
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes [] (_ ∷ _) = false
+same_bytes (_ ∷ _) [] = false
+same_bytes (a ∷ rest_a) (b ∷ rest_b) = eqb a b && same_bytes rest_a rest_b

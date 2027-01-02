@@ -1374,6 +1374,575 @@ fn start_reap_signal_tests(cases: &mut Cases) {
     }
 }
 
+/// Parses hexadecimal text (the /proc/self/status capability masks)
+/// to a u64, failing closed on any non-hex digit or overflow.
+fn parse_hex_u64(text: &str) -> Option<u64> {
+    if text.is_empty() || text.len() > 16 {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for byte in text.bytes() {
+        let digit: u64 = if (48..=57).contains(&byte) {
+            (byte - 48) as u64
+        } else if (97..=102).contains(&byte) {
+            (byte - 87) as u64
+        } else if (65..=70).contains(&byte) {
+            (byte - 55) as u64
+        } else {
+            return None;
+        };
+        value = match value.checked_mul(16).and_then(|next| next.checked_add(digit)) {
+            Some(updated) => updated,
+            None => return None,
+        };
+    }
+    Some(value)
+}
+
+/// The trimmed value after one exact key prefix in /proc text (the
+/// key includes its colon), or None when absent.
+fn proc_field(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            return Some(format!("{}", rest.trim()));
+        }
+    }
+    None
+}
+
+/// The first decimal field of one /proc/self/status key as a u32,
+/// refusing the 0xffffffff sentinel twice over (it is not an identity
+/// to apply) and failing closed on overflow.
+fn proc_u32(text: &str, key: &str) -> Option<u32> {
+    let field = proc_field(text, key)?;
+    let mut fields = field.split_whitespace();
+    let first = fields.next()?;
+    let value = parse_decimal_u64(first)?;
+    if value >= 4294967295 {
+        return None;
+    }
+    Some(value as u32)
+}
+
+/// The supplementary groups from /proc/self/status (the "Groups:"
+/// line may be empty when there are none).
+fn proc_groups(text: &str) -> Option<Vec<u32>> {
+    let field = proc_field(text, "Groups:")?;
+    let mut groups: Vec<u32> = Vec::new();
+    for item in field.split_whitespace() {
+        let value = parse_decimal_u64(item)?;
+        if value >= 4294967295 {
+            return None;
+        }
+        groups.push(value as u32);
+    }
+    Some(groups)
+}
+
+/// One capability mask from /proc/self/status (CapInh, CapPrm, CapEff,
+/// CapBnd, CapAmb), parsed as hexadecimal.
+fn proc_cap(text: &str, key: &str) -> Option<u64> {
+    let field = proc_field(text, key)?;
+    parse_hex_u64(&field)
+}
+
+fn push_u32_le(out: &mut Vec<u8>, value: u32) {
+    out.push((value % 256) as u8);
+    out.push(((value / 256) % 256) as u8);
+    out.push(((value / 65536) % 256) as u8);
+    out.push(((value / 16777216) % 256) as u8);
+}
+
+fn push_u64_le(out: &mut Vec<u8>, value: u64) {
+    let mut rest = value;
+    let mut index: u32 = 0;
+    while index < 8 {
+        out.push((rest % 256) as u8);
+        rest = rest / 256;
+        index += 1;
+    }
+}
+
+/// One confinement child: re-execs this binary with `mode` through the
+/// layer's start/wait and returns the child's exit code (negative when
+/// the child could not be started or did not exit normally).
+fn confinement_child_exit(mode: &str) -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => return -1,
+    };
+    let mut path: Vec<u8> = exe.into_bytes();
+    path.push(0);
+    let mut argv_bytes: Vec<u8> = Vec::new();
+    argv_bytes.extend_from_slice(mode.as_bytes());
+    argv_bytes.push(0);
+    argv_bytes.push(0);
+    let mut pidfd: i32 = -1;
+    let mut child_pid: u32 = 0;
+    let raw = ffi_shim::yakuza_ffi_start(
+        &path,
+        &argv_bytes,
+        b"",
+        b"",
+        b"",
+        8,
+        -1,
+        &mut pidfd,
+        &mut child_pid,
+    );
+    if !is_success(raw) {
+        return -1;
+    }
+    let mut status: Vec<u8> = vec![0; 8];
+    let raw = ffi_shim::yakuza_ffi_wait(pidfd, &mut status);
+    let _ = ffi_shim::yakuza_ffi_close(pidfd);
+    if !is_success(raw) {
+        return -1;
+    }
+    match ffi::parse_exit(&status) {
+        ffi::ExitState::Exited(code) => code as i32,
+        _ => -2,
+    }
+}
+
+/// A runner's decoded refusal of a confinement operation that needs
+/// privilege or kernel support: recorded as a gap, never hidden.
+fn child_refused_unavailable(code: i32) -> bool {
+    code > 0
+        && matches!(
+            ffi::decode_errno(code as u32),
+            ffi::Errno::Access
+                | ffi::Errno::Invalid
+                | ffi::Errno::NoSys
+                | ffi::Errno::NotSupported
+                | ffi::Errno::Unknown(1)
+        )
+}
+
+fn child_refused_privilege(code: i32) -> bool {
+    code > 0
+        && matches!(
+            ffi::decode_errno(code as u32),
+            ffi::Errno::Access | ffi::Errno::Unknown(1)
+        )
+}
+
+/// F3 child: unshare the UTS namespace; its exit code is 0 on success
+/// or the shim's raw errno (truncated to 254 if somehow >= 255).
+fn confinement_unshare_child() -> i32 {
+    let raw = ffi_shim::yakuza_ffi_unshare(0x0400_0000);
+    if raw == 0 {
+        0
+    } else if raw < 255 {
+        raw as i32
+    } else {
+        254
+    }
+}
+
+/// F5 child: first check the malformed sentinel layout is refused with
+/// EINVAL (isolated here so a shim validation bug cannot touch the
+/// parent), then apply this process's own uid/gid/groups and five
+/// capability masks and read all of them back from /proc/self/status.
+/// Exit 200 is an internal/read-back failure; a nonzero kernel errno is
+/// reported raw for the parent to decode (an unprivileged runner's
+/// EPERM is a recorded SKIP).
+fn confinement_identity_child() -> i32 {
+    let mut sentinel: Vec<u8> = vec![0; 52];
+    sentinel[8] = 255;
+    sentinel[9] = 255;
+    sentinel[10] = 255;
+    sentinel[11] = 255;
+    if ffi_shim::yakuza_ffi_set_identity(&sentinel) != 22 {
+        return 200;
+    }
+    let (text, _, _) = match read_regular_text(std::path::Path::new("/proc/self/status")) {
+        Some(found) => found,
+        None => return 200,
+    };
+    let uid = match proc_u32(&text, "Uid:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let gid = match proc_u32(&text, "Gid:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let groups = match proc_groups(&text) {
+        Some(value) => value,
+        None => return 200,
+    };
+    let bounding = match proc_cap(&text, "CapBnd:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let effective = match proc_cap(&text, "CapEff:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let permitted = match proc_cap(&text, "CapPrm:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let inheritable = match proc_cap(&text, "CapInh:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let ambient = match proc_cap(&text, "CapAmb:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let mut identity: Vec<u8> = Vec::new();
+    push_u32_le(&mut identity, gid);
+    push_u32_le(&mut identity, groups.len() as u32);
+    let mut index = 0;
+    while index < groups.len() {
+        push_u32_le(&mut identity, groups[index]);
+        index += 1;
+    }
+    push_u32_le(&mut identity, uid);
+    push_u64_le(&mut identity, bounding);
+    push_u64_le(&mut identity, effective);
+    push_u64_le(&mut identity, permitted);
+    push_u64_le(&mut identity, inheritable);
+    push_u64_le(&mut identity, ambient);
+    let raw = ffi_shim::yakuza_ffi_set_identity(&identity);
+    if raw != 0 {
+        return if raw < 255 { raw as i32 } else { 254 };
+    }
+    let (after_text, _, _) = match read_regular_text(std::path::Path::new("/proc/self/status")) {
+        Some(found) => found,
+        None => return 200,
+    };
+    let after_uid = match proc_u32(&after_text, "Uid:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let after_gid = match proc_u32(&after_text, "Gid:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let after_bounding = match proc_cap(&after_text, "CapBnd:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let after_effective = match proc_cap(&after_text, "CapEff:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let after_permitted = match proc_cap(&after_text, "CapPrm:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let after_inheritable = match proc_cap(&after_text, "CapInh:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let after_ambient = match proc_cap(&after_text, "CapAmb:") {
+        Some(value) => value,
+        None => return 200,
+    };
+    if after_uid == uid
+        && after_gid == gid
+        && after_bounding == bounding
+        && after_effective == effective
+        && after_permitted == permitted
+        && after_inheritable == inheritable
+        && after_ambient == ambient
+    {
+        0
+    } else {
+        200
+    }
+}
+
+/// F6 child: install a minimal seccomp-BPF filter that refuses getuid
+/// (x86-64 syscall 102) with EPERM, then assert getuid is refused.
+/// no_new_privs is set natively first so an unprivileged runner can
+/// install; the load's own refusal is returned as its raw errno for the
+/// parent to decode (a recorded SKIP). Exit 200 is a semantic failure.
+fn confinement_seccomp_child() -> i32 {
+    if linux::getuid() < 0 {
+        return 200;
+    }
+    let _ = linux::prctl_set_no_new_privs(38, 1, 0, 0, 0);
+    let filter: Vec<u8> = vec![
+        0x20, 0, 0, 0, 0, 0, 0, 0,
+        0x15, 0, 0, 1, 102, 0, 0, 0,
+        0x06, 0, 0, 0, 1, 0, 5, 0,
+        0x06, 0, 0, 0, 0, 0, 0xff, 0x7f,
+    ];
+    let raw = ffi_shim::yakuza_ffi_seccomp_load(&filter);
+    if raw != 0 {
+        return if raw < 255 { raw as i32 } else { 254 };
+    }
+    if linux::getuid() < 0 {
+        0
+    } else {
+        200
+    }
+}
+
+fn confinement_exec_child() -> i32 {
+    let raw = ffi_shim::yakuza_ffi_exec(
+        b"/bin/sh\0",
+        b"-c\0exit 42\0\0",
+        b"",
+        -1,
+        0,
+    );
+    if raw == 0 {
+        200
+    } else if raw < 255 {
+        raw as i32
+    } else {
+        254
+    }
+}
+
+fn confinement_exec_fd_child() -> i32 {
+    let file = match fs::File::open("/bin/sh") {
+        Ok(handle) => handle,
+        Err(_) => return 200,
+    };
+    let raw = ffi_shim::yakuza_ffi_exec(
+        b"/bin/sh\0",
+        b"-c\0exit 42\0\0",
+        b"",
+        file.as_raw_fd(),
+        1,
+    );
+    if raw == 0 {
+        200
+    } else if raw < 255 {
+        raw as i32
+    } else {
+        254
+    }
+}
+
+fn confinement_exec_missing_child() -> i32 {
+    let raw = ffi_shim::yakuza_ffi_exec(
+        b"/yakuza-no-such-program\0",
+        b"",
+        b"",
+        -1,
+        0,
+    );
+    if raw == 0 {
+        200
+    } else if raw < 255 {
+        raw as i32
+    } else {
+        254
+    }
+}
+
+/// F16 child: lower RLIMIT_NOFILE (7) soft and hard to 64, then read
+/// /proc/self/limits back. A nonzero kernel errno is reported raw.
+fn confinement_rlimit_child() -> i32 {
+    let raw = ffi_shim::yakuza_ffi_setrlimit(7, 64, 64);
+    if raw != 0 {
+        return if raw < 255 { raw as i32 } else { 254 };
+    }
+    let (text, _, _) = match read_regular_text(std::path::Path::new("/proc/self/limits")) {
+        Some(found) => found,
+        None => return 200,
+    };
+    let field = match proc_field(&text, "Max open files") {
+        Some(value) => value,
+        None => return 200,
+    };
+    let mut fields = field.split_whitespace();
+    let soft = match fields.next().and_then(parse_decimal_u64) {
+        Some(value) => value,
+        None => return 200,
+    };
+    let hard = match fields.next().and_then(parse_decimal_u64) {
+        Some(value) => value,
+        None => return 200,
+    };
+    if soft == 64 && hard == 64 {
+        0
+    } else {
+        200
+    }
+}
+
+/// Unit 16-11's real-call cases: F3 unshare, F5 identity and the five
+/// capability sets, F6 seccomp filter load, F7 exec by path and by
+/// descriptor, F16 resource limits. Each mutating case runs in a child
+/// started through the layer, so a refusal (an unprivileged runner) is
+/// decoded and recorded as SKIP without touching the test process.
+fn confinement_tests(cases: &mut Cases) {
+    {
+        let raw = ffi_shim::yakuza_ffi_unshare(1);
+        cases.check(
+            "unshare with an unknown namespace bit is EINVAL (raw 22) before any syscall",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_unshare(0x8000_0000);
+        cases.check(
+            "unshare with the sign bit set (unknown) is EINVAL before any syscall",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let code = confinement_child_exit("--confinement-unshare");
+        let name = "a child unshares the UTS namespace (or records the decoded refusal)";
+        if code == 0 {
+            cases.check(name, true);
+        } else if child_refused_unavailable(code) {
+            cases.note(name, "the runner refuses unshare(CLONE_NEWUTS), decoded losslessly");
+        } else {
+            println!("# unshare child exited {}", code);
+            cases.check(name, false);
+        }
+    }
+    {
+        let raw = ffi_shim::yakuza_ffi_set_identity(b"");
+        cases.check(
+            "set_identity with an empty span is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let short = [0u8; 51];
+        let raw = ffi_shim::yakuza_ffi_set_identity(&short);
+        cases.check(
+            "set_identity with a short span is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let mut mismatch: Vec<u8> = vec![0; 52];
+        mismatch[4] = 1;
+        let raw = ffi_shim::yakuza_ffi_set_identity(&mismatch);
+        cases.check(
+            "set_identity length must equal 52 + 4 * group_count",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let code = confinement_child_exit("--confinement-identity");
+        let name = "a child applies its current identity and capability sets and reads them back";
+        if code == 0 {
+            cases.check(name, true);
+        } else if child_refused_privilege(code) {
+            cases.note(
+                name,
+                "the runner refuses setgroups/setresgid/setresuid of its own identity, decoded losslessly",
+            );
+        } else {
+            println!("# identity child exited {}", code);
+            cases.check(name, false);
+        }
+    }
+    {
+        let raw = ffi_shim::yakuza_ffi_seccomp_load(b"");
+        cases.check(
+            "seccomp load of an empty filter is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let short_filter = [0u8; 7];
+        let raw = ffi_shim::yakuza_ffi_seccomp_load(&short_filter);
+        cases.check(
+            "seccomp load of a length not a multiple of 8 is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let oversized: Vec<u8> = vec![0; 32776];
+        let raw = ffi_shim::yakuza_ffi_seccomp_load(&oversized);
+        cases.check(
+            "seccomp load with more than BPF_MAXINSNS instructions is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let code = confinement_child_exit("--confinement-seccomp");
+        let name = "a child installs a seccomp filter that refuses getuid";
+        if code == 0 {
+            cases.check(name, true);
+        } else if child_refused_unavailable(code) {
+            cases.note(name, "the runner refuses seccomp filter installation, decoded losslessly");
+        } else {
+            println!("# seccomp child exited {}", code);
+            cases.check(name, false);
+        }
+    }
+    {
+        let raw = ffi_shim::yakuza_ffi_exec(b"/bin/true\0", b"", b"", -1, 2);
+        cases.check(
+            "exec with an unknown flag bit is EINVAL before any syscall",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_exec(b"", b"", b"", -1, 0);
+        cases.check(
+            "exec with an empty path is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_exec(b"\0", b"", b"", -1, 0);
+        cases.check(
+            "exec with a lone-NUL path is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_exec(b"/bin/true", b"", b"", -1, 0);
+        cases.check(
+            "exec with an unterminated path is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_exec(b"/bin/true\0trailing\0", b"", b"", -1, 0);
+        cases.check(
+            "exec with bytes after the path NUL is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let mut too_long: Vec<u8> = vec![b'a'; 4096];
+        too_long.push(0);
+        let raw = ffi_shim::yakuza_ffi_exec(&too_long, b"", b"", -1, 0);
+        cases.check(
+            "exec with a path longer than 4096 bytes is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_exec(
+            b"/bin/sh\0",
+            b"-c\0exit 42\0\0",
+            b"",
+            -1,
+            1,
+        );
+        cases.check(
+            "exec by descriptor with a descriptor that is not open is EBADF",
+            matches!(ffi::decode_errno(raw), ffi::Errno::BadFd),
+        );
+        let code = confinement_child_exit("--confinement-exec");
+        cases.check(
+            "exec replaces the child with /bin/sh -c 'exit 42'",
+            code == 42,
+        );
+        let code = confinement_child_exit("--confinement-exec-fd");
+        cases.check(
+            "exec by descriptor replaces the child with /bin/sh -c 'exit 42'",
+            code == 42,
+        );
+        let code = confinement_child_exit("--confinement-exec-missing");
+        cases.check(
+            "a child reports exec of a missing program as decoded ENOENT",
+            code > 0 && matches!(ffi::decode_errno(code as u32), ffi::Errno::NoEntry),
+        );
+    }
+    {
+        let raw = ffi_shim::yakuza_ffi_setrlimit(999999, 1, 1);
+        cases.check(
+            "setrlimit with an unknown resource is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let raw = ffi_shim::yakuza_ffi_setrlimit(7, 1024, 512);
+        cases.check(
+            "setrlimit with soft above hard is EINVAL",
+            raw == 22 && matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let code = confinement_child_exit("--confinement-rlimit");
+        let name = "a child lowers RLIMIT_NOFILE soft and hard to 64 and reads it back";
+        if code == 0 {
+            cases.check(name, true);
+        } else if child_refused_privilege(code) {
+            cases.note(name, "the runner refuses lowering RLIMIT_NOFILE, decoded losslessly");
+        } else {
+            println!("# rlimit child exited {}", code);
+            cases.check(name, false);
+        }
+    }
+}
+
 fn run() -> u32 {
     let mut cases = Cases { n: 0, failures: 0 };
 
@@ -2645,6 +3214,7 @@ fn run() -> u32 {
     }
 
     start_reap_signal_tests(&mut cases);
+    confinement_tests(&mut cases);
 
     println!("# ffi_selftest: {} case(s), {} failure(s)", cases.n, cases.failures);
     cases.failures
@@ -2659,6 +3229,48 @@ fn main() {
     // against that model (change assertions, never zero
     // assertions).
     let argv: Vec<String> = std::env::args().collect();
+    if argv.len() >= 2 && argv[1] == "--confinement-unshare" {
+        if argv.len() != 2 {
+            process::exit(1);
+        }
+        process::exit(confinement_unshare_child());
+    }
+    if argv.len() >= 2 && argv[1] == "--confinement-identity" {
+        if argv.len() != 2 {
+            process::exit(1);
+        }
+        process::exit(confinement_identity_child());
+    }
+    if argv.len() >= 2 && argv[1] == "--confinement-seccomp" {
+        if argv.len() != 2 {
+            process::exit(1);
+        }
+        process::exit(confinement_seccomp_child());
+    }
+    if argv.len() >= 2 && argv[1] == "--confinement-exec" {
+        if argv.len() != 2 {
+            process::exit(1);
+        }
+        process::exit(confinement_exec_child());
+    }
+    if argv.len() >= 2 && argv[1] == "--confinement-exec-fd" {
+        if argv.len() != 2 {
+            process::exit(1);
+        }
+        process::exit(confinement_exec_fd_child());
+    }
+    if argv.len() >= 2 && argv[1] == "--confinement-exec-missing" {
+        if argv.len() != 2 {
+            process::exit(1);
+        }
+        process::exit(confinement_exec_missing_child());
+    }
+    if argv.len() >= 2 && argv[1] == "--confinement-rlimit" {
+        if argv.len() != 2 {
+            process::exit(1);
+        }
+        process::exit(confinement_rlimit_child());
+    }
     if argv.len() >= 2 && argv[1] == "--sched-core-fresh-scope" && argv.len() < 3 {
         process::exit(1);
     }

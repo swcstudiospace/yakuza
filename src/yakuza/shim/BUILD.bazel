@@ -3,7 +3,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 rattle_library(
     name = "shim",
     visibility = ["//visibility:public"],
-    deps = ["@rattle//library/std"],
+    deps = [
+        "//agentwire",
+        "@rattle//library/std",
+    ],
 )
 
 rattle_test(

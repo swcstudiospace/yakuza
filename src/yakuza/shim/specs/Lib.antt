@@ -1,17 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- What the shim core promises. This file and the contracts in src/ are the claim; proofs/ only
--- shows that the code meets it. The contracts cover the parts whose statement is the contract
--- itself: the error mapping of phase-17-plan §3.3, byte equality (the comparison every id,
--- service and method decision rests on), and the varint encoding every message is built from.
--- The framing, the wire state machine and the lifecycle dispatch carry the core's totality
--- (no input traps) and are pinned by the crate's tests and the fixture replay in CI, in the
--- shape the ledger crate set: a proved crate need not contract every function.
+-- What the shim core promises. The wire helpers' specs moved to
+-- //agentwire/specs with the code; the error mapping of phase-17-plan
+-- §3.3 stays here.
 
-from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌/◌, ◌%◌
-from native.Bool use eqb, ltb
-from std.Bool use Bool, false, true, cond, ◌&&◌
-from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌
+from Prim.Native.Nat use ℕ
 from Rattle.shim.types use AlreadyExists, ContainerNotFound, Error, Malformed, ProcessAlreadyTerminated, ProcessNotFound, SandboxNotFound, Unsupported, WrongState
 
 -- The §3.3 table: a missing container or process (and, of the same class, a missing sandbox)
@@ -26,29 +19,3 @@ status_code AlreadyExists = 2
 status_code WrongState = 2
 status_code Malformed = 2
 status_code Unsupported = 2
-
--- Two byte strings are equal when they have the same length and the same byte at every
--- position.
-abbrev pub same_bytes : List ℕ → List ℕ → Bool
-same_bytes [] [] = true
-same_bytes [] (_ ∷ _) = false
-same_bytes (_ ∷ _) [] = false
-same_bytes (a ∷ rest_a) (b ∷ rest_b) = eqb a b && same_bytes rest_a rest_b
-
--- A varint's bytes: seven bits at a time, least significant group first, every group but the
--- last with 128 added (the continuation bit). The recursion is counted: a u64 varint is at
--- most ten bytes, and the counter is the argument that gets smaller, as the checker requires
--- (division alone is not a pattern). Ten counts suffice for every u64: after nine divisions
--- the value is below 128 and the last byte goes out plain.
-abbrev pub varint_bytes_counted : ℕ → ℕ → List ℕ
-varint_bytes_counted zero value = (value % 256) ∷ []
-varint_bytes_counted (suc count) value =
-  cond (ltb value 128) (value ∷ [])
-    ((value % 128 + 128) ∷ varint_bytes_counted count (value / 128))
-
-abbrev pub varint_bytes : ℕ → List ℕ
-varint_bytes value = varint_bytes_counted 10 value
-
--- Appending a varint appends exactly its bytes.
-abbrev pub put_varint : List ℕ → ℕ → List ℕ
-put_varint out value = out ++ varint_bytes value

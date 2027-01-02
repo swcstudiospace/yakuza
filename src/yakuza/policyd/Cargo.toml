@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# The policy helper is ordinary Rust: the Rattle compiler has no Rego engine and no ed25519.
+[package]
+name = "policyd"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "The Yakuza guest policy and deploy-admission helper"
+
+[dependencies]
+anyhow = "1.0.103"
+ed25519-dalek = { version = "3.0.0", default-features = false }
+hex = "0.4.3"
+kata-agent-policy = { path = "../../agent/policy" }
+serde = { version = "1.0.145", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54", features = ["rt", "time"] }
+yakuza-deploy = { path = "../../libs/yakuza-deploy" }
+
+[dev-dependencies]
+libc = "0.2.94"
+protobuf = "3.7.2"
+protocols = { path = "../../libs/protocols", features = ["with-serde"] }
+
+# A workspace of its own, apart from Kata's.
+[workspace]

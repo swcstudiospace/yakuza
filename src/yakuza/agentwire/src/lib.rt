@@ -1,0 +1,3319 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! AGENTWIRE-PROVED: the proved wire core of the Phase 18 guest agent
+//! (`.planning/phase-18-plan.md` §3.1, §5 unit 18-03; the
+//! inventory is `.planning/phase-18-inventory.md` §2).
+//!
+//! This crate holds the shared ttrpc framing and protobuf wire code
+//! moved out of the Phase 17 shim with no behaviour change, the 39
+//! frozen agent methods as a numbered table, the 108 message shapes
+//! and 4 enums they reach (plus the well-known `Empty`), and the
+//! ttrpc status-code table the runtime acts on.
+//!
+//! Every decoder is total. Bytes from the host, the kernel, a helper
+//! or a container get a value or a named refusal: truncated fields,
+//! wrong wire types, overlong varints and absurd lengths are `None`,
+//! never a trap, and no length is trusted for an allocation before
+//! the bytes have arrived. Unknown method names and numbers are
+//! refusals (`None`), never guesses.
+//!
+//! Typed decode/encode functions live in the three message modules
+//! (`agent_msgs`, `oci_msgs`, `common_msgs`), and every message also
+//! has a complete field-number/type table in `field_spec`. The
+//! generic `decode_schema` validates one message's top-level wire
+//! shape against that table.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod common_msgs;
+pub mod oci_msgs;
+pub mod agent_msgs;
+
+pub use common_msgs::*;
+pub use oci_msgs::*;
+pub use agent_msgs::*;
+
+// ---------------------------------------------------------------------
+// ttrpc framing (inventory §3.1). A frame is a ten-byte header — the
+// payload length, the stream id, the message type and the flags, the
+// numbers most significant byte first — then the payload. The length
+// is capped at the ttrpc maximum, 4 MiB; a larger claim is a refusal,
+// not an allocation.
+
+/// The header's length in bytes.
+pub const HEADER_LEN: usize = 10;
+
+/// The largest payload a frame may carry: the ttrpc maximum.
+pub const MAX_MESSAGE: u32 = 4194304;
+
+/// Message type: a request.
+pub const TYPE_REQUEST: u8 = 1;
+
+/// Message type: a response.
+pub const TYPE_RESPONSE: u8 = 2;
+
+/// Message type: streamed data.
+pub const TYPE_DATA: u8 = 3;
+
+/// One frame header.
+#[derive(Clone, Copy)]
+pub struct Header {
+    /// The payload length in bytes.
+    pub length: u32,
+    /// The stream the frame belongs to.
+    pub stream_id: u32,
+    /// The message type (`TYPE_REQUEST`, `TYPE_RESPONSE`, `TYPE_DATA`).
+    pub kind: u8,
+    /// The frame flags.
+    pub flags: u8,
+}
+
+/// Reads one header from the first ten bytes given. `None` when fewer
+/// than ten bytes are given or the length claims more than
+/// `MAX_MESSAGE`: both are refusals the shell answers by closing the
+/// stream, never by trapping.
+pub fn parse_header(bytes: &[u8]) -> Option<Header> {
+    if bytes.len() < HEADER_LEN {
+        return None;
+    }
+    let length = ((bytes[0] as u32) * 16777216)
+        + ((bytes[1] as u32) * 65536)
+        + ((bytes[2] as u32) * 256)
+        + (bytes[3] as u32);
+    if length > MAX_MESSAGE {
+        return None;
+    }
+    let stream_id = ((bytes[4] as u32) * 16777216)
+        + ((bytes[5] as u32) * 65536)
+        + ((bytes[6] as u32) * 256)
+        + (bytes[7] as u32);
+    Some(Header {
+        length,
+        stream_id,
+        kind: bytes[8],
+        flags: bytes[9],
+    })
+}
+
+/// The ten bytes of one header.
+pub fn header_bytes(length: u32, stream_id: u32, kind: u8, flags: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push((length / 16777216) as u8);
+    out.push(((length / 65536) % 256) as u8);
+    out.push(((length / 256) % 256) as u8);
+    out.push((length % 256) as u8);
+    out.push((stream_id / 16777216) as u8);
+    out.push(((stream_id / 65536) % 256) as u8);
+    out.push(((stream_id / 256) % 256) as u8);
+    out.push((stream_id % 256) as u8);
+    out.push(kind);
+    out.push(flags);
+    out
+}
+
+// ---------------------------------------------------------------------
+// The protobuf wire format (inventory §13). A message is a sequence
+// of fields; each field is a varint tag (the field number times eight
+// plus the wire type) and a value of the wire type's shape. Decoding
+// is a byte-at-a-time state machine: every byte moves the machine or
+// refuses the message, and a message that ends mid-field is a
+// refusal.
+
+/// One field's value, by wire type.
+#[derive(Clone, Drop)]
+pub enum Field {
+    /// Wire type 0: a varint.
+    Varint(u64),
+    /// Wire type 2: length-delimited bytes (a string, a byte string or
+    /// an embedded message — the reader decides by field number).
+    Bytes(Vec<u8>),
+    /// Wire type 5: four bytes, least significant first.
+    Fixed32(u32),
+    /// Wire type 1: eight bytes, least significant first.
+    Fixed64(u64),
+}
+
+/// One decoded field: its number and its value.
+#[derive(Clone, Drop)]
+pub struct WireField {
+    /// The field number from the tag.
+    pub number: u32,
+    /// The field's value.
+    pub field: Field,
+}
+
+/// Where the wire reader stands. The varint states carry the value so
+/// far and how many bytes of it have been read; a varint is at most
+/// ten bytes, and its tenth byte carries one bit.
+#[derive(Clone, Drop)]
+pub enum Wire {
+    /// Reading a tag.
+    Tag(u64, u32),
+    /// Reading a varint value for the field named.
+    Value(u32, u64, u32),
+    /// Reading a length for the field named.
+    Len(u32, u64, u32),
+    /// Reading a length-delimited value: the field named, the bytes
+    /// still owed, and the bytes read so far.
+    Bytes(u32, u64, Vec<u8>),
+    /// Reading a fixed-width value: the field named, the width in
+    /// bytes (4 or 8), the value so far, and the bytes read so far.
+    Fixed(u32, u64, u64, u64),
+    /// The message is malformed; the state is sticky.
+    Bad,
+}
+
+/// The wire reader: the fields read so far and where it stands.
+#[derive(Clone, Drop)]
+pub struct Parser {
+    /// The fields completed so far, in wire order.
+    pub fields: Vec<WireField>,
+    /// Where the reader stands.
+    pub state: Wire,
+}
+
+/// A reader at the start of a message.
+pub fn parser_new() -> Parser {
+    Parser {
+        fields: Vec::new(),
+        state: Wire::Tag(0, 0),
+    }
+}
+
+/// One varint step shared by the tag, value and length states: the
+/// accumulated value with one more byte, and whether the varint ends
+/// here. `None` is a refusal — an eleventh byte, or a tenth byte
+/// carrying more than its one bit.
+fn varint_step(value: u64, count: u32, byte: u8) -> Option<(u64, bool)> {
+    if count >= 10 {
+        return None;
+    }
+    if count == 9 {
+        if byte > 1 {
+            return None;
+        }
+        return Some((value | ((byte as u64) << 63), true));
+    }
+    let next = value | (((byte & 127) as u64) << (7 * count));
+    if byte < 128 {
+        Some((next, true))
+    } else {
+        Some((next, false))
+    }
+}
+
+/// The reader with one field appended.
+fn parser_push(parser: Parser, number: u32, field: Field) -> Parser {
+    let mut fields = parser.fields;
+    fields.push(WireField { number, field });
+    Parser {
+        fields: fields,
+        state: Wire::Tag(0, 0),
+    }
+}
+
+/// Feeds one byte to the reader. A malformed byte moves the reader to
+/// `Bad`, from which no byte returns it.
+pub fn parser_feed(parser: Parser, byte: u8) -> Parser {
+    let mut parser = parser;
+    let state = std::mem::replace(&mut parser.state, Wire::Bad);
+    match state {
+        Wire::Bad => parser,
+        Wire::Tag(value, count) => match varint_step(value, count, byte) {
+            None => Parser {
+                fields: parser.fields,
+                state: Wire::Bad,
+            },
+            Some((next, false)) => Parser {
+                fields: parser.fields,
+                state: Wire::Tag(next, count.saturating_add(1)),
+            },
+            Some((tag, true)) => {
+                let number64 = tag / 8;
+                // Zero is no field number, and stands for one out of range.
+                let number = if number64 <= 536870911 { number64 as u32 } else { 0 };
+                let wire = tag % 8;
+                if number == 0 {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Bad,
+                    }
+                } else if wire == 0 {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Value(number, 0, 0),
+                    }
+                } else if wire == 1 {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Fixed(number, 8, 0, 0),
+                    }
+                } else if wire == 2 {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Len(number, 0, 0),
+                    }
+                } else if wire == 5 {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Fixed(number, 4, 0, 0),
+                    }
+                } else {
+                    // Wire types 3, 4, 6 and 7: groups and the
+                    // unassigned values. The message set uses none of
+                    // them; a message carrying one is refused.
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Bad,
+                    }
+                }
+            }
+        },
+        Wire::Value(number, value, count) => match varint_step(value, count, byte) {
+            None => Parser {
+                fields: parser.fields,
+                state: Wire::Bad,
+            },
+            Some((next, done)) => {
+                if done {
+                    parser_push(parser, number, Field::Varint(next))
+                } else {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Value(number, next, count.saturating_add(1)),
+                    }
+                }
+            }
+        },
+        Wire::Len(number, value, count) => match varint_step(value, count, byte) {
+            None => Parser {
+                fields: parser.fields,
+                state: Wire::Bad,
+            },
+            Some((length, done)) => {
+                if !done {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Len(number, length, count.saturating_add(1)),
+                    }
+                } else if length > (MAX_MESSAGE as u64) {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Bad,
+                    }
+                } else if length == 0 {
+                    parser_push(parser, number, Field::Bytes(Vec::new()))
+                } else {
+                    Parser {
+                        fields: parser.fields,
+                        state: Wire::Bytes(number, length, Vec::new()),
+                    }
+                }
+            }
+        },
+        Wire::Bytes(number, remaining, mut buffer) => {
+            buffer.push(byte);
+            if remaining <= 1 {
+                parser_push(parser, number, Field::Bytes(buffer))
+            } else {
+                Parser {
+                    fields: parser.fields,
+                    state: Wire::Bytes(number, remaining - 1, buffer),
+                }
+            }
+        }
+        Wire::Fixed(number, width, value, count) => {
+            if count >= 8 {
+                return Parser {
+                    fields: parser.fields,
+                    state: Wire::Bad,
+                };
+            }
+            let next = value | ((byte as u64) << (8 * count));
+            if count + 1 < width {
+                Parser {
+                    fields: parser.fields,
+                    state: Wire::Fixed(number, width, next, count + 1),
+                }
+            } else if width != 4 {
+                parser_push(parser, number, Field::Fixed64(next))
+            } else if next <= 4294967295 {
+                parser_push(parser, number, Field::Fixed32(next as u32))
+            } else {
+                Parser {
+                    fields: parser.fields,
+                    state: Wire::Bad,
+                }
+            }
+        }
+    }
+}
+
+/// The fields of a finished message. `None` when the reader refused a
+/// byte or the message ended anywhere but at a field boundary.
+pub fn parser_finish(parser: Parser) -> Option<Vec<WireField>> {
+    match parser.state {
+        Wire::Tag(_, 0) => Some(parser.fields),
+        _ => None,
+    }
+}
+
+/// Decodes one whole message: its fields, or `None` when the bytes
+/// are not a well-formed message of the wire format.
+pub fn parse_fields(bytes: &[u8]) -> Option<Vec<WireField>> {
+    let mut parser = parser_new();
+    for &byte in bytes {
+        parser = parser_feed(parser, byte);
+    }
+    parser_finish(parser)
+}
+
+/// The bytes of the last length-delimited field with this number, in
+/// the protobuf rule that a repeated singular field keeps its last
+/// value. `None` when no such field is present.
+pub fn field_bytes(fields: &[WireField], number: u32) -> Option<Vec<u8>> {
+    let mut found: Option<Vec<u8>> = None;
+    for item in fields {
+        if item.number == number {
+            if let Field::Bytes(bytes) = &item.field {
+                found = Some(bytes.clone());
+            }
+        }
+    }
+    found
+}
+
+/// The value of the last varint field with this number.
+pub fn field_varint(fields: &[WireField], number: u32) -> Option<u64> {
+    let mut found: Option<u64> = None;
+    for item in fields {
+        if item.number == number {
+            if let Field::Varint(value) = &item.field {
+                found = Some(*value);
+            }
+        }
+    }
+    found
+}
+
+/// Whether a field with this number is present at all.
+pub fn field_present(fields: &[WireField], number: u32) -> bool {
+    let mut found = false;
+    for item in fields {
+        if item.number == number {
+            found = true;
+        }
+    }
+    found
+}
+
+/// Appends bytes to a message being built.
+pub fn put_raw(mut out: Vec<u8>, bytes: &[u8]) -> Vec<u8> {
+    for &byte in bytes {
+        out.push(byte);
+    }
+    out
+}
+
+/// One varint's bytes: seven bits at a time, least significant group
+/// first, every group but the last carrying the continuation bit. A
+/// u64 is at most ten groups, so the count never runs out on one.
+fn varint_bytes(value: u64, count: u32) -> Vec<u8>
+    ensures { result ≡ specs.varint_bytes_counted count value }
+{
+    if count == 0 {
+        let mut last = Vec::new();
+        last.push((value % 256) as u8);
+        last
+    } else if value < 128 {
+        let mut only = Vec::new();
+        only.push(value as u8);
+        only
+    } else {
+        let mut rest = varint_bytes(value / 128, count - 1);
+        rest.insert(0, (value % 128 + 128) as u8);
+        rest
+    }
+}
+
+/// Appends one varint.
+pub fn put_varint(out: Vec<u8>, value: u64) -> Vec<u8>
+    ensures { result ≡ specs.put_varint out value }
+{
+    let mut out = out;
+    let mut bytes = varint_bytes(value, 10);
+    out.append(&mut bytes);
+    out
+}
+
+/// Appends one field tag.
+pub fn put_tag(out: Vec<u8>, number: u32, wire: u32) -> Vec<u8> {
+    put_varint(out, ((number as u64) * 8) + (wire as u64))
+}
+
+/// Appends a varint field.
+pub fn put_varint_field(out: Vec<u8>, number: u32, value: u64) -> Vec<u8> {
+    let out = put_tag(out, number, 0);
+    put_varint(out, value)
+}
+
+/// Appends a length-delimited field: a string, a byte string or an
+/// embedded message already encoded.
+pub fn put_bytes_field(out: Vec<u8>, number: u32, bytes: &[u8]) -> Vec<u8> {
+    let out = put_tag(out, number, 2);
+    let out = put_varint(out, bytes.len() as u64);
+    put_raw(out, bytes)
+}
+
+/// A timestamp message: seconds (field 1), and nanos (field 2) when
+/// nonzero, as `google.protobuf.Timestamp` encodes them.
+pub fn put_timestamp(out: Vec<u8>, number: u32, secs: u64, nanos: u32) -> Vec<u8> {
+    let mut stamp = Vec::new();
+    if secs != 0 {
+        stamp = put_varint_field(stamp, 1, secs);
+    }
+    if nanos != 0 {
+        stamp = put_varint_field(stamp, 2, nanos as u64);
+    }
+    put_bytes_field(out, number, &stamp)
+}
+
+// ---------------------------------------------------------------------
+// The ttrpc envelope. A request names a service and a method and
+// carries the method's message as its payload; a response carries a
+// status (a code, and a message when the code is not success) and the
+// method's answer as its payload.
+
+/// Status code: success.
+pub const CODE_OK: u32 = 0;
+
+/// Status code: a generic failure, carrying its chain in the message.
+pub const CODE_UNKNOWN: u32 = 2;
+
+/// Status code: the argument is not one the method accepts.
+pub const CODE_INVALID_ARGUMENT: u32 = 3;
+
+/// Status code: the named process or exec does not exist.
+pub const CODE_NOT_FOUND: u32 = 5;
+
+/// Status code: the policy refused the request.
+pub const CODE_PERMISSION_DENIED: u32 = 7;
+
+/// Status code: the method is not served.
+pub const CODE_UNIMPLEMENTED: u32 = 12;
+
+/// Status code: any other failure, carrying its text.
+pub const CODE_INTERNAL: u32 = 13;
+
+/// Status code: the resource is not available (no terminal, no
+/// metrics answer yet).
+pub const CODE_UNAVAILABLE: u32 = 14;
+
+/// One decoded ttrpc request envelope.
+#[derive(Clone, Drop)]
+pub struct Request {
+    /// The service named.
+    pub service: Vec<u8>,
+    /// The method named.
+    pub method: Vec<u8>,
+    /// The method's message.
+    pub payload: Vec<u8>,
+}
+
+/// Decodes one request envelope. Service and method must be present;
+/// an absent payload is an empty message.
+pub fn decode_request(bytes: &[u8]) -> Option<Request> {
+    let fields = match parse_fields(bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let service = match field_bytes(&fields, 1) {
+        Some(service) => service,
+        None => return None,
+    };
+    let method = match field_bytes(&fields, 2) {
+        Some(method) => method,
+        None => return None,
+    };
+    let payload = match field_bytes(&fields, 3) {
+        Some(payload) => payload,
+        None => Vec::new(),
+    };
+    Some(Request {
+        service,
+        method,
+        payload,
+    })
+}
+
+/// Encodes one request envelope (the events client sends these).
+pub fn encode_request(service: &[u8], method: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_bytes_field(out, 1, service);
+    out = put_bytes_field(out, 2, method);
+    if !payload.is_empty() {
+        out = put_bytes_field(out, 3, payload);
+    }
+    out
+}
+
+/// Encodes one response envelope. The status message is always
+/// present, as the current code sends it; the payload rides only
+/// when there is one.
+pub fn encode_response(code: u32, message: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut status = Vec::new();
+    if code != CODE_OK {
+        status = put_varint_field(status, 1, code as u64);
+    }
+    if !message.is_empty() {
+        status = put_bytes_field(status, 2, message);
+    }
+    let mut out = Vec::new();
+    out = put_bytes_field(out, 1, &status);
+    if !payload.is_empty() {
+        out = put_bytes_field(out, 2, payload);
+    }
+    out
+}
+
+/// A byte string as an owned buffer.
+pub fn bytes_of(bytes: &[u8]) -> Vec<u8> {
+    put_raw(Vec::new(), bytes)
+}
+
+/// Byte equality, for ids, service and method names.
+pub fn bytes_eq(left: &[u8], right: &[u8]) -> bool
+    ensures { result ≡ specs.same_bytes left.now right.now }
+{
+    let mut rest = right;
+    let mut same = true;
+    for x in left {
+        match rest.split_first() {
+            Some((y, tail)) => {
+                same = same && *x == *y;
+                rest = tail;
+            }
+            None => same = false,
+        }
+    }
+    same && rest.is_empty()
+}
+
+// ---------------------------------------------------------------------
+// The 39 frozen methods (phase-17-freeze §1): 37 AgentService methods
+// at their agent.proto rpc positions (0..41, the verdict policy's own
+// numbers) and 2 Health methods at their health.proto positions
+// (0..1). The five non-frozen AgentService methods (7, 11, 26, 27
+// and 33) are not named, so those numbers refuse.
+
+/// The AgentService wire name.
+pub const SERVICE_AGENT: &[u8] = b"grpc.AgentService";
+
+/// The Health service wire name.
+pub const SERVICE_HEALTH: &[u8] = b"grpc.Health";
+
+/// How many rpcs AgentService has in agent.proto.
+pub const AGENT_METHOD_COUNT: u16 = 42;
+
+/// How many rpcs Health has in health.proto.
+pub const HEALTH_METHOD_COUNT: u16 = 2;
+
+/// The 37 frozen AgentService methods and 2 Health methods.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Method {
+    CreateContainer,
+    StartContainer,
+    RemoveContainer,
+    ExecProcess,
+    SignalProcess,
+    WaitProcess,
+    UpdateContainer,
+    StatsContainer,
+    PauseContainer,
+    ResumeContainer,
+    GetDiagnosticData,
+    WriteStdin,
+    ReadStdout,
+    ReadStderr,
+    CloseStdin,
+    TtyWinResize,
+    UpdateInterface,
+    UpdateRoutes,
+    ListInterfaces,
+    ListRoutes,
+    AddARPNeighbors,
+    GetIPTables,
+    SetIPTables,
+    GetMetrics,
+    CreateSandbox,
+    DestroySandbox,
+    OnlineCPUMem,
+    ReseedRandomDev,
+    GetGuestDetails,
+    SetGuestDateTime,
+    CopyFile,
+    GetOOMEvent,
+    AddSwap,
+    AddSwapPath,
+    GetVolumeStats,
+    ResizeVolume,
+    SetPolicy,
+    Check,
+    Version,
+}
+
+/// The service one method belongs to.
+pub fn method_service(method: Method) -> Service {
+    match method {
+        Method::Check => Service::Health,
+        Method::Version => Service::Health,
+        _ => Service::Agent,
+    }
+}
+
+/// Which of the two services a method belongs to.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Service {
+    Agent,
+    Health,
+}
+
+/// The service's wire name.
+pub fn service_name(service: Service) -> Vec<u8> {
+    match service {
+        Service::Agent => bytes_of(SERVICE_AGENT),
+        Service::Health => bytes_of(SERVICE_HEALTH),
+    }
+}
+
+/// The method's number: its rpc position in its own service's proto
+/// (Agent positions are among all 42 rpcs, as the verdict policy
+/// numbers them; Health positions among its 2).
+pub fn method_number(method: Method) -> u16 {
+    match method {
+        Method::CreateContainer => 0,
+        Method::StartContainer => 1,
+        Method::RemoveContainer => 2,
+        Method::ExecProcess => 3,
+        Method::SignalProcess => 4,
+        Method::WaitProcess => 5,
+        Method::UpdateContainer => 6,
+        Method::StatsContainer => 8,
+        Method::PauseContainer => 9,
+        Method::ResumeContainer => 10,
+        Method::GetDiagnosticData => 12,
+        Method::WriteStdin => 13,
+        Method::ReadStdout => 14,
+        Method::ReadStderr => 15,
+        Method::CloseStdin => 16,
+        Method::TtyWinResize => 17,
+        Method::UpdateInterface => 18,
+        Method::UpdateRoutes => 19,
+        Method::ListInterfaces => 20,
+        Method::ListRoutes => 21,
+        Method::AddARPNeighbors => 22,
+        Method::GetIPTables => 23,
+        Method::SetIPTables => 24,
+        Method::GetMetrics => 25,
+        Method::CreateSandbox => 28,
+        Method::DestroySandbox => 29,
+        Method::OnlineCPUMem => 30,
+        Method::ReseedRandomDev => 31,
+        Method::GetGuestDetails => 32,
+        Method::SetGuestDateTime => 34,
+        Method::CopyFile => 35,
+        Method::GetOOMEvent => 36,
+        Method::AddSwap => 37,
+        Method::AddSwapPath => 38,
+        Method::GetVolumeStats => 39,
+        Method::ResizeVolume => 40,
+        Method::SetPolicy => 41,
+        Method::Check => 0,
+        Method::Version => 1,
+    }
+}
+
+/// The frozen method with one service-local number. `None` for a
+/// number the freeze does not name (including the five non-frozen
+/// agent positions 7, 11, 26, 27 and 33): a named refusal, never a
+/// trap.
+pub fn method_from_number(service: Service, number: u16) -> Option<Method> {
+    match service {
+        Service::Agent => match number {
+            0 => Some(Method::CreateContainer),
+            1 => Some(Method::StartContainer),
+            2 => Some(Method::RemoveContainer),
+            3 => Some(Method::ExecProcess),
+            4 => Some(Method::SignalProcess),
+            5 => Some(Method::WaitProcess),
+            6 => Some(Method::UpdateContainer),
+            8 => Some(Method::StatsContainer),
+            9 => Some(Method::PauseContainer),
+            10 => Some(Method::ResumeContainer),
+            12 => Some(Method::GetDiagnosticData),
+            13 => Some(Method::WriteStdin),
+            14 => Some(Method::ReadStdout),
+            15 => Some(Method::ReadStderr),
+            16 => Some(Method::CloseStdin),
+            17 => Some(Method::TtyWinResize),
+            18 => Some(Method::UpdateInterface),
+            19 => Some(Method::UpdateRoutes),
+            20 => Some(Method::ListInterfaces),
+            21 => Some(Method::ListRoutes),
+            22 => Some(Method::AddARPNeighbors),
+            23 => Some(Method::GetIPTables),
+            24 => Some(Method::SetIPTables),
+            25 => Some(Method::GetMetrics),
+            28 => Some(Method::CreateSandbox),
+            29 => Some(Method::DestroySandbox),
+            30 => Some(Method::OnlineCPUMem),
+            31 => Some(Method::ReseedRandomDev),
+            32 => Some(Method::GetGuestDetails),
+            34 => Some(Method::SetGuestDateTime),
+            35 => Some(Method::CopyFile),
+            36 => Some(Method::GetOOMEvent),
+            37 => Some(Method::AddSwap),
+            38 => Some(Method::AddSwapPath),
+            39 => Some(Method::GetVolumeStats),
+            40 => Some(Method::ResizeVolume),
+            41 => Some(Method::SetPolicy),
+            _ => None,
+        },
+        Service::Health => match number {
+            0 => Some(Method::Check),
+            1 => Some(Method::Version),
+            _ => None,
+        },
+    }
+}
+
+/// The method's protocol name.
+pub fn method_name(method: Method) -> Vec<u8> {
+    match method {
+        Method::CreateContainer => bytes_of(b"CreateContainer"),
+        Method::StartContainer => bytes_of(b"StartContainer"),
+        Method::RemoveContainer => bytes_of(b"RemoveContainer"),
+        Method::ExecProcess => bytes_of(b"ExecProcess"),
+        Method::SignalProcess => bytes_of(b"SignalProcess"),
+        Method::WaitProcess => bytes_of(b"WaitProcess"),
+        Method::UpdateContainer => bytes_of(b"UpdateContainer"),
+        Method::StatsContainer => bytes_of(b"StatsContainer"),
+        Method::PauseContainer => bytes_of(b"PauseContainer"),
+        Method::ResumeContainer => bytes_of(b"ResumeContainer"),
+        Method::GetDiagnosticData => bytes_of(b"GetDiagnosticData"),
+        Method::WriteStdin => bytes_of(b"WriteStdin"),
+        Method::ReadStdout => bytes_of(b"ReadStdout"),
+        Method::ReadStderr => bytes_of(b"ReadStderr"),
+        Method::CloseStdin => bytes_of(b"CloseStdin"),
+        Method::TtyWinResize => bytes_of(b"TtyWinResize"),
+        Method::UpdateInterface => bytes_of(b"UpdateInterface"),
+        Method::UpdateRoutes => bytes_of(b"UpdateRoutes"),
+        Method::ListInterfaces => bytes_of(b"ListInterfaces"),
+        Method::ListRoutes => bytes_of(b"ListRoutes"),
+        Method::AddARPNeighbors => bytes_of(b"AddARPNeighbors"),
+        Method::GetIPTables => bytes_of(b"GetIPTables"),
+        Method::SetIPTables => bytes_of(b"SetIPTables"),
+        Method::GetMetrics => bytes_of(b"GetMetrics"),
+        Method::CreateSandbox => bytes_of(b"CreateSandbox"),
+        Method::DestroySandbox => bytes_of(b"DestroySandbox"),
+        Method::OnlineCPUMem => bytes_of(b"OnlineCPUMem"),
+        Method::ReseedRandomDev => bytes_of(b"ReseedRandomDev"),
+        Method::GetGuestDetails => bytes_of(b"GetGuestDetails"),
+        Method::SetGuestDateTime => bytes_of(b"SetGuestDateTime"),
+        Method::CopyFile => bytes_of(b"CopyFile"),
+        Method::GetOOMEvent => bytes_of(b"GetOOMEvent"),
+        Method::AddSwap => bytes_of(b"AddSwap"),
+        Method::AddSwapPath => bytes_of(b"AddSwapPath"),
+        Method::GetVolumeStats => bytes_of(b"GetVolumeStats"),
+        Method::ResizeVolume => bytes_of(b"ResizeVolume"),
+        Method::SetPolicy => bytes_of(b"SetPolicy"),
+        Method::Check => bytes_of(b"Check"),
+        Method::Version => bytes_of(b"Version"),
+    }
+}
+
+/// The frozen method with this protocol name within a service.
+/// `None` for any other name.
+pub fn method_from_name(service: Service, name: &[u8]) -> Option<Method> {
+    match service {
+        Service::Agent => agent_method_from_name(name),
+        Service::Health => {
+            if bytes_eq(name, b"Check") {
+                Some(Method::Check)
+            } else if bytes_eq(name, b"Version") {
+                Some(Method::Version)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn agent_method_from_name(name: &[u8]) -> Option<Method> {
+    if bytes_eq(name, b"CreateContainer") {
+        return Some(Method::CreateContainer);
+    }
+    if bytes_eq(name, b"StartContainer") {
+        return Some(Method::StartContainer);
+    }
+    if bytes_eq(name, b"RemoveContainer") {
+        return Some(Method::RemoveContainer);
+    }
+    if bytes_eq(name, b"ExecProcess") {
+        return Some(Method::ExecProcess);
+    }
+    if bytes_eq(name, b"SignalProcess") {
+        return Some(Method::SignalProcess);
+    }
+    if bytes_eq(name, b"WaitProcess") {
+        return Some(Method::WaitProcess);
+    }
+    if bytes_eq(name, b"UpdateContainer") {
+        return Some(Method::UpdateContainer);
+    }
+    if bytes_eq(name, b"StatsContainer") {
+        return Some(Method::StatsContainer);
+    }
+    if bytes_eq(name, b"PauseContainer") {
+        return Some(Method::PauseContainer);
+    }
+    if bytes_eq(name, b"ResumeContainer") {
+        return Some(Method::ResumeContainer);
+    }
+    if bytes_eq(name, b"GetDiagnosticData") {
+        return Some(Method::GetDiagnosticData);
+    }
+    if bytes_eq(name, b"WriteStdin") {
+        return Some(Method::WriteStdin);
+    }
+    if bytes_eq(name, b"ReadStdout") {
+        return Some(Method::ReadStdout);
+    }
+    if bytes_eq(name, b"ReadStderr") {
+        return Some(Method::ReadStderr);
+    }
+    if bytes_eq(name, b"CloseStdin") {
+        return Some(Method::CloseStdin);
+    }
+    if bytes_eq(name, b"TtyWinResize") {
+        return Some(Method::TtyWinResize);
+    }
+    if bytes_eq(name, b"UpdateInterface") {
+        return Some(Method::UpdateInterface);
+    }
+    if bytes_eq(name, b"UpdateRoutes") {
+        return Some(Method::UpdateRoutes);
+    }
+    if bytes_eq(name, b"ListInterfaces") {
+        return Some(Method::ListInterfaces);
+    }
+    if bytes_eq(name, b"ListRoutes") {
+        return Some(Method::ListRoutes);
+    }
+    if bytes_eq(name, b"AddARPNeighbors") {
+        return Some(Method::AddARPNeighbors);
+    }
+    if bytes_eq(name, b"GetIPTables") {
+        return Some(Method::GetIPTables);
+    }
+    if bytes_eq(name, b"SetIPTables") {
+        return Some(Method::SetIPTables);
+    }
+    if bytes_eq(name, b"GetMetrics") {
+        return Some(Method::GetMetrics);
+    }
+    if bytes_eq(name, b"CreateSandbox") {
+        return Some(Method::CreateSandbox);
+    }
+    if bytes_eq(name, b"DestroySandbox") {
+        return Some(Method::DestroySandbox);
+    }
+    if bytes_eq(name, b"OnlineCPUMem") {
+        return Some(Method::OnlineCPUMem);
+    }
+    if bytes_eq(name, b"ReseedRandomDev") {
+        return Some(Method::ReseedRandomDev);
+    }
+    if bytes_eq(name, b"GetGuestDetails") {
+        return Some(Method::GetGuestDetails);
+    }
+    if bytes_eq(name, b"SetGuestDateTime") {
+        return Some(Method::SetGuestDateTime);
+    }
+    if bytes_eq(name, b"CopyFile") {
+        return Some(Method::CopyFile);
+    }
+    if bytes_eq(name, b"GetOOMEvent") {
+        return Some(Method::GetOOMEvent);
+    }
+    if bytes_eq(name, b"AddSwap") {
+        return Some(Method::AddSwap);
+    }
+    if bytes_eq(name, b"AddSwapPath") {
+        return Some(Method::AddSwapPath);
+    }
+    if bytes_eq(name, b"GetVolumeStats") {
+        return Some(Method::GetVolumeStats);
+    }
+    if bytes_eq(name, b"ResizeVolume") {
+        return Some(Method::ResizeVolume);
+    }
+    if bytes_eq(name, b"SetPolicy") {
+        return Some(Method::SetPolicy);
+    }
+    None
+}
+
+/// The frozen method with this protocol name in either service.
+/// `None` for any other name.
+pub fn method_by_name(name: &[u8]) -> Option<Method> {
+    match method_from_name(Service::Agent, name) {
+        Some(method) => Some(method),
+        None => method_from_name(Service::Health, name),
+    }
+}
+
+/// The request message one method carries (an id from this crate's
+/// message table).
+pub fn method_request_message(method: Method) -> u16 {
+    match method {
+        Method::CreateContainer => MSG_CREATE_CONTAINER_REQUEST,
+        Method::StartContainer => MSG_START_CONTAINER_REQUEST,
+        Method::RemoveContainer => MSG_REMOVE_CONTAINER_REQUEST,
+        Method::ExecProcess => MSG_EXEC_PROCESS_REQUEST,
+        Method::SignalProcess => MSG_SIGNAL_PROCESS_REQUEST,
+        Method::WaitProcess => MSG_WAIT_PROCESS_REQUEST,
+        Method::UpdateContainer => MSG_UPDATE_CONTAINER_REQUEST,
+        Method::StatsContainer => MSG_STATS_CONTAINER_REQUEST,
+        Method::PauseContainer => MSG_PAUSE_CONTAINER_REQUEST,
+        Method::ResumeContainer => MSG_RESUME_CONTAINER_REQUEST,
+        Method::GetDiagnosticData => MSG_GET_DIAGNOSTIC_DATA_REQUEST,
+        Method::WriteStdin => MSG_WRITE_STREAM_REQUEST,
+        Method::ReadStdout => MSG_READ_STREAM_REQUEST,
+        Method::ReadStderr => MSG_READ_STREAM_REQUEST,
+        Method::CloseStdin => MSG_CLOSE_STDIN_REQUEST,
+        Method::TtyWinResize => MSG_TTY_WIN_RESIZE_REQUEST,
+        Method::UpdateInterface => MSG_UPDATE_INTERFACE_REQUEST,
+        Method::UpdateRoutes => MSG_UPDATE_ROUTES_REQUEST,
+        Method::ListInterfaces => MSG_LIST_INTERFACES_REQUEST,
+        Method::ListRoutes => MSG_LIST_ROUTES_REQUEST,
+        Method::AddARPNeighbors => MSG_ADD_ARP_NEIGHBORS_REQUEST,
+        Method::GetIPTables => MSG_GET_IP_TABLES_REQUEST,
+        Method::SetIPTables => MSG_SET_IP_TABLES_REQUEST,
+        Method::GetMetrics => MSG_GET_METRICS_REQUEST,
+        Method::CreateSandbox => MSG_CREATE_SANDBOX_REQUEST,
+        Method::DestroySandbox => MSG_DESTROY_SANDBOX_REQUEST,
+        Method::OnlineCPUMem => MSG_ONLINE_CPU_MEM_REQUEST,
+        Method::ReseedRandomDev => MSG_RESEED_RANDOM_DEV_REQUEST,
+        Method::GetGuestDetails => MSG_GUEST_DETAILS_REQUEST,
+        Method::SetGuestDateTime => MSG_SET_GUEST_DATE_TIME_REQUEST,
+        Method::CopyFile => MSG_COPY_FILE_REQUEST,
+        Method::GetOOMEvent => MSG_GET_OOM_EVENT_REQUEST,
+        Method::AddSwap => MSG_ADD_SWAP_REQUEST,
+        Method::AddSwapPath => MSG_ADD_SWAP_PATH_REQUEST,
+        Method::GetVolumeStats => MSG_VOLUME_STATS_REQUEST,
+        Method::ResizeVolume => MSG_RESIZE_VOLUME_REQUEST,
+        Method::SetPolicy => MSG_SET_POLICY_REQUEST,
+        Method::Check => MSG_CHECK_REQUEST,
+        Method::Version => MSG_CHECK_REQUEST,
+    }
+}
+
+/// The response message one method carries.
+pub fn method_response_message(method: Method) -> u16 {
+    match method {
+        Method::CreateContainer => MSG_EMPTY,
+        Method::StartContainer => MSG_EMPTY,
+        Method::RemoveContainer => MSG_EMPTY,
+        Method::ExecProcess => MSG_EMPTY,
+        Method::SignalProcess => MSG_EMPTY,
+        Method::WaitProcess => MSG_WAIT_PROCESS_RESPONSE,
+        Method::UpdateContainer => MSG_EMPTY,
+        Method::StatsContainer => MSG_STATS_CONTAINER_RESPONSE,
+        Method::PauseContainer => MSG_EMPTY,
+        Method::ResumeContainer => MSG_EMPTY,
+        Method::GetDiagnosticData => MSG_GET_DIAGNOSTIC_DATA_RESPONSE,
+        Method::WriteStdin => MSG_WRITE_STREAM_RESPONSE,
+        Method::ReadStdout => MSG_READ_STREAM_RESPONSE,
+        Method::ReadStderr => MSG_READ_STREAM_RESPONSE,
+        Method::CloseStdin => MSG_EMPTY,
+        Method::TtyWinResize => MSG_EMPTY,
+        Method::UpdateInterface => MSG_TYPE_INTERFACE,
+        Method::UpdateRoutes => MSG_ROUTES,
+        Method::ListInterfaces => MSG_INTERFACES,
+        Method::ListRoutes => MSG_ROUTES,
+        Method::AddARPNeighbors => MSG_EMPTY,
+        Method::GetIPTables => MSG_GET_IP_TABLES_RESPONSE,
+        Method::SetIPTables => MSG_SET_IP_TABLES_RESPONSE,
+        Method::GetMetrics => MSG_METRICS,
+        Method::CreateSandbox => MSG_EMPTY,
+        Method::DestroySandbox => MSG_EMPTY,
+        Method::OnlineCPUMem => MSG_EMPTY,
+        Method::ReseedRandomDev => MSG_EMPTY,
+        Method::GetGuestDetails => MSG_GUEST_DETAILS_RESPONSE,
+        Method::SetGuestDateTime => MSG_EMPTY,
+        Method::CopyFile => MSG_EMPTY,
+        Method::GetOOMEvent => MSG_OOM_EVENT,
+        Method::AddSwap => MSG_EMPTY,
+        Method::AddSwapPath => MSG_EMPTY,
+        Method::GetVolumeStats => MSG_VOLUME_STATS_RESPONSE,
+        Method::ResizeVolume => MSG_EMPTY,
+        Method::SetPolicy => MSG_EMPTY,
+        Method::Check => MSG_HEALTH_CHECK_RESPONSE,
+        Method::Version => MSG_VERSION_CHECK_RESPONSE,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Errors (inventory §2.7). An unknown process or exec id is
+// NOT_FOUND (5); an unknown container is INVALID_ARGUMENT (3), except
+// that StartContainer, WriteStdin and ExecProcess answer INTERNAL for
+// an unknown container; a policy refusal is PERMISSION_DENIED (7);
+// anything else is INTERNAL (13) with its text. Health is outside the
+// verdict gate.
+
+/// A refusal the agent can name.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Error {
+    /// The process or exec named does not exist.
+    ProcessNotFound,
+    /// The container named does not exist.
+    ContainerNotFound,
+    /// The content policy refused the request.
+    PolicyRefused,
+    /// The payload does not decode as the method's message.
+    Malformed,
+    /// The resource is not available (no terminal, no metrics yet).
+    Unavailable,
+    /// The method or feature is not served.
+    Unimplemented,
+    /// Any other failure, with its text.
+    Internal,
+}
+
+/// The ttrpc status code a refusal crosses as.
+pub fn status_code(error: Error) -> u32 {
+    match error {
+        Error::ProcessNotFound => CODE_NOT_FOUND,
+        Error::ContainerNotFound => CODE_INVALID_ARGUMENT,
+        Error::PolicyRefused => CODE_PERMISSION_DENIED,
+        Error::Malformed => CODE_INTERNAL,
+        Error::Unavailable => CODE_UNAVAILABLE,
+        Error::Unimplemented => CODE_UNIMPLEMENTED,
+        Error::Internal => CODE_INTERNAL,
+    }
+}
+
+/// The refusal's name, for the status message text.
+pub fn error_name(error: Error) -> Vec<u8> {
+    match error {
+        Error::ProcessNotFound => bytes_of(b"process or exec not found"),
+        Error::ContainerNotFound => bytes_of(b"container not found"),
+        Error::PolicyRefused => bytes_of(b"refused by policy"),
+        Error::Malformed => bytes_of(b"malformed request"),
+        Error::Unavailable => bytes_of(b"not available"),
+        Error::Unimplemented => bytes_of(b"not implemented"),
+        Error::Internal => bytes_of(b"internal error"),
+    }
+}
+
+/// The code an unknown container crosses as for one method: the
+/// baseline's three exceptions answer INTERNAL, all others
+/// INVALID_ARGUMENT.
+pub fn container_not_found_code(method: Method) -> u32 {
+    match method {
+        Method::StartContainer => CODE_INTERNAL,
+        Method::WriteStdin => CODE_INTERNAL,
+        Method::ExecProcess => CODE_INTERNAL,
+        _ => CODE_INVALID_ARGUMENT,
+    }
+}
+
+/// Whether the verdict gate wraps the method: Health stays outside.
+pub fn is_gated(method: Method) -> bool {
+    match method_service(method) {
+        Service::Agent => true,
+        Service::Health => false,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Message shapes and enums (inventory §2.7): 67 agent.proto messages,
+// 31 oci.proto messages, 4 types.proto messages, 3 health.proto
+// messages and 3 csi.proto messages — 108 in all — plus the well-known
+// Empty, for 109 message ids. Every id has a name, a complete field
+// table in `field_spec`, and typed decode/encode functions in the
+// message modules.
+
+pub const MESSAGE_COUNT: u16 = 109;
+pub const FROZEN_MESSAGE_COUNT: u16 = 108;
+pub const ENUM_COUNT: u16 = 4;
+
+// agent.proto (67)
+pub const MSG_CREATE_CONTAINER_REQUEST: u16 = 0;
+pub const MSG_START_CONTAINER_REQUEST: u16 = 1;
+pub const MSG_REMOVE_CONTAINER_REQUEST: u16 = 2;
+pub const MSG_EXEC_PROCESS_REQUEST: u16 = 3;
+pub const MSG_SIGNAL_PROCESS_REQUEST: u16 = 4;
+pub const MSG_WAIT_PROCESS_REQUEST: u16 = 5;
+pub const MSG_WAIT_PROCESS_RESPONSE: u16 = 6;
+pub const MSG_UPDATE_CONTAINER_REQUEST: u16 = 7;
+pub const MSG_STATS_CONTAINER_REQUEST: u16 = 8;
+pub const MSG_PAUSE_CONTAINER_REQUEST: u16 = 9;
+pub const MSG_RESUME_CONTAINER_REQUEST: u16 = 10;
+pub const MSG_CPU_USAGE: u16 = 11;
+pub const MSG_THROTTLING_DATA: u16 = 12;
+pub const MSG_CPU_STATS: u16 = 13;
+pub const MSG_PIDS_STATS: u16 = 14;
+pub const MSG_MEMORY_DATA: u16 = 15;
+pub const MSG_MEMORY_STATS: u16 = 16;
+pub const MSG_BLKIO_STATS_ENTRY: u16 = 17;
+pub const MSG_BLKIO_STATS: u16 = 18;
+pub const MSG_HUGETLB_STATS: u16 = 19;
+pub const MSG_CGROUP_STATS: u16 = 20;
+pub const MSG_NETWORK_STATS: u16 = 21;
+pub const MSG_STATS_CONTAINER_RESPONSE: u16 = 22;
+pub const MSG_WRITE_STREAM_REQUEST: u16 = 23;
+pub const MSG_WRITE_STREAM_RESPONSE: u16 = 24;
+pub const MSG_READ_STREAM_REQUEST: u16 = 25;
+pub const MSG_READ_STREAM_RESPONSE: u16 = 26;
+pub const MSG_CLOSE_STDIN_REQUEST: u16 = 27;
+pub const MSG_TTY_WIN_RESIZE_REQUEST: u16 = 28;
+pub const MSG_KERNEL_MODULE: u16 = 29;
+pub const MSG_CREATE_SANDBOX_REQUEST: u16 = 30;
+pub const MSG_DESTROY_SANDBOX_REQUEST: u16 = 31;
+pub const MSG_INTERFACES: u16 = 32;
+pub const MSG_ROUTES: u16 = 33;
+pub const MSG_UPDATE_INTERFACE_REQUEST: u16 = 34;
+pub const MSG_UPDATE_ROUTES_REQUEST: u16 = 35;
+pub const MSG_LIST_INTERFACES_REQUEST: u16 = 36;
+pub const MSG_LIST_ROUTES_REQUEST: u16 = 37;
+pub const MSG_ARP_NEIGHBORS: u16 = 38;
+pub const MSG_ADD_ARP_NEIGHBORS_REQUEST: u16 = 39;
+pub const MSG_GET_IP_TABLES_REQUEST: u16 = 40;
+pub const MSG_GET_IP_TABLES_RESPONSE: u16 = 41;
+pub const MSG_SET_IP_TABLES_REQUEST: u16 = 42;
+pub const MSG_SET_IP_TABLES_RESPONSE: u16 = 43;
+pub const MSG_ONLINE_CPU_MEM_REQUEST: u16 = 44;
+pub const MSG_RESEED_RANDOM_DEV_REQUEST: u16 = 45;
+pub const MSG_AGENT_DETAILS: u16 = 46;
+pub const MSG_GUEST_DETAILS_REQUEST: u16 = 47;
+pub const MSG_GUEST_DETAILS_RESPONSE: u16 = 48;
+pub const MSG_SET_GUEST_DATE_TIME_REQUEST: u16 = 49;
+pub const MSG_FS_GROUP: u16 = 50;
+pub const MSG_SHARED_MOUNT: u16 = 51;
+pub const MSG_STORAGE: u16 = 52;
+pub const MSG_DEVICE: u16 = 53;
+pub const MSG_STRING_USER: u16 = 54;
+pub const MSG_COPY_FILE_REQUEST: u16 = 55;
+pub const MSG_GET_OOM_EVENT_REQUEST: u16 = 56;
+pub const MSG_OOM_EVENT: u16 = 57;
+pub const MSG_ADD_SWAP_REQUEST: u16 = 58;
+pub const MSG_ADD_SWAP_PATH_REQUEST: u16 = 59;
+pub const MSG_GET_METRICS_REQUEST: u16 = 60;
+pub const MSG_METRICS: u16 = 61;
+pub const MSG_VOLUME_STATS_REQUEST: u16 = 62;
+pub const MSG_RESIZE_VOLUME_REQUEST: u16 = 63;
+pub const MSG_SET_POLICY_REQUEST: u16 = 64;
+pub const MSG_GET_DIAGNOSTIC_DATA_REQUEST: u16 = 65;
+pub const MSG_GET_DIAGNOSTIC_DATA_RESPONSE: u16 = 66;
+
+// oci.proto (31)
+pub const MSG_SPEC: u16 = 67;
+pub const MSG_PROCESS: u16 = 68;
+pub const MSG_BOX: u16 = 69;
+pub const MSG_USER: u16 = 70;
+pub const MSG_LINUX_CAPABILITIES: u16 = 71;
+pub const MSG_POSIX_RLIMIT: u16 = 72;
+pub const MSG_MOUNT: u16 = 73;
+pub const MSG_ROOT: u16 = 74;
+pub const MSG_HOOKS: u16 = 75;
+pub const MSG_HOOK: u16 = 76;
+pub const MSG_LINUX: u16 = 77;
+pub const MSG_WINDOWS: u16 = 78;
+pub const MSG_SOLARIS: u16 = 79;
+pub const MSG_LINUX_ID_MAPPING: u16 = 80;
+pub const MSG_LINUX_NAMESPACE: u16 = 81;
+pub const MSG_LINUX_DEVICE: u16 = 82;
+pub const MSG_LINUX_RESOURCES: u16 = 83;
+pub const MSG_LINUX_MEMORY: u16 = 84;
+pub const MSG_LINUX_CPU: u16 = 85;
+pub const MSG_LINUX_WEIGHT_DEVICE: u16 = 86;
+pub const MSG_LINUX_THROTTLE_DEVICE: u16 = 87;
+pub const MSG_LINUX_BLOCK_IO: u16 = 88;
+pub const MSG_LINUX_PIDS: u16 = 89;
+pub const MSG_LINUX_DEVICE_CGROUP: u16 = 90;
+pub const MSG_LINUX_NETWORK: u16 = 91;
+pub const MSG_LINUX_HUGEPAGE_LIMIT: u16 = 92;
+pub const MSG_LINUX_INTERFACE_PRIORITY: u16 = 93;
+pub const MSG_LINUX_SECCOMP: u16 = 94;
+pub const MSG_LINUX_SECCOMP_ARG: u16 = 95;
+pub const MSG_LINUX_SYSCALL: u16 = 96;
+pub const MSG_LINUX_INTEL_RDT: u16 = 97;
+
+// types.proto (4)
+pub const MSG_TYPE_IP_ADDRESS: u16 = 98;
+pub const MSG_TYPE_INTERFACE: u16 = 99;
+pub const MSG_TYPE_ROUTE: u16 = 100;
+pub const MSG_TYPE_ARP_NEIGHBOR: u16 = 101;
+
+// health.proto (3)
+pub const MSG_CHECK_REQUEST: u16 = 102;
+pub const MSG_HEALTH_CHECK_RESPONSE: u16 = 103;
+pub const MSG_VERSION_CHECK_RESPONSE: u16 = 104;
+
+// csi.proto (3)
+pub const MSG_VOLUME_STATS_RESPONSE: u16 = 105;
+pub const MSG_VOLUME_USAGE: u16 = 106;
+pub const MSG_VOLUME_CONDITION: u16 = 107;
+
+// google.protobuf.Empty (1)
+pub const MSG_EMPTY: u16 = 108;
+
+/// The wire shape of one field, including whether it repeats and
+/// whether it embeds another message.
+#[derive(Clone, Copy, PartialEq)]
+pub enum FieldKind {
+    Varint,
+    Fixed32,
+    Fixed64,
+    Text,
+    Bytes,
+    Message(u16),
+    RepeatedVarint,
+    RepeatedText,
+    RepeatedBytes,
+    RepeatedMessage(u16),
+    MapStringString,
+    MapStringUint64,
+    MapStringMessage(u16),
+}
+
+/// The message name for an id.
+pub fn message_name(message: u16) -> Option<Vec<u8>> {
+    match message {
+        MSG_CREATE_CONTAINER_REQUEST => Some(bytes_of(b"CreateContainerRequest")),
+        MSG_START_CONTAINER_REQUEST => Some(bytes_of(b"StartContainerRequest")),
+        MSG_REMOVE_CONTAINER_REQUEST => Some(bytes_of(b"RemoveContainerRequest")),
+        MSG_EXEC_PROCESS_REQUEST => Some(bytes_of(b"ExecProcessRequest")),
+        MSG_SIGNAL_PROCESS_REQUEST => Some(bytes_of(b"SignalProcessRequest")),
+        MSG_WAIT_PROCESS_REQUEST => Some(bytes_of(b"WaitProcessRequest")),
+        MSG_WAIT_PROCESS_RESPONSE => Some(bytes_of(b"WaitProcessResponse")),
+        MSG_UPDATE_CONTAINER_REQUEST => Some(bytes_of(b"UpdateContainerRequest")),
+        MSG_STATS_CONTAINER_REQUEST => Some(bytes_of(b"StatsContainerRequest")),
+        MSG_PAUSE_CONTAINER_REQUEST => Some(bytes_of(b"PauseContainerRequest")),
+        MSG_RESUME_CONTAINER_REQUEST => Some(bytes_of(b"ResumeContainerRequest")),
+        MSG_CPU_USAGE => Some(bytes_of(b"CpuUsage")),
+        MSG_THROTTLING_DATA => Some(bytes_of(b"ThrottlingData")),
+        MSG_CPU_STATS => Some(bytes_of(b"CpuStats")),
+        MSG_PIDS_STATS => Some(bytes_of(b"PidsStats")),
+        MSG_MEMORY_DATA => Some(bytes_of(b"MemoryData")),
+        MSG_MEMORY_STATS => Some(bytes_of(b"MemoryStats")),
+        MSG_BLKIO_STATS_ENTRY => Some(bytes_of(b"BlkioStatsEntry")),
+        MSG_BLKIO_STATS => Some(bytes_of(b"BlkioStats")),
+        MSG_HUGETLB_STATS => Some(bytes_of(b"HugetlbStats")),
+        MSG_CGROUP_STATS => Some(bytes_of(b"CgroupStats")),
+        MSG_NETWORK_STATS => Some(bytes_of(b"NetworkStats")),
+        MSG_STATS_CONTAINER_RESPONSE => Some(bytes_of(b"StatsContainerResponse")),
+        MSG_WRITE_STREAM_REQUEST => Some(bytes_of(b"WriteStreamRequest")),
+        MSG_WRITE_STREAM_RESPONSE => Some(bytes_of(b"WriteStreamResponse")),
+        MSG_READ_STREAM_REQUEST => Some(bytes_of(b"ReadStreamRequest")),
+        MSG_READ_STREAM_RESPONSE => Some(bytes_of(b"ReadStreamResponse")),
+        MSG_CLOSE_STDIN_REQUEST => Some(bytes_of(b"CloseStdinRequest")),
+        MSG_TTY_WIN_RESIZE_REQUEST => Some(bytes_of(b"TtyWinResizeRequest")),
+        MSG_KERNEL_MODULE => Some(bytes_of(b"KernelModule")),
+        MSG_CREATE_SANDBOX_REQUEST => Some(bytes_of(b"CreateSandboxRequest")),
+        MSG_DESTROY_SANDBOX_REQUEST => Some(bytes_of(b"DestroySandboxRequest")),
+        MSG_INTERFACES => Some(bytes_of(b"Interfaces")),
+        MSG_ROUTES => Some(bytes_of(b"Routes")),
+        MSG_UPDATE_INTERFACE_REQUEST => Some(bytes_of(b"UpdateInterfaceRequest")),
+        MSG_UPDATE_ROUTES_REQUEST => Some(bytes_of(b"UpdateRoutesRequest")),
+        MSG_LIST_INTERFACES_REQUEST => Some(bytes_of(b"ListInterfacesRequest")),
+        MSG_LIST_ROUTES_REQUEST => Some(bytes_of(b"ListRoutesRequest")),
+        MSG_ARP_NEIGHBORS => Some(bytes_of(b"ARPNeighbors")),
+        MSG_ADD_ARP_NEIGHBORS_REQUEST => Some(bytes_of(b"AddARPNeighborsRequest")),
+        MSG_GET_IP_TABLES_REQUEST => Some(bytes_of(b"GetIPTablesRequest")),
+        MSG_GET_IP_TABLES_RESPONSE => Some(bytes_of(b"GetIPTablesResponse")),
+        MSG_SET_IP_TABLES_REQUEST => Some(bytes_of(b"SetIPTablesRequest")),
+        MSG_SET_IP_TABLES_RESPONSE => Some(bytes_of(b"SetIPTablesResponse")),
+        MSG_ONLINE_CPU_MEM_REQUEST => Some(bytes_of(b"OnlineCPUMemRequest")),
+        MSG_RESEED_RANDOM_DEV_REQUEST => Some(bytes_of(b"ReseedRandomDevRequest")),
+        MSG_AGENT_DETAILS => Some(bytes_of(b"AgentDetails")),
+        MSG_GUEST_DETAILS_REQUEST => Some(bytes_of(b"GuestDetailsRequest")),
+        MSG_GUEST_DETAILS_RESPONSE => Some(bytes_of(b"GuestDetailsResponse")),
+        MSG_SET_GUEST_DATE_TIME_REQUEST => Some(bytes_of(b"SetGuestDateTimeRequest")),
+        MSG_FS_GROUP => Some(bytes_of(b"FSGroup")),
+        MSG_SHARED_MOUNT => Some(bytes_of(b"SharedMount")),
+        MSG_STORAGE => Some(bytes_of(b"Storage")),
+        MSG_DEVICE => Some(bytes_of(b"Device")),
+        MSG_STRING_USER => Some(bytes_of(b"StringUser")),
+        MSG_COPY_FILE_REQUEST => Some(bytes_of(b"CopyFileRequest")),
+        MSG_GET_OOM_EVENT_REQUEST => Some(bytes_of(b"GetOOMEventRequest")),
+        MSG_OOM_EVENT => Some(bytes_of(b"OOMEvent")),
+        MSG_ADD_SWAP_REQUEST => Some(bytes_of(b"AddSwapRequest")),
+        MSG_ADD_SWAP_PATH_REQUEST => Some(bytes_of(b"AddSwapPathRequest")),
+        MSG_GET_METRICS_REQUEST => Some(bytes_of(b"GetMetricsRequest")),
+        MSG_METRICS => Some(bytes_of(b"Metrics")),
+        MSG_VOLUME_STATS_REQUEST => Some(bytes_of(b"VolumeStatsRequest")),
+        MSG_RESIZE_VOLUME_REQUEST => Some(bytes_of(b"ResizeVolumeRequest")),
+        MSG_SET_POLICY_REQUEST => Some(bytes_of(b"SetPolicyRequest")),
+        MSG_GET_DIAGNOSTIC_DATA_REQUEST => Some(bytes_of(b"GetDiagnosticDataRequest")),
+        MSG_GET_DIAGNOSTIC_DATA_RESPONSE => Some(bytes_of(b"GetDiagnosticDataResponse")),
+        MSG_SPEC => Some(bytes_of(b"Spec")),
+        MSG_PROCESS => Some(bytes_of(b"Process")),
+        MSG_BOX => Some(bytes_of(b"Box")),
+        MSG_USER => Some(bytes_of(b"User")),
+        MSG_LINUX_CAPABILITIES => Some(bytes_of(b"LinuxCapabilities")),
+        MSG_POSIX_RLIMIT => Some(bytes_of(b"POSIXRlimit")),
+        MSG_MOUNT => Some(bytes_of(b"Mount")),
+        MSG_ROOT => Some(bytes_of(b"Root")),
+        MSG_HOOKS => Some(bytes_of(b"Hooks")),
+        MSG_HOOK => Some(bytes_of(b"Hook")),
+        MSG_LINUX => Some(bytes_of(b"Linux")),
+        MSG_WINDOWS => Some(bytes_of(b"Windows")),
+        MSG_SOLARIS => Some(bytes_of(b"Solaris")),
+        MSG_LINUX_ID_MAPPING => Some(bytes_of(b"LinuxIDMapping")),
+        MSG_LINUX_NAMESPACE => Some(bytes_of(b"LinuxNamespace")),
+        MSG_LINUX_DEVICE => Some(bytes_of(b"LinuxDevice")),
+        MSG_LINUX_RESOURCES => Some(bytes_of(b"LinuxResources")),
+        MSG_LINUX_MEMORY => Some(bytes_of(b"LinuxMemory")),
+        MSG_LINUX_CPU => Some(bytes_of(b"LinuxCPU")),
+        MSG_LINUX_WEIGHT_DEVICE => Some(bytes_of(b"LinuxWeightDevice")),
+        MSG_LINUX_THROTTLE_DEVICE => Some(bytes_of(b"LinuxThrottleDevice")),
+        MSG_LINUX_BLOCK_IO => Some(bytes_of(b"LinuxBlockIO")),
+        MSG_LINUX_PIDS => Some(bytes_of(b"LinuxPids")),
+        MSG_LINUX_DEVICE_CGROUP => Some(bytes_of(b"LinuxDeviceCgroup")),
+        MSG_LINUX_NETWORK => Some(bytes_of(b"LinuxNetwork")),
+        MSG_LINUX_HUGEPAGE_LIMIT => Some(bytes_of(b"LinuxHugepageLimit")),
+        MSG_LINUX_INTERFACE_PRIORITY => Some(bytes_of(b"LinuxInterfacePriority")),
+        MSG_LINUX_SECCOMP => Some(bytes_of(b"LinuxSeccomp")),
+        MSG_LINUX_SECCOMP_ARG => Some(bytes_of(b"LinuxSeccompArg")),
+        MSG_LINUX_SYSCALL => Some(bytes_of(b"LinuxSyscall")),
+        MSG_LINUX_INTEL_RDT => Some(bytes_of(b"LinuxIntelRdt")),
+        MSG_TYPE_IP_ADDRESS => Some(bytes_of(b"IPAddress")),
+        MSG_TYPE_INTERFACE => Some(bytes_of(b"Interface")),
+        MSG_TYPE_ROUTE => Some(bytes_of(b"Route")),
+        MSG_TYPE_ARP_NEIGHBOR => Some(bytes_of(b"ARPNeighbor")),
+        MSG_CHECK_REQUEST => Some(bytes_of(b"CheckRequest")),
+        MSG_HEALTH_CHECK_RESPONSE => Some(bytes_of(b"HealthCheckResponse")),
+        MSG_VERSION_CHECK_RESPONSE => Some(bytes_of(b"VersionCheckResponse")),
+        MSG_VOLUME_STATS_RESPONSE => Some(bytes_of(b"VolumeStatsResponse")),
+        MSG_VOLUME_USAGE => Some(bytes_of(b"VolumeUsage")),
+        MSG_VOLUME_CONDITION => Some(bytes_of(b"VolumeCondition")),
+        MSG_EMPTY => Some(bytes_of(b"Empty")),
+        _ => None,
+    }
+}
+
+/// The message id with a name. `google.protobuf.Empty` is accepted as
+/// another name for `Empty`.
+pub fn message_by_name(name: &[u8]) -> Option<u16> {
+    if bytes_eq(name, b"google.protobuf.Empty") {
+        return Some(MSG_EMPTY);
+    }
+    for id in 0..MESSAGE_COUNT {
+        match message_name(id) {
+            Some(found) => {
+                if bytes_eq(&found, name) {
+                    return Some(id);
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+/// One field's kind in one message, or `None` when the message has no
+/// such field (or the id is unknown). This is the complete field
+/// table for every message shape.
+pub fn field_spec(message: u16, number: u32) -> Option<FieldKind> {
+    match message {
+        MSG_CREATE_CONTAINER_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Message(MSG_STRING_USER)),
+            4 => Some(FieldKind::RepeatedMessage(MSG_DEVICE)),
+            5 => Some(FieldKind::RepeatedMessage(MSG_STORAGE)),
+            6 => Some(FieldKind::Message(MSG_SPEC)),
+            7 => Some(FieldKind::Varint),
+            8 => Some(FieldKind::RepeatedMessage(MSG_SHARED_MOUNT)),
+            9 => Some(FieldKind::Varint),
+            10 => Some(FieldKind::Varint),
+            11 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_START_CONTAINER_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_REMOVE_CONTAINER_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_EXEC_PROCESS_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Message(MSG_STRING_USER)),
+            4 => Some(FieldKind::Message(MSG_PROCESS)),
+            5 => Some(FieldKind::Varint),
+            6 => Some(FieldKind::Varint),
+            7 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_SIGNAL_PROCESS_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_WAIT_PROCESS_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_WAIT_PROCESS_RESPONSE => match number {
+            1 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_UPDATE_CONTAINER_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Message(MSG_LINUX_RESOURCES)),
+            _ => None,
+        },
+        MSG_STATS_CONTAINER_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_PAUSE_CONTAINER_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_RESUME_CONTAINER_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_CPU_USAGE => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::RepeatedVarint),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_THROTTLING_DATA => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_CPU_STATS => match number {
+            1 => Some(FieldKind::Message(MSG_CPU_USAGE)),
+            2 => Some(FieldKind::Message(MSG_THROTTLING_DATA)),
+            _ => None,
+        },
+        MSG_PIDS_STATS => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_MEMORY_DATA => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_MEMORY_STATS => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Message(MSG_MEMORY_DATA)),
+            3 => Some(FieldKind::Message(MSG_MEMORY_DATA)),
+            4 => Some(FieldKind::Message(MSG_MEMORY_DATA)),
+            5 => Some(FieldKind::Varint),
+            6 => Some(FieldKind::MapStringUint64),
+            _ => None,
+        },
+        MSG_BLKIO_STATS_ENTRY => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Text),
+            4 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_BLKIO_STATS => match number {
+            1 => Some(FieldKind::RepeatedMessage(MSG_BLKIO_STATS_ENTRY)),
+            2 => Some(FieldKind::RepeatedMessage(MSG_BLKIO_STATS_ENTRY)),
+            3 => Some(FieldKind::RepeatedMessage(MSG_BLKIO_STATS_ENTRY)),
+            4 => Some(FieldKind::RepeatedMessage(MSG_BLKIO_STATS_ENTRY)),
+            5 => Some(FieldKind::RepeatedMessage(MSG_BLKIO_STATS_ENTRY)),
+            6 => Some(FieldKind::RepeatedMessage(MSG_BLKIO_STATS_ENTRY)),
+            7 => Some(FieldKind::RepeatedMessage(MSG_BLKIO_STATS_ENTRY)),
+            8 => Some(FieldKind::RepeatedMessage(MSG_BLKIO_STATS_ENTRY)),
+            _ => None,
+        },
+        MSG_HUGETLB_STATS => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_CGROUP_STATS => match number {
+            1 => Some(FieldKind::Message(MSG_CPU_STATS)),
+            2 => Some(FieldKind::Message(MSG_MEMORY_STATS)),
+            3 => Some(FieldKind::Message(MSG_PIDS_STATS)),
+            4 => Some(FieldKind::Message(MSG_BLKIO_STATS)),
+            5 => Some(FieldKind::MapStringMessage(MSG_HUGETLB_STATS)),
+            _ => None,
+        },
+        MSG_NETWORK_STATS => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            5 => Some(FieldKind::Varint),
+            6 => Some(FieldKind::Varint),
+            7 => Some(FieldKind::Varint),
+            8 => Some(FieldKind::Varint),
+            9 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_STATS_CONTAINER_RESPONSE => match number {
+            1 => Some(FieldKind::Message(MSG_CGROUP_STATS)),
+            2 => Some(FieldKind::RepeatedMessage(MSG_NETWORK_STATS)),
+            _ => None,
+        },
+        MSG_WRITE_STREAM_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Bytes),
+            _ => None,
+        },
+        MSG_WRITE_STREAM_RESPONSE => match number {
+            1 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_READ_STREAM_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_READ_STREAM_RESPONSE => match number {
+            1 => Some(FieldKind::Bytes),
+            _ => None,
+        },
+        MSG_CLOSE_STDIN_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_TTY_WIN_RESIZE_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_KERNEL_MODULE => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::RepeatedText),
+            _ => None,
+        },
+        MSG_CREATE_SANDBOX_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::RepeatedText),
+            3 => Some(FieldKind::RepeatedMessage(MSG_STORAGE)),
+            4 => Some(FieldKind::Varint),
+            5 => Some(FieldKind::Text),
+            6 => Some(FieldKind::Text),
+            7 => Some(FieldKind::RepeatedMessage(MSG_KERNEL_MODULE)),
+            _ => None,
+        },
+        MSG_DESTROY_SANDBOX_REQUEST => None,
+        MSG_INTERFACES => match number {
+            1 => Some(FieldKind::RepeatedMessage(MSG_TYPE_INTERFACE)),
+            _ => None,
+        },
+        MSG_ROUTES => match number {
+            1 => Some(FieldKind::RepeatedMessage(MSG_TYPE_ROUTE)),
+            _ => None,
+        },
+        MSG_UPDATE_INTERFACE_REQUEST => match number {
+            1 => Some(FieldKind::Message(MSG_TYPE_INTERFACE)),
+            _ => None,
+        },
+        MSG_UPDATE_ROUTES_REQUEST => match number {
+            1 => Some(FieldKind::Message(MSG_ROUTES)),
+            _ => None,
+        },
+        MSG_LIST_INTERFACES_REQUEST => None,
+        MSG_LIST_ROUTES_REQUEST => None,
+        MSG_ARP_NEIGHBORS => match number {
+            1 => Some(FieldKind::RepeatedMessage(MSG_TYPE_ARP_NEIGHBOR)),
+            _ => None,
+        },
+        MSG_ADD_ARP_NEIGHBORS_REQUEST => match number {
+            1 => Some(FieldKind::Message(MSG_ARP_NEIGHBORS)),
+            _ => None,
+        },
+        MSG_GET_IP_TABLES_REQUEST => match number {
+            1 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_GET_IP_TABLES_RESPONSE => match number {
+            1 => Some(FieldKind::Bytes),
+            _ => None,
+        },
+        MSG_SET_IP_TABLES_REQUEST => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Bytes),
+            _ => None,
+        },
+        MSG_SET_IP_TABLES_RESPONSE => match number {
+            1 => Some(FieldKind::Bytes),
+            _ => None,
+        },
+        MSG_ONLINE_CPU_MEM_REQUEST => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_RESEED_RANDOM_DEV_REQUEST => match number {
+            2 => Some(FieldKind::Bytes),
+            _ => None,
+        },
+        MSG_AGENT_DETAILS => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::RepeatedText),
+            4 => Some(FieldKind::RepeatedText),
+            5 => Some(FieldKind::Varint),
+            6 => Some(FieldKind::RepeatedText),
+            _ => None,
+        },
+        MSG_GUEST_DETAILS_REQUEST => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_GUEST_DETAILS_RESPONSE => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Message(MSG_AGENT_DETAILS)),
+            3 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_SET_GUEST_DATE_TIME_REQUEST => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_FS_GROUP => match number {
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_SHARED_MOUNT => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Text),
+            4 => Some(FieldKind::Text),
+            5 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_STORAGE => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::RepeatedText),
+            3 => Some(FieldKind::Text),
+            4 => Some(FieldKind::Text),
+            5 => Some(FieldKind::RepeatedText),
+            6 => Some(FieldKind::Text),
+            7 => Some(FieldKind::Message(MSG_FS_GROUP)),
+            8 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_DEVICE => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Text),
+            4 => Some(FieldKind::Text),
+            5 => Some(FieldKind::RepeatedText),
+            _ => None,
+        },
+        MSG_STRING_USER => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::RepeatedText),
+            _ => None,
+        },
+        MSG_COPY_FILE_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            5 => Some(FieldKind::Varint),
+            6 => Some(FieldKind::Varint),
+            7 => Some(FieldKind::Varint),
+            8 => Some(FieldKind::Bytes),
+            _ => None,
+        },
+        MSG_GET_OOM_EVENT_REQUEST => None,
+        MSG_OOM_EVENT => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_ADD_SWAP_REQUEST => match number {
+            1 => Some(FieldKind::RepeatedVarint),
+            _ => None,
+        },
+        MSG_ADD_SWAP_PATH_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_GET_METRICS_REQUEST => None,
+        MSG_METRICS => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_VOLUME_STATS_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_RESIZE_VOLUME_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_SET_POLICY_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_GET_DIAGNOSTIC_DATA_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_GET_DIAGNOSTIC_DATA_RESPONSE => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_SPEC => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Message(MSG_PROCESS)),
+            3 => Some(FieldKind::Message(MSG_ROOT)),
+            4 => Some(FieldKind::Text),
+            5 => Some(FieldKind::RepeatedMessage(MSG_MOUNT)),
+            6 => Some(FieldKind::Message(MSG_HOOKS)),
+            7 => Some(FieldKind::MapStringString),
+            8 => Some(FieldKind::Message(MSG_LINUX)),
+            9 => Some(FieldKind::Message(MSG_SOLARIS)),
+            10 => Some(FieldKind::Message(MSG_WINDOWS)),
+            _ => None,
+        },
+        MSG_PROCESS => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Message(MSG_BOX)),
+            3 => Some(FieldKind::Message(MSG_USER)),
+            4 => Some(FieldKind::RepeatedText),
+            5 => Some(FieldKind::RepeatedText),
+            6 => Some(FieldKind::Text),
+            7 => Some(FieldKind::Message(MSG_LINUX_CAPABILITIES)),
+            8 => Some(FieldKind::RepeatedMessage(MSG_POSIX_RLIMIT)),
+            9 => Some(FieldKind::Varint),
+            10 => Some(FieldKind::Text),
+            11 => Some(FieldKind::Varint),
+            12 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_BOX => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_USER => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::RepeatedVarint),
+            4 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_LINUX_CAPABILITIES => match number {
+            1 => Some(FieldKind::RepeatedText),
+            2 => Some(FieldKind::RepeatedText),
+            3 => Some(FieldKind::RepeatedText),
+            4 => Some(FieldKind::RepeatedText),
+            5 => Some(FieldKind::RepeatedText),
+            _ => None,
+        },
+        MSG_POSIX_RLIMIT => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_MOUNT => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Text),
+            4 => Some(FieldKind::RepeatedText),
+            _ => None,
+        },
+        MSG_ROOT => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_HOOKS => match number {
+            1 => Some(FieldKind::RepeatedMessage(MSG_HOOK)),
+            2 => Some(FieldKind::RepeatedMessage(MSG_HOOK)),
+            3 => Some(FieldKind::RepeatedMessage(MSG_HOOK)),
+            4 => Some(FieldKind::RepeatedMessage(MSG_HOOK)),
+            5 => Some(FieldKind::RepeatedMessage(MSG_HOOK)),
+            6 => Some(FieldKind::RepeatedMessage(MSG_HOOK)),
+            _ => None,
+        },
+        MSG_HOOK => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::RepeatedText),
+            3 => Some(FieldKind::RepeatedText),
+            4 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_LINUX => match number {
+            1 => Some(FieldKind::RepeatedMessage(MSG_LINUX_ID_MAPPING)),
+            2 => Some(FieldKind::RepeatedMessage(MSG_LINUX_ID_MAPPING)),
+            3 => Some(FieldKind::MapStringString),
+            4 => Some(FieldKind::Message(MSG_LINUX_RESOURCES)),
+            5 => Some(FieldKind::Text),
+            6 => Some(FieldKind::RepeatedMessage(MSG_LINUX_NAMESPACE)),
+            7 => Some(FieldKind::RepeatedMessage(MSG_LINUX_DEVICE)),
+            8 => Some(FieldKind::Message(MSG_LINUX_SECCOMP)),
+            9 => Some(FieldKind::Text),
+            10 => Some(FieldKind::RepeatedText),
+            11 => Some(FieldKind::RepeatedText),
+            12 => Some(FieldKind::Text),
+            13 => Some(FieldKind::Message(MSG_LINUX_INTEL_RDT)),
+            _ => None,
+        },
+        MSG_WINDOWS => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_SOLARIS => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_LINUX_ID_MAPPING => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_LINUX_NAMESPACE => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_LINUX_DEVICE => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            5 => Some(FieldKind::Varint),
+            6 => Some(FieldKind::Varint),
+            7 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_LINUX_RESOURCES => match number {
+            1 => Some(FieldKind::RepeatedMessage(MSG_LINUX_DEVICE_CGROUP)),
+            2 => Some(FieldKind::Message(MSG_LINUX_MEMORY)),
+            3 => Some(FieldKind::Message(MSG_LINUX_CPU)),
+            4 => Some(FieldKind::Message(MSG_LINUX_PIDS)),
+            5 => Some(FieldKind::Message(MSG_LINUX_BLOCK_IO)),
+            6 => Some(FieldKind::RepeatedMessage(MSG_LINUX_HUGEPAGE_LIMIT)),
+            7 => Some(FieldKind::Message(MSG_LINUX_NETWORK)),
+            _ => None,
+        },
+        MSG_LINUX_MEMORY => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            5 => Some(FieldKind::Varint),
+            6 => Some(FieldKind::Varint),
+            7 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_LINUX_CPU => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            5 => Some(FieldKind::Varint),
+            6 => Some(FieldKind::Text),
+            7 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_LINUX_WEIGHT_DEVICE => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_LINUX_THROTTLE_DEVICE => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_LINUX_BLOCK_IO => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::RepeatedMessage(MSG_LINUX_WEIGHT_DEVICE)),
+            4 => Some(FieldKind::RepeatedMessage(MSG_LINUX_THROTTLE_DEVICE)),
+            5 => Some(FieldKind::RepeatedMessage(MSG_LINUX_THROTTLE_DEVICE)),
+            6 => Some(FieldKind::RepeatedMessage(MSG_LINUX_THROTTLE_DEVICE)),
+            7 => Some(FieldKind::RepeatedMessage(MSG_LINUX_THROTTLE_DEVICE)),
+            _ => None,
+        },
+        MSG_LINUX_PIDS => match number {
+            1 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_LINUX_DEVICE_CGROUP => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            5 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_LINUX_NETWORK => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::RepeatedMessage(MSG_LINUX_INTERFACE_PRIORITY)),
+            _ => None,
+        },
+        MSG_LINUX_HUGEPAGE_LIMIT => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_LINUX_INTERFACE_PRIORITY => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_LINUX_SECCOMP => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::RepeatedText),
+            3 => Some(FieldKind::RepeatedText),
+            4 => Some(FieldKind::RepeatedMessage(MSG_LINUX_SYSCALL)),
+            _ => None,
+        },
+        MSG_LINUX_SECCOMP_ARG => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_LINUX_SYSCALL => match number {
+            1 => Some(FieldKind::RepeatedText),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::RepeatedMessage(MSG_LINUX_SECCOMP_ARG)),
+            _ => None,
+        },
+        MSG_LINUX_INTEL_RDT => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_TYPE_IP_ADDRESS => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_TYPE_INTERFACE => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::RepeatedMessage(MSG_TYPE_IP_ADDRESS)),
+            4 => Some(FieldKind::Varint),
+            5 => Some(FieldKind::Text),
+            6 => Some(FieldKind::Text),
+            7 => Some(FieldKind::Text),
+            8 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_TYPE_ROUTE => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Text),
+            4 => Some(FieldKind::Text),
+            5 => Some(FieldKind::Varint),
+            6 => Some(FieldKind::Varint),
+            7 => Some(FieldKind::Varint),
+            8 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_TYPE_ARP_NEIGHBOR => match number {
+            1 => Some(FieldKind::Message(MSG_TYPE_IP_ADDRESS)),
+            2 => Some(FieldKind::Text),
+            3 => Some(FieldKind::Text),
+            4 => Some(FieldKind::Varint),
+            5 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_CHECK_REQUEST => match number {
+            1 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_HEALTH_CHECK_RESPONSE => match number {
+            1 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_VERSION_CHECK_RESPONSE => match number {
+            1 => Some(FieldKind::Text),
+            2 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_VOLUME_STATS_RESPONSE => match number {
+            1 => Some(FieldKind::RepeatedMessage(MSG_VOLUME_USAGE)),
+            2 => Some(FieldKind::Message(MSG_VOLUME_CONDITION)),
+            _ => None,
+        },
+        MSG_VOLUME_USAGE => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Varint),
+            3 => Some(FieldKind::Varint),
+            4 => Some(FieldKind::Varint),
+            _ => None,
+        },
+        MSG_VOLUME_CONDITION => match number {
+            1 => Some(FieldKind::Varint),
+            2 => Some(FieldKind::Text),
+            _ => None,
+        },
+        MSG_EMPTY => None,
+        _ => None,
+    }
+}
+
+/// How many fields one message's table names.
+pub fn field_count(message: u16) -> u16 {
+    let mut count: u16 = 0;
+    for number in 1..64u32 {
+        if field_spec(message, number).is_some() {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Whether a decoded field's wire shape matches a field kind. Packed
+/// repeated varints are accepted in both their packed (wire 2) and
+/// unpacked (wire 0) form.
+pub fn field_matches(kind: FieldKind, field: &Field) -> bool {
+    match kind {
+        FieldKind::Varint => match field {
+            Field::Varint(_) => true,
+            _ => false,
+        },
+        FieldKind::Fixed32 => match field {
+            Field::Fixed32(_) => true,
+            _ => false,
+        },
+        FieldKind::Fixed64 => match field {
+            Field::Fixed64(_) => true,
+            _ => false,
+        },
+        FieldKind::RepeatedVarint => match field {
+            Field::Varint(_) => true,
+            Field::Bytes(_) => true,
+            _ => false,
+        },
+        _ => match field {
+            Field::Bytes(_) => true,
+            _ => false,
+        },
+    }
+}
+
+/// A varint's bytes in a packed repeated field, or `None` for a
+/// truncated or overlong varint.
+fn read_packed_varint(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
+    if at >= bytes.len() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut count: u32 = 0;
+    let mut index = at;
+    for _ in 0..10u32 {
+        let byte = match bytes.get(index) {
+            Some(found) => *found,
+            None => return None,
+        };
+        index += 1;
+        match varint_step(value, count, byte) {
+            Some((next, true)) => return Some((next, index)),
+            Some((next, false)) => {
+                value = next;
+                count += 1;
+            }
+            None => return None,
+        }
+    }
+    None
+}
+
+/// Decodes a packed repeated varint payload.
+pub fn decode_packed_varints(bytes: &[u8]) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    let mut at: usize = 0;
+    for _ in 0..bytes.len() {
+        if at >= bytes.len() {
+            return Some(out);
+        }
+        let (value, next) = match read_packed_varint(bytes, at) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        out.push(value);
+        at = next;
+    }
+    if at == bytes.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Decodes one message against its field table: the fields, or `None`
+/// when the bytes are not a well-formed message or a known field has
+/// the wrong wire shape (or a packed repeated varint is malformed).
+/// Unknown fields are kept, as protobuf readers do.
+pub fn decode_schema(message: u16, bytes: &[u8]) -> Option<Vec<WireField>> {
+    if message >= MESSAGE_COUNT {
+        return None;
+    }
+    let fields = match parse_fields(bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    for item in fields.as_slice() {
+        match field_spec(message, item.number) {
+            Some(kind) => {
+                if !field_matches(kind, &item.field) {
+                    return None;
+                }
+                if let Field::Bytes(data) = &item.field {
+                    if matches!(kind, FieldKind::RepeatedVarint) {
+                        if decode_packed_varints(data).is_none() {
+                            return None;
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    Some(fields)
+}
+
+// ---------------------------------------------------------------------
+// Typed field extraction and emission helpers.
+
+/// The text/bytes value of a field, or empty when absent.
+pub fn text_field(fields: &[WireField], number: u32) -> Vec<u8> {
+    match field_bytes(fields, number) {
+        Some(value) => value,
+        None => Vec::new(),
+    }
+}
+
+/// The raw varint value of a field, or zero when absent.
+pub fn varint_field(fields: &[WireField], number: u32) -> u64 {
+    match field_varint(fields, number) {
+        Some(value) => value,
+        None => 0,
+    }
+}
+
+/// The boolean value of a field, or false when absent.
+pub fn bool_field(fields: &[WireField], number: u32) -> bool {
+    varint_field(fields, number) != 0
+}
+
+/// The uint32 value of a field.
+pub fn u32_field(fields: &[WireField], number: u32) -> u32 {
+    varint_field(fields, number) as u32
+}
+
+/// The int32 value of a field.
+pub fn int32_field(fields: &[WireField], number: u32) -> i32 {
+    varint_field(fields, number) as i32
+}
+
+/// The int64 value of a field.
+pub fn int64_field(fields: &[WireField], number: u32) -> i64 {
+    varint_field(fields, number) as i64
+}
+
+/// All length-delimited values of a repeated field, in wire order.
+pub fn repeated_bytes(fields: &[WireField], number: u32) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for item in fields {
+        if item.number == number {
+            if let Field::Bytes(bytes) = &item.field {
+                out.push(bytes.clone());
+            }
+        }
+    }
+    out
+}
+
+/// All packed and unpacked varint values of a repeated field, in wire
+/// order. `None` when a packed payload is malformed.
+pub fn repeated_varints(fields: &[WireField], number: u32) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    for item in fields {
+        if item.number == number {
+            match &item.field {
+                Field::Varint(value) => out.push(*value),
+                Field::Bytes(bytes) => match decode_packed_varints(bytes) {
+                    Some(values) => {
+                        for i in 0..values.len() {
+                            out.push(values[i]);
+                        }
+                    }
+                    None => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+    Some(out)
+}
+
+/// All uint32 values of a repeated varint field.
+pub fn repeated_u32_field(fields: &[WireField], number: u32) -> Option<Vec<u32>> {
+    let values = match repeated_varints(fields, number) {
+        Some(values) => values,
+        None => return None,
+    };
+    let mut out = Vec::new();
+    for i in 0..values.len() {
+        out.push(values[i] as u32);
+    }
+    Some(out)
+}
+
+/// One `map<string, string>` entry.
+#[derive(Clone, Drop)]
+pub struct StringPair {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// One `map<string, uint64>` entry.
+#[derive(Clone, Drop)]
+pub struct Uint64Pair {
+    pub key: Vec<u8>,
+    pub value: u64,
+}
+
+/// All `map<string, string>` entries of a field.
+pub fn decode_string_pairs(fields: &[WireField], number: u32) -> Option<Vec<StringPair>> {
+    let mut out = Vec::new();
+    let entries = repeated_bytes(fields, number);
+    for entry in entries.as_slice() {
+        let entry_fields = match parse_fields(entry.as_slice()) {
+            Some(fields) => fields,
+            None => return None,
+        };
+        out.push(StringPair {
+            key: text_field(&entry_fields, 1),
+            value: text_field(&entry_fields, 2),
+        });
+    }
+    Some(out)
+}
+
+/// Encodes `map<string, string>` entries.
+pub fn encode_string_pairs(out: Vec<u8>, number: u32, pairs: &[StringPair]) -> Vec<u8> {
+    let mut out = out;
+    for pair in pairs {
+        let mut entry = Vec::new();
+        entry = put_field_string(entry, 1, pair.key.as_slice());
+        entry = put_field_string(entry, 2, pair.value.as_slice());
+        out = put_bytes_field(out, number, &entry);
+    }
+    out
+}
+
+/// All `map<string, uint64>` entries of a field.
+pub fn decode_uint64_pairs(fields: &[WireField], number: u32) -> Option<Vec<Uint64Pair>> {
+    let mut out = Vec::new();
+    let entries = repeated_bytes(fields, number);
+    for entry in entries.as_slice() {
+        let entry_fields = match parse_fields(entry.as_slice()) {
+            Some(fields) => fields,
+            None => return None,
+        };
+        out.push(Uint64Pair {
+            key: text_field(&entry_fields, 1),
+            value: varint_field(&entry_fields, 2),
+        });
+    }
+    Some(out)
+}
+
+/// Encodes `map<string, uint64>` entries.
+pub fn encode_uint64_pairs(out: Vec<u8>, number: u32, pairs: &[Uint64Pair]) -> Vec<u8> {
+    let mut out = out;
+    for pair in pairs {
+        let mut entry = Vec::new();
+        entry = put_field_string(entry, 1, pair.key.as_slice());
+        entry = put_field_uint(entry, 2, pair.value);
+        out = put_bytes_field(out, number, &entry);
+    }
+    out
+}
+
+/// Appends a scalar varint field when nonzero.
+pub fn put_field_uint(out: Vec<u8>, number: u32, value: u64) -> Vec<u8> {
+    if value != 0 {
+        put_varint_field(out, number, value)
+    } else {
+        out
+    }
+}
+
+/// Appends a uint32 varint field when nonzero.
+pub fn put_field_u32(out: Vec<u8>, number: u32, value: u32) -> Vec<u8> {
+    if value != 0 {
+        put_varint_field(out, number, value as u64)
+    } else {
+        out
+    }
+}
+
+/// Appends an int32 varint field when nonzero.
+pub fn put_field_i32(out: Vec<u8>, number: u32, value: i32) -> Vec<u8> {
+    if value != 0 {
+        put_varint_field(out, number, value as u64)
+    } else {
+        out
+    }
+}
+
+/// Appends an int64 varint field when nonzero.
+pub fn put_field_i64(out: Vec<u8>, number: u32, value: i64) -> Vec<u8> {
+    if value != 0 {
+        put_varint_field(out, number, value as u64)
+    } else {
+        out
+    }
+}
+
+/// Appends a bool varint field when true.
+pub fn put_field_bool(out: Vec<u8>, number: u32, value: bool) -> Vec<u8> {
+    if value {
+        put_varint_field(out, number, 1)
+    } else {
+        out
+    }
+}
+
+/// Appends a string field when nonempty.
+pub fn put_field_string(out: Vec<u8>, number: u32, value: &[u8]) -> Vec<u8> {
+    if !value.is_empty() {
+        put_bytes_field(out, number, value)
+    } else {
+        out
+    }
+}
+
+/// Appends a bytes field when nonempty.
+pub fn put_field_bytes(out: Vec<u8>, number: u32, value: &[u8]) -> Vec<u8> {
+    if !value.is_empty() {
+        put_bytes_field(out, number, value)
+    } else {
+        out
+    }
+}
+
+/// Appends repeated string fields in order.
+pub fn put_repeated_strings(out: Vec<u8>, number: u32, values: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = out;
+    for value in values {
+        out = put_bytes_field(out, number, value.as_slice());
+    }
+    out
+}
+
+/// Appends repeated numeric varint fields, packed (the proto3 form).
+pub fn put_repeated_varints(out: Vec<u8>, number: u32, values: &[u64]) -> Vec<u8> {
+    if values.is_empty() {
+        return out;
+    }
+    let mut packed = Vec::new();
+    for &value in values {
+        packed = put_varint(packed, value);
+    }
+    put_bytes_field(out, number, &packed)
+}
+
+/// Appends repeated uint32 values, packed.
+pub fn put_repeated_u32(out: Vec<u8>, number: u32, values: &[u32]) -> Vec<u8> {
+    if values.is_empty() {
+        return out;
+    }
+    let mut packed = Vec::new();
+    for &value in values {
+        packed = put_varint(packed, value as u64);
+    }
+    put_bytes_field(out, number, &packed)
+}
+
+// ---------------------------------------------------------------------
+// Enums: 4 in all (types.IPFamily, types.FSGroupChangePolicy,
+// HealthCheckResponse.ServingStatus, VolumeUsage.Unit).
+
+pub const ENUM_IP_FAMILY: u16 = 0;
+pub const ENUM_FS_GROUP_CHANGE_POLICY: u16 = 1;
+pub const ENUM_SERVING_STATUS: u16 = 2;
+pub const ENUM_VOLUME_UNIT: u16 = 3;
+
+pub const IP_FAMILY_V4: u32 = 0;
+pub const IP_FAMILY_V6: u32 = 1;
+pub const FS_GROUP_ALWAYS: u32 = 0;
+pub const FS_GROUP_ON_ROOT_MISMATCH: u32 = 1;
+pub const SERVING_UNKNOWN: u32 = 0;
+pub const SERVING_SERVING: u32 = 1;
+pub const SERVING_NOT_SERVING: u32 = 2;
+pub const UNIT_UNKNOWN: u32 = 0;
+pub const UNIT_BYTES: u32 = 1;
+pub const UNIT_INODES: u32 = 2;
+
+/// The enum's proto name.
+pub fn enum_name(id: u16) -> Option<Vec<u8>> {
+    match id {
+        ENUM_IP_FAMILY => Some(bytes_of(b"IPFamily")),
+        ENUM_FS_GROUP_CHANGE_POLICY => Some(bytes_of(b"FSGroupChangePolicy")),
+        ENUM_SERVING_STATUS => Some(bytes_of(b"ServingStatus")),
+        ENUM_VOLUME_UNIT => Some(bytes_of(b"Unit")),
+        _ => None,
+    }
+}
+
+/// How many named values an enum has.
+pub fn enum_value_count(id: u16) -> Option<u16> {
+    match id {
+        ENUM_IP_FAMILY => Some(2),
+        ENUM_FS_GROUP_CHANGE_POLICY => Some(2),
+        ENUM_SERVING_STATUS => Some(3),
+        ENUM_VOLUME_UNIT => Some(3),
+        _ => None,
+    }
+}
+
+/// The name of one enum value.
+pub fn enum_value_name(id: u16, value: u32) -> Option<Vec<u8>> {
+    match id {
+        ENUM_IP_FAMILY => match value {
+            IP_FAMILY_V4 => Some(bytes_of(b"v4")),
+            IP_FAMILY_V6 => Some(bytes_of(b"v6")),
+            _ => None,
+        },
+        ENUM_FS_GROUP_CHANGE_POLICY => match value {
+            FS_GROUP_ALWAYS => Some(bytes_of(b"Always")),
+            FS_GROUP_ON_ROOT_MISMATCH => Some(bytes_of(b"OnRootMismatch")),
+            _ => None,
+        },
+        ENUM_SERVING_STATUS => match value {
+            SERVING_UNKNOWN => Some(bytes_of(b"UNKNOWN")),
+            SERVING_SERVING => Some(bytes_of(b"SERVING")),
+            SERVING_NOT_SERVING => Some(bytes_of(b"NOT_SERVING")),
+            _ => None,
+        },
+        ENUM_VOLUME_UNIT => match value {
+            UNIT_UNKNOWN => Some(bytes_of(b"UNKNOWN")),
+            UNIT_BYTES => Some(bytes_of(b"BYTES")),
+            UNIT_INODES => Some(bytes_of(b"INODES")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The value an enum names, or `None` for an unknown name.
+pub fn enum_value_by_name(id: u16, name: &[u8]) -> Option<u32> {
+    let count = match enum_value_count(id) {
+        Some(count) => count,
+        None => return None,
+    };
+    for value in 0..count {
+        match enum_value_name(id, value as u32) {
+            Some(found) => {
+                if bytes_eq(&found, name) {
+                    return Some(value as u32);
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------
+// Tests.
+
+#[test]
+fn headers_round_trip_and_refuse()
+    panics_only_if { ⊤ }
+{
+    let bytes = header_bytes(300, 7, TYPE_REQUEST, 0);
+    assert!(bytes.len() == HEADER_LEN);
+    let header = parse_header(&bytes).unwrap();
+    assert!(header.length == 300 && header.stream_id == 7 && header.kind == TYPE_REQUEST);
+    assert!(parse_header(&bytes[0..9]).is_none());
+    let oversize = header_bytes(MAX_MESSAGE + 1, 1, TYPE_REQUEST, 0);
+    assert!(parse_header(&oversize).is_none());
+    let at_max = header_bytes(MAX_MESSAGE, 1, TYPE_REQUEST, 0);
+    assert!(parse_header(&at_max).is_some());
+}
+
+#[test]
+fn wire_round_trip_and_refusals()
+    panics_only_if { ⊤ }
+{
+    let mut msg = Vec::new();
+    msg = put_bytes_field(msg, 1, b"container-1");
+    msg = put_bytes_field(msg, 2, b"/bundle");
+    msg = put_varint_field(msg, 4, 1);
+    msg = put_varint_field(msg, 9, 18446744073709551615);
+    let fields = parse_fields(&msg).unwrap();
+    assert!(bytes_eq(&field_bytes(&fields, 1).unwrap(), b"container-1"));
+    assert!(field_varint(&fields, 4) == Some(1));
+    assert!(field_varint(&fields, 9) == Some(18446744073709551615));
+    assert!(field_bytes(&fields, 3).is_none());
+    // Truncations, bad wire types, overlong varints and absurd lengths refuse.
+    assert!(parse_fields(msg.get(0..3).unwrap()).is_none());
+    assert!(parse_fields(&[0]).is_none());
+    assert!(parse_fields(&[3]).is_none());
+    assert!(parse_fields(&[8, 128]).is_none());
+    assert!(parse_fields(&[10, 5, 97]).is_none());
+    assert!(parse_fields(&[8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1]).is_none());
+    assert!(parse_fields(&[8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2]).is_none());
+    assert!(parse_fields(&[130, 128, 128, 128, 128, 16, 0]).is_none());
+    // A length claim above MAX_MESSAGE is refused before any allocation.
+    assert!(parse_fields(&[10, 255, 255, 255, 255, 15]).is_none());
+    // Group wire types (3, 4, 6, 7) are refused.
+    assert!(parse_fields(&[11]).is_none());
+    assert!(parse_fields(&[12]).is_none());
+    assert!(parse_fields(&[14]).is_none());
+    assert!(parse_fields(&[15]).is_none());
+}
+
+#[test]
+fn envelope_round_trip()
+    panics_only_if { ⊤ }
+{
+    let mut payload = Vec::new();
+    payload = put_bytes_field(payload, 1, b"sandbox-1");
+    let bytes = encode_request(SERVICE_AGENT, b"CreateContainer", &payload);
+    let request = decode_request(&bytes).unwrap();
+    assert!(bytes_eq(&request.service, SERVICE_AGENT));
+    assert!(bytes_eq(&request.method, b"CreateContainer"));
+    assert!(bytes_eq(&request.payload, &payload));
+    let refused = encode_response(CODE_NOT_FOUND, b"process not found", &[]);
+    let fields = parse_fields(&refused).unwrap();
+    assert!(field_present(&fields, 1));
+    assert!(decode_request(&[8]).is_none());
+}
+
+#[test]
+fn method_table_is_complete_and_exact()
+    panics_only_if { ⊤ }
+{
+    assert!(AGENT_METHOD_COUNT == 42);
+    assert!(HEALTH_METHOD_COUNT == 2);
+    // The 37 frozen AgentService positions, in agent.proto order.
+    let expected: [u16; 37] = [
+        0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 28,
+        29, 30, 31, 32, 34, 35, 36, 37, 38, 39, 40, 41,
+    ];
+    for i in 0..expected.len() {
+        let number = expected[i];
+        let method = method_from_number(Service::Agent, number).unwrap();
+        assert!(method_number(method) == number);
+        assert!(matches!(method_service(method), Service::Agent));
+        let name = method_name(method);
+        let found = method_from_name(Service::Agent, &name).unwrap();
+        assert!(method_number(found) == number);
+        let found_any = method_by_name(&name).unwrap();
+        assert!(method_number(found_any) == number);
+        assert!(method_request_message(method) < MESSAGE_COUNT);
+        assert!(method_response_message(method) < MESSAGE_COUNT);
+    }
+    // The five non-frozen positions and out-of-range numbers refuse.
+    let missing: [u16; 8] = [7, 11, 26, 27, 33, 42, 99, 65535];
+    for i in 0..missing.len() {
+        assert!(method_from_number(Service::Agent, missing[i]).is_none());
+    }
+    // Health's two methods are 0 and 1 in its own service.
+    let check = method_from_number(Service::Health, 0).unwrap();
+    assert!(matches!(check, Method::Check));
+    assert!(method_number(check) == 0);
+    assert!(bytes_eq(&method_name(check), b"Check"));
+    assert!(!is_gated(check));
+    let version = method_from_number(Service::Health, 1).unwrap();
+    assert!(matches!(version, Method::Version));
+    assert!(method_number(version) == 1);
+    assert!(!is_gated(version));
+    assert!(method_from_number(Service::Health, 2).is_none());
+    // Every Agent method is gated.
+    for i in 0..expected.len() {
+        let method = method_from_number(Service::Agent, expected[i]).unwrap();
+        assert!(is_gated(method));
+    }
+    assert!(expected.len() == 37);
+}
+
+#[test]
+fn unknown_methods_and_names_refuse()
+    panics_only_if { ⊤ }
+{
+    assert!(method_from_name(Service::Agent, b"").is_none());
+    assert!(method_from_name(Service::Agent, b"StartSandbox").is_none());
+    assert!(method_from_name(Service::Agent, b"Check").is_none());
+    assert!(method_from_name(Service::Health, b"CreateContainer").is_none());
+    assert!(method_from_name(Service::Health, b"check").is_none());
+    assert!(method_by_name(b"UpdateEphemeralMounts").is_none());
+    assert!(method_by_name(b"MemHotplugByProbe").is_none());
+    assert!(method_by_name(b"nope").is_none());
+    assert!(method_from_number(Service::Agent, 7).is_none());
+    assert!(method_from_number(Service::Health, 2).is_none());
+}
+
+#[test]
+fn message_table_is_complete()
+    panics_only_if { ⊤ }
+{
+    assert!(MESSAGE_COUNT == 109);
+    assert!(FROZEN_MESSAGE_COUNT == 108);
+    let mut named: u16 = 0;
+    for id in 0..MESSAGE_COUNT {
+        let name = match message_name(id) {
+            Some(name) => name,
+            None => panic!(),
+        };
+        assert!(!name.is_empty());
+        assert!(message_by_name(&name) == Some(id));
+        // Every id has a field table lookup that never traps, even
+        // for a number it does not name.
+        let _ = field_spec(id, 0);
+        let _ = field_spec(id, 1);
+        let _ = field_spec(id, 65535);
+        let _ = field_count(id);
+        named += 1;
+    }
+    assert!(named == MESSAGE_COUNT);
+    assert!(message_name(MESSAGE_COUNT).is_none());
+    assert!(decode_schema(MESSAGE_COUNT, &[]).is_none());
+    assert!(field_spec(MESSAGE_COUNT, 1).is_none());
+    assert!(message_by_name(b"google.protobuf.Empty") == Some(MSG_EMPTY));
+    assert!(message_by_name(b"Empty") == Some(MSG_EMPTY));
+    assert!(message_by_name(b"NoSuchMessage").is_none());
+    // Spot checks across all five proto files.
+    assert!(field_spec(MSG_CREATE_CONTAINER_REQUEST, 6) == Some(FieldKind::Message(MSG_SPEC)));
+    assert!(field_spec(MSG_CREATE_CONTAINER_REQUEST, 4) == Some(FieldKind::RepeatedMessage(MSG_DEVICE)));
+    assert!(field_spec(MSG_LINUX, 13) == Some(FieldKind::Message(MSG_LINUX_INTEL_RDT)));
+    assert!(field_spec(MSG_TYPE_INTERFACE, 3) == Some(FieldKind::RepeatedMessage(MSG_TYPE_IP_ADDRESS)));
+    assert!(field_spec(MSG_HEALTH_CHECK_RESPONSE, 1) == Some(FieldKind::Varint));
+    assert!(field_spec(MSG_VOLUME_STATS_RESPONSE, 1) == Some(FieldKind::RepeatedMessage(MSG_VOLUME_USAGE)));
+    assert!(field_spec(MSG_RESEED_RANDOM_DEV_REQUEST, 1).is_none());
+    assert!(field_spec(MSG_RESEED_RANDOM_DEV_REQUEST, 2) == Some(FieldKind::Bytes));
+    assert!(field_spec(MSG_FS_GROUP, 1).is_none());
+    assert!(field_spec(MSG_FS_GROUP, 2) == Some(FieldKind::Varint));
+    assert!(field_spec(MSG_DESTROY_SANDBOX_REQUEST, 1).is_none());
+    assert!(field_spec(MSG_EMPTY, 1).is_none());
+    // The non-frozen messages are absent from the table.
+    assert!(message_by_name(b"UpdateEphemeralMountsRequest").is_none());
+    assert!(message_by_name(b"RemoveStaleVirtiofsShareMountsRequest").is_none());
+    assert!(message_by_name(b"MemAgentMemcgConfig").is_none());
+    assert!(message_by_name(b"MemAgentCompactConfig").is_none());
+    assert!(message_by_name(b"MemHotplugByProbeRequest").is_none());
+}
+
+#[test]
+fn enums_are_complete()
+    panics_only_if { ⊤ }
+{
+    assert!(ENUM_COUNT == 4);
+    assert!(enum_value_by_name(ENUM_IP_FAMILY, b"v4") == Some(0));
+    assert!(enum_value_by_name(ENUM_IP_FAMILY, b"v6") == Some(1));
+    assert!(enum_value_by_name(ENUM_IP_FAMILY, b"v5").is_none());
+    assert!(enum_value_by_name(ENUM_FS_GROUP_CHANGE_POLICY, b"Always") == Some(0));
+    assert!(enum_value_by_name(ENUM_FS_GROUP_CHANGE_POLICY, b"OnRootMismatch") == Some(1));
+    assert!(enum_value_by_name(ENUM_SERVING_STATUS, b"NOT_SERVING") == Some(2));
+    assert!(enum_value_by_name(ENUM_VOLUME_UNIT, b"BYTES") == Some(1));
+    assert!(enum_value_by_name(ENUM_VOLUME_UNIT, b"INODES") == Some(2));
+    assert!(enum_value_name(ENUM_VOLUME_UNIT, 99).is_none());
+    assert!(enum_name(4).is_none());
+    assert!(enum_value_count(4).is_none());
+}
+
+#[test]
+fn error_codes_match_the_table()
+    panics_only_if { ⊤ }
+{
+    assert!(CODE_OK == 0);
+    assert!(CODE_INVALID_ARGUMENT == 3);
+    assert!(CODE_NOT_FOUND == 5);
+    assert!(CODE_PERMISSION_DENIED == 7);
+    assert!(CODE_UNIMPLEMENTED == 12);
+    assert!(CODE_INTERNAL == 13);
+    assert!(CODE_UNAVAILABLE == 14);
+    assert!(status_code(Error::ProcessNotFound) == CODE_NOT_FOUND);
+    assert!(status_code(Error::ContainerNotFound) == CODE_INVALID_ARGUMENT);
+    assert!(status_code(Error::PolicyRefused) == CODE_PERMISSION_DENIED);
+    assert!(status_code(Error::Malformed) == CODE_INTERNAL);
+    assert!(status_code(Error::Unavailable) == CODE_UNAVAILABLE);
+    assert!(status_code(Error::Unimplemented) == CODE_UNIMPLEMENTED);
+    assert!(status_code(Error::Internal) == CODE_INTERNAL);
+    // The three baseline exceptions answer INTERNAL for an unknown container.
+    assert!(container_not_found_code(Method::StartContainer) == CODE_INTERNAL);
+    assert!(container_not_found_code(Method::WriteStdin) == CODE_INTERNAL);
+    assert!(container_not_found_code(Method::ExecProcess) == CODE_INTERNAL);
+    assert!(container_not_found_code(Method::RemoveContainer) == CODE_INVALID_ARGUMENT);
+    assert!(container_not_found_code(Method::StatsContainer) == CODE_INVALID_ARGUMENT);
+    // Health is outside the gate.
+    assert!(!is_gated(Method::Check));
+    assert!(!is_gated(Method::Version));
+    assert!(is_gated(Method::CreateContainer));
+}
+
+#[test]
+fn packed_varints_round_trip_and_refuse()
+    panics_only_if { ⊤ }
+{
+    let values = [0u64, 1, 127, 128, 300, 18446744073709551615];
+    let mut msg = Vec::new();
+    msg = put_repeated_varints(msg, 2, &values);
+    let fields = parse_fields(&msg).unwrap();
+    let decoded = repeated_varints(&fields, 2).unwrap();
+    assert!(decoded.len() == values.len());
+    for i in 0..values.len() {
+        assert!(decoded[i] == values[i]);
+    }
+    assert!(decode_packed_varints(&[]).unwrap().is_empty());
+    assert!(decode_packed_varints(&[128]).is_none());
+    assert!(decode_packed_varints(&[128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1]).is_none());
+    assert!(decode_packed_varints(&[255, 255, 255, 255, 255, 255, 255, 255, 255, 2]).is_none());
+    // The schema decoder refuses a malformed packed payload.
+    let bad = put_bytes_field(Vec::new(), 2, &[128]);
+    assert!(decode_schema(MSG_CPU_USAGE, &bad).is_none());
+    let good = put_repeated_varints(Vec::new(), 2, &[1, 2, 3]);
+    assert!(decode_schema(MSG_CPU_USAGE, &good).is_some());
+}
+
+#[test]
+fn decoder_fuzz_is_total()
+    panics_only_if { ⊤ }
+{
+    let mut state = 0x243F6A8885A308D3u64;
+    let mut next = move || {
+        state = state.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    };
+    for _round in 0..3000u32 {
+        let length = (next() % 65) as usize;
+        let mut bytes = Vec::new();
+        for _ in 0..length {
+            bytes.push((next() % 256) as u8);
+        }
+        let _ = parse_header(&bytes);
+        let _ = parse_fields(&bytes);
+        let id = (next() % (MESSAGE_COUNT as u64)) as u16;
+        let _ = decode_schema(id, &bytes);
+        let _ = message_by_name(&bytes);
+        let _ = method_by_name(&bytes);
+        let _ = decode_signal_process_request(&bytes);
+        let _ = decode_create_container_request(&bytes);
+        let _ = decode_process(&bytes);
+        let _ = decode_interface(&bytes);
+        let _ = decode_health_check_response(&bytes);
+        let _ = decode_volume_stats_response(&bytes);
+        let _ = decode_tty_win_resize_request(&bytes);
+        let _ = decode_create_sandbox_request(&bytes);
+        let _ = decode_stats_container_response(&bytes);
+    }
+}
+
+#[test]
+fn round_trips_across_the_five_proto_files()
+    panics_only_if { ⊤ }
+{
+    // agent.proto: a CreateContainerRequest with nested StringUser, Device,
+    // Storage and an OCI Spec (Process with User, Args, Capabilities, Rlimits,
+    // Mounts, Linux resources and a seccomp profile).
+    let mut spec = Spec {
+        version: bytes_of(b"1.0.2"),
+        process: Some(Process {
+            terminal: true,
+            console_size: Some(oci_msgs::Box { height: 24, width: 80 }),
+            user: Some(User {
+                uid: 1000,
+                gid: 1000,
+                additional_gids: vec![10, 20],
+                username: bytes_of(b"app"),
+            }),
+            args: vec![bytes_of(b"/bin/sh"), bytes_of(b"-c")],
+            env: vec![bytes_of(b"PATH=/bin")],
+            cwd: bytes_of(b"/"),
+            capabilities: Some(LinuxCapabilities {
+                bounding: vec![bytes_of(b"CAP_NET_BIND_SERVICE")],
+                effective: vec![bytes_of(b"CAP_NET_BIND_SERVICE")],
+                inheritable: Vec::new(),
+                permitted: vec![bytes_of(b"CAP_NET_BIND_SERVICE")],
+                ambient: Vec::new(),
+            }),
+            rlimits: vec![POSIXRlimit {
+                type_name: bytes_of(b"RLIMIT_NOFILE"),
+                hard: 1024,
+                soft: 1024,
+            }],
+            no_new_privileges: true,
+            apparmor_profile: bytes_of(b"unconfined"),
+            oom_score_adj: -500,
+            selinux_label: bytes_of(b"label"),
+        }),
+        root: Some(Root {
+            path: bytes_of(b"/rootfs"),
+            readonly: true,
+        }),
+        hostname: bytes_of(b"guest"),
+        mounts: vec![Mount {
+            destination: bytes_of(b"/proc"),
+            source: bytes_of(b"proc"),
+            type_name: bytes_of(b"proc"),
+            options: vec![bytes_of(b"nosuid"), bytes_of(b"nodev")],
+        }],
+        hooks: Some(Hooks {
+            prestart: vec![Hook {
+                path: bytes_of(b"/hook"),
+                args: vec![bytes_of(b"/hook")],
+                env: vec![bytes_of(b"A=B")],
+                timeout: 5,
+            }],
+            poststart: Vec::new(),
+            poststop: Vec::new(),
+            create_runtime: Vec::new(),
+            create_container: Vec::new(),
+            start_container: Vec::new(),
+        }),
+        annotations: vec![StringPair { key: bytes_of(b"a"), value: bytes_of(b"b") }],
+        linux: Some(Linux {
+            uid_mappings: vec![LinuxIDMapping { host_id: 0, container_id: 0, size: 1 }],
+            gid_mappings: Vec::new(),
+            sysctl: vec![StringPair { key: bytes_of(b"net.ipv4.ip_forward"), value: bytes_of(b"1") }],
+            resources: Some(LinuxResources {
+                devices: vec![LinuxDeviceCgroup {
+                    allow: true,
+                    type_name: bytes_of(b"c"),
+                    major: 1,
+                    minor: 3,
+                    access: bytes_of(b"rwm"),
+                }],
+                memory: Some(LinuxMemory {
+                    limit: 1048576,
+                    reservation: 0,
+                    swap: 0,
+                    kernel: 0,
+                    kernel_tcp: 0,
+                    swappiness: 0,
+                    disable_oom_killer: false,
+                }),
+                cpu: Some(LinuxCPU {
+                    shares: 1024,
+                    quota: 100000,
+                    period: 100000,
+                    realtime_runtime: 0,
+                    realtime_period: 0,
+                    cpus: bytes_of(b"0-1"),
+                    mems: bytes_of(b"0"),
+                }),
+                pids: Some(LinuxPids { limit: 64 }),
+                block_io: Some(LinuxBlockIO {
+                    weight: 500,
+                    leaf_weight: 0,
+                    weight_device: vec![LinuxWeightDevice {
+                        major: 8,
+                        minor: 0,
+                        weight: 100,
+                        leaf_weight: 0,
+                    }],
+                    throttle_read_bps_device: vec![LinuxThrottleDevice { major: 8, minor: 0, rate: 1024 }],
+                    throttle_write_bps_device: Vec::new(),
+                    throttle_read_iops_device: Vec::new(),
+                    throttle_write_iops_device: Vec::new(),
+                }),
+                hugepage_limits: vec![LinuxHugepageLimit {
+                    pagesize: bytes_of(b"2MB"),
+                    limit: 2097152,
+                }],
+                network: Some(LinuxNetwork {
+                    class_id: 1,
+                    priorities: vec![LinuxInterfacePriority {
+                        name: bytes_of(b"eth0"),
+                        priority: 1,
+                    }],
+                }),
+            }),
+            cgroups_path: bytes_of(b"/kata"),
+            namespaces: vec![LinuxNamespace {
+                type_name: bytes_of(b"pid"),
+                path: bytes_of(b""),
+            }],
+            devices: vec![LinuxDevice {
+                path: bytes_of(b"/dev/null"),
+                type_name: bytes_of(b"c"),
+                major: 1,
+                minor: 3,
+                file_mode: 438,
+                uid: 0,
+                gid: 0,
+            }],
+            seccomp: Some(LinuxSeccomp {
+                default_action: bytes_of(b"SCMP_ACT_ERRNO"),
+                architectures: vec![bytes_of(b"SCMP_ARCH_X86_64")],
+                flags: vec![bytes_of(b"SECCOMP_FILTER_FLAG_TSYNC")],
+                syscalls: vec![LinuxSyscall {
+                    names: vec![bytes_of(b"read"), bytes_of(b"write")],
+                    action: bytes_of(b"SCMP_ACT_ALLOW"),
+                    errnoret: 1,
+                    args: vec![LinuxSeccompArg {
+                        index: 0,
+                        value: 1,
+                        value_two: 0,
+                        op: bytes_of(b"SCMP_CMP_EQ"),
+                    }],
+                }],
+            }),
+            rootfs_propagation: bytes_of(b"rprivate"),
+            masked_paths: vec![bytes_of(b"/proc/kcore")],
+            readonly_paths: vec![bytes_of(b"/proc/sys")],
+            mount_label: bytes_of(b"system_u"),
+            intel_rdt: Some(LinuxIntelRdt { l3_cache_schema: bytes_of(b"L3:0=ff") }),
+        }),
+        solaris: None,
+        windows: None,
+    };
+    let create = CreateContainerRequest {
+        container_id: bytes_of(b"ctr-1"),
+        exec_id: bytes_of(b""),
+        string_user: Some(StringUser {
+            uid: bytes_of(b"0"),
+            gid: bytes_of(b"0"),
+            additional_gids: vec![bytes_of(b"1")],
+        }),
+        devices: vec![Device {
+            id: bytes_of(b"dev-1"),
+            type_name: bytes_of(b"blk"),
+            vm_path: bytes_of(b"/dev/vda"),
+            container_path: bytes_of(b"/dev/root"),
+            options: vec![bytes_of(b"a=b")],
+        }],
+        storages: vec![Storage {
+            driver: bytes_of(b"local"),
+            driver_options: Vec::new(),
+            source: bytes_of(b"/src"),
+            fstype: bytes_of(b"tmpfs"),
+            options: vec![bytes_of(b"ro")],
+            mount_point: bytes_of(b"/mnt"),
+            fs_group: Some(FSGroup {
+                group_id: 7,
+                group_change_policy: FS_GROUP_ON_ROOT_MISMATCH,
+            }),
+            shared: true,
+        }],
+        spec: Some(spec),
+        sandbox_pidns: true,
+        shared_mounts: vec![SharedMount {
+            name: bytes_of(b"shm"),
+            src_ctr: bytes_of(b"a"),
+            src_path: bytes_of(b"/a"),
+            dst_ctr: bytes_of(b"b"),
+            dst_path: bytes_of(b"/b"),
+        }],
+        stdin_port: 1,
+        stdout_port: 2,
+        stderr_port: 3,
+    };
+    let encoded = encode_create_container_request(&create);
+    let decoded = decode_create_container_request(&encoded).unwrap();
+    assert!(bytes_eq(&decoded.container_id, b"ctr-1"));
+    assert!(decoded.sandbox_pidns);
+    assert!(decoded.stdin_port == 1 && decoded.stderr_port == 3);
+    assert!(decoded.devices.len() == 1);
+    assert!(bytes_eq(&decoded.devices[0].vm_path, b"/dev/vda"));
+    assert!(decoded.storages.len() == 1);
+    match &decoded.storages[0].fs_group {
+        Some(group) => assert!(group.group_id == 7 && group.group_change_policy == 1),
+        None => panic!(),
+    }
+    match &decoded.spec {
+        Some(got) => {
+            assert!(bytes_eq(&got.version, b"1.0.2"));
+            assert!(got.annotations.len() == 1);
+            match &got.process {
+                Some(process) => {
+                    assert!(process.terminal);
+                    assert!(process.oom_score_adj == -500);
+                    assert!(process.args.len() == 2);
+                    match &process.user {
+                        Some(user) => assert!(user.additional_gids.len() == 2 && user.additional_gids[0] == 10),
+                        None => panic!(),
+                    }
+                    match &process.capabilities {
+                        Some(caps) => assert!(caps.bounding.len() == 1),
+                        None => panic!(),
+                    }
+                }
+                None => panic!(),
+            }
+            match &got.linux {
+                Some(linux) => {
+                    assert!(linux.sysctl.len() == 1);
+                    match &linux.resources {
+                        Some(resources) => {
+                            match &resources.cpu {
+                                Some(cpu) => assert!(cpu.shares == 1024 && bytes_eq(&cpu.cpus, b"0-1")),
+                                None => panic!(),
+                            }
+                            assert!(resources.devices.len() == 1);
+                            assert!(resources.hugepage_limits.len() == 1);
+                        }
+                        None => panic!(),
+                    }
+                    match &linux.seccomp {
+                        Some(seccomp) => {
+                            assert!(seccomp.syscalls.len() == 1);
+                            assert!(seccomp.syscalls[0].errnoret == 1);
+                            assert!(seccomp.syscalls[0].args.len() == 1);
+                        }
+                        None => panic!(),
+                    }
+                }
+                None => panic!(),
+            }
+            match &got.hooks {
+                Some(hooks) => assert!(hooks.prestart.len() == 1 && hooks.prestart[0].timeout == 5),
+                None => panic!(),
+            }
+        }
+        None => panic!(),
+    }
+    // A second representative agent message: packed repeated uint32s.
+    let swap = AddSwapRequest { pci_path: vec![1, 2, 3] };
+    let decoded_swap = decode_add_swap_request(&encode_add_swap_request(&swap)).unwrap();
+    assert!(decoded_swap.pci_path.len() == 3 && decoded_swap.pci_path[2] == 3);
+    // Empty messages round-trip to no bytes.
+    let empty = decode_empty(&[]).unwrap();
+    assert!(encode_empty(&empty).is_empty());
+    assert!(decode_empty(&[8, 1]).is_some());
+    assert!(decode_empty(&[8]).is_none());
+
+    // types.proto: Interface with IPAddresses, and Route / ARPNeighbor.
+    let interface = Interface {
+        device: bytes_of(b"eth0"),
+        name: bytes_of(b"eth0"),
+        ip_addresses: vec![IPAddress {
+            family: IP_FAMILY_V4,
+            address: bytes_of(b"10.0.0.2"),
+            mask: bytes_of(b"255.255.255.0"),
+        }],
+        mtu: 1500,
+        hw_addr: bytes_of(b"aa:bb:cc:dd:ee:ff"),
+        device_path: bytes_of(b"pci:00:01.0"),
+        type_name: bytes_of(b"veth"),
+        raw_flags: 1,
+    };
+    let decoded_interface = decode_interface(&encode_interface(&interface)).unwrap();
+    assert!(bytes_eq(&decoded_interface.name, b"eth0"));
+    assert!(decoded_interface.mtu == 1500);
+    assert!(decoded_interface.ip_addresses.len() == 1);
+    assert!(decoded_interface.ip_addresses[0].family == IP_FAMILY_V4);
+    let route = Route {
+        dest: bytes_of(b"0.0.0.0/0"),
+        gateway: bytes_of(b"10.0.0.1"),
+        device: bytes_of(b"eth0"),
+        source: bytes_of(b""),
+        scope: 0,
+        family: IP_FAMILY_V4,
+        flags: 0,
+        mtu: 1500,
+    };
+    let decoded_route = decode_route(&encode_route(&route)).unwrap();
+    assert!(bytes_eq(&decoded_route.gateway, b"10.0.0.1"));
+    let neighbor = ARPNeighbor {
+        to_ip_address: Some(IPAddress {
+            family: IP_FAMILY_V4,
+            address: bytes_of(b"10.0.0.1"),
+            mask: bytes_of(b""),
+        }),
+        device: bytes_of(b"eth0"),
+        lladdr: bytes_of(b"aa:bb:cc:dd:ee:00"),
+        state: 1,
+        flags: -1,
+    };
+    let decoded_neighbor = decode_arp_neighbor(&encode_arp_neighbor(&neighbor)).unwrap();
+    assert!(decoded_neighbor.state == 1 && decoded_neighbor.flags == -1);
+
+    // health.proto: CheckRequest, HealthCheckResponse and VersionCheckResponse.
+    let check = CheckRequest { service: bytes_of(b"grpc.AgentService") };
+    let decoded_check = decode_check_request(&encode_check_request(&check)).unwrap();
+    assert!(bytes_eq(&decoded_check.service, b"grpc.AgentService"));
+    let health = HealthCheckResponse { status: SERVING_SERVING };
+    let decoded_health = decode_health_check_response(&encode_health_check_response(&health)).unwrap();
+    assert!(decoded_health.status == SERVING_SERVING);
+    let version = VersionCheckResponse {
+        grpc_version: bytes_of(b"0.1.0"),
+        agent_version: bytes_of(b"4.5.0"),
+    };
+    let decoded_version = decode_version_check_response(&encode_version_check_response(&version)).unwrap();
+    assert!(bytes_eq(&decoded_version.agent_version, b"4.5.0"));
+
+    // csi.proto: VolumeStatsResponse, VolumeUsage and VolumeCondition.
+    let stats = VolumeStatsResponse {
+        usage: vec![VolumeUsage {
+            available: 10,
+            total: 20,
+            used: 10,
+            unit: UNIT_BYTES,
+        }],
+        volume_condition: Some(VolumeCondition {
+            abnormal: false,
+            message: bytes_of(b"ok"),
+        }),
+    };
+    let decoded_stats = decode_volume_stats_response(&encode_volume_stats_response(&stats)).unwrap();
+    assert!(decoded_stats.usage.len() == 1);
+    assert!(decoded_stats.usage[0].unit == UNIT_BYTES);
+    match &decoded_stats.volume_condition {
+        Some(condition) => assert!(!condition.abnormal && bytes_eq(&condition.message, b"ok")),
+        None => panic!(),
+    }
+}
+
+#[test]
+fn malformed_and_wrong_wire_decoders_refuse()
+    panics_only_if { ⊤ }
+{
+    // Field 1 of SignalProcessRequest is a string; a varint there refuses.
+    assert!(decode_signal_process_request(&[8, 1]).is_none());
+    // A bool/uint field with a length-delimited value refuses.
+    assert!(decode_get_ip_tables_request(&put_bytes_field(Vec::new(), 1, b"x")).is_none());
+    // An embedded message with wrong inner wire shape refuses.
+    let update = put_bytes_field(Vec::new(), 2, &[48, 1]);
+    assert!(decode_update_container_request(&update).is_none());
+    // Wrong wire type for an embedded message field.
+    assert!(decode_create_container_request(&[48, 1]).is_none());
+    // Absurd declared length inside an embedded message.
+    let mut huge = Vec::new();
+    huge = put_bytes_field(huge, 6, &[10, 255, 255, 255, 255, 15]);
+    assert!(decode_create_container_request(&huge).is_none());
+    // Truncated embedded message.
+    let mut trunc = Vec::new();
+    trunc = put_bytes_field(trunc, 6, &[10]);
+    assert!(decode_create_container_request(&trunc).is_none());
+}
+
+#[test]
+fn stats_round_trip()
+    panics_only_if { ⊤ }
+{
+    let response = StatsContainerResponse {
+        cgroup_stats: Some(CgroupStats {
+            cpu_stats: Some(CpuStats {
+                cpu_usage: Some(CpuUsage {
+                    total_usage: 100,
+                    percpu_usage: vec![50, 50],
+                    usage_in_kernelmode: 10,
+                    usage_in_usermode: 90,
+                }),
+                throttling_data: Some(ThrottlingData {
+                    periods: 1,
+                    throttled_periods: 2,
+                    throttled_time: 3,
+                }),
+            }),
+            memory_stats: Some(MemoryStats {
+                cache: 1,
+                usage: Some(MemoryData { usage: 2, max_usage: 3, failcnt: 0, limit: 4 }),
+                swap_usage: None,
+                kernel_usage: None,
+                use_hierarchy: true,
+                stats: vec![Uint64Pair { key: bytes_of(b"cache"), value: 5 }],
+            }),
+            pids_stats: Some(PidsStats { current: 1, limit: 10 }),
+            blkio_stats: Some(BlkioStats {
+                io_service_bytes_recursive: vec![BlkioStatsEntry {
+                    major: 8,
+                    minor: 0,
+                    op: bytes_of(b"Read"),
+                    value: 4096,
+                }],
+                io_serviced_recursive: Vec::new(),
+                io_queued_recursive: Vec::new(),
+                io_service_time_recursive: Vec::new(),
+                io_wait_time_recursive: Vec::new(),
+                io_merged_recursive: Vec::new(),
+                io_time_recursive: Vec::new(),
+                sectors_recursive: Vec::new(),
+            }),
+            hugetlb_stats: vec![HugetlbPair {
+                key: bytes_of(b"2MB"),
+                value: HugetlbStats { usage: 1, max_usage: 2, failcnt: 3 },
+            }],
+        }),
+        network_stats: vec![NetworkStats {
+            name: bytes_of(b"eth0"),
+            rx_bytes: 1,
+            rx_packets: 2,
+            rx_errors: 0,
+            rx_dropped: 0,
+            tx_bytes: 3,
+            tx_packets: 4,
+            tx_errors: 0,
+            tx_dropped: 0,
+        }],
+    };
+    let decoded = decode_stats_container_response(&encode_stats_container_response(&response)).unwrap();
+    assert!(decoded.network_stats.len() == 1);
+    assert!(decoded.network_stats[0].tx_packets == 4);
+    match &decoded.cgroup_stats {
+        Some(stats) => {
+            assert!(stats.hugetlb_stats.len() == 1);
+            assert!(stats.hugetlb_stats[0].value.failcnt == 3);
+            match &stats.cpu_stats {
+                Some(cpu) => match &cpu.cpu_usage {
+                    Some(usage) => assert!(usage.percpu_usage.len() == 2 && usage.percpu_usage[1] == 50),
+                    None => panic!(),
+                },
+                None => panic!(),
+            }
+            match &stats.memory_stats {
+                Some(memory) => assert!(memory.use_hierarchy && memory.stats.len() == 1),
+                None => panic!(),
+            }
+        }
+        None => panic!(),
+    }
+}
