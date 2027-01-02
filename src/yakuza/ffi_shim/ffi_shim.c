@@ -15,7 +15,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
 #include <linux/kvm.h>
+#include <linux/seccomp.h>
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
@@ -28,6 +31,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -1740,6 +1744,292 @@ uint32_t yakuza_ffi_block_sigchld(void) {
   // the kernel mask is per thread, so this affects only the caller and
   // the threads it starts afterwards (their inherited mask).
   if (syscall(SYS_rt_sigprocmask, 0, &set, NULL, 8) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------
+// Unit 16-11 (Phase 18 unit 18-02 filing): F3 unshare, F5 identity,
+// F6 seccomp load, F7 exec and F16 resource limits. Same rules as every
+// listed call: raw errno, no decisions, no retries, no callbacks into
+// Rattle, output slots untouched unless the call succeeds (none of
+// these has an output slot; exec replaces the process or returns an
+// errno).
+
+static uint32_t read_le32(const uint8_t *bytes) {
+  return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+         ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
+
+static uint64_t read_le64(const uint8_t *bytes) {
+  return (uint64_t)read_le32(bytes) |
+         ((uint64_t)read_le32(bytes + 4) << 32);
+}
+
+// F3 unshare: create the named namespaces in the calling process. The
+// admitted bits are exactly the kernel's namespace clone bits; any
+// other bit is EINVAL before any syscall. Zero reaches the kernel as
+// unshare(0) (a successful no-op, as the raw syscall defines it).
+#define UNSHARE_KNOWN_NAMESPACES                                        \
+  ((uint32_t)(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | \
+              CLONE_NEWNET | CLONE_NEWCGROUP | CLONE_NEWPID))
+uint32_t yakuza_ffi_unshare(uint32_t namespaces) {
+  if ((namespaces & ~UNSHARE_KNOWN_NAMESPACES) != 0) {
+    return as_errno(EINVAL);
+  }
+  if (unshare((int)namespaces) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
+// F5 identity and capability sets. One fixed little-endian span:
+//   u32 gid, u32 group_count, group_count * u32 supplementary groups,
+//   u32 uid, then five u64 masks in order: bounding, effective,
+//   permitted, inheritable, ambient.
+// The exact length is 52 + 4 * group_count; anything else is EINVAL
+// before scanning the fields or calling a syscall. uid and gid are
+// the real, effective and saved ids together; 0xffffffff is refused
+// because that is the kernel's "leave unchanged" sentinel in
+// setresuid/setresgid, not an identity to apply.
+// The order is the kernel's required one:
+//   1. setgroups: it needs CAP_SETGID, which a later uid drop clears;
+//   2. setresgid: changing gid while the gid change still has its
+//      privilege, before the uid change can clear capabilities;
+//   3. setresuid: changes the identity; a 0 -> nonzero transition
+//      clears permitted/effective/ambient unless PR_SET_KEEPCAPS was
+//      set natively by the caller;
+//   4. capset (version 3, struct __user_cap_data_struct[2]) installs
+//      the final effective/permitted/inheritable masks; capabilities
+//      must be installed after the uid change because that change
+//      clears them;
+//   5. the bounding mask is applied by dropping every capability the
+//      mask omits that the kernel still has in the bounding set (the
+//      kernel has no operation to add to the bounding set, so a bit
+//      already absent stays absent: the result is the subset the
+//      kernel allows). This runs after capset so a requested
+//      CAP_SETPCAP can be restored first; the kernel returns EPERM if
+//      the current effective set lacks it;
+//   6. the ambient set is cleared and the requested ambient bits
+//      raised; ambient raise requires the capability in both the
+//      final permitted and inheritable sets, so it follows capset.
+// Every syscall's raw errno is returned immediately (the first
+// failure wins); nothing is retried or suppressed, and no trap is
+// possible.
+uint32_t yakuza_ffi_set_identity(const uint8_t *identity,
+                                 size_t identity_len) {
+  if (identity == NULL) {
+    return as_errno(EINVAL);
+  }
+  if (identity_len < 52) {
+    return as_errno(EINVAL);
+  }
+  uint32_t gid = read_le32(identity);
+  uint32_t group_count = read_le32(identity + 4);
+  if (group_count > (uint32_t)INT_MAX) {
+    return as_errno(EINVAL);
+  }
+  uint64_t expected = 52ull + 4ull * (uint64_t)group_count;
+  if (expected != (uint64_t)identity_len) {
+    return as_errno(EINVAL);
+  }
+  size_t tail = 8 + (size_t)group_count * 4;
+  uint32_t uid = read_le32(identity + tail);
+  if (gid == UINT32_MAX || uid == UINT32_MAX) {
+    return as_errno(EINVAL);
+  }
+  uint64_t bounding = read_le64(identity + tail + 4);
+  uint64_t effective = read_le64(identity + tail + 12);
+  uint64_t permitted = read_le64(identity + tail + 20);
+  uint64_t inheritable = read_le64(identity + tail + 28);
+  uint64_t ambient = read_le64(identity + tail + 36);
+
+  gid_t *groups = NULL;
+  if (group_count > 0) {
+    groups = malloc((size_t)group_count * sizeof(gid_t));
+    if (groups == NULL) {
+      return as_errno(ENOMEM);
+    }
+    for (uint32_t i = 0; i < group_count; i++) {
+      groups[i] = (gid_t)read_le32(identity + 8 + (size_t)i * 4);
+    }
+  }
+  if (syscall(SYS_setgroups, (int)group_count, groups) != 0) {
+    uint32_t err = current_errno();
+    free(groups);
+    return err;
+  }
+  free(groups);
+  gid_t target_gid = (gid_t)gid;
+  uid_t target_uid = (uid_t)uid;
+  if (syscall(SYS_setresgid, target_gid, target_gid, target_gid) != 0) {
+    return current_errno();
+  }
+  if (syscall(SYS_setresuid, target_uid, target_uid, target_uid) != 0) {
+    return current_errno();
+  }
+
+  struct __user_cap_header_struct header;
+  memset(&header, 0, sizeof(header));
+  header.version = _LINUX_CAPABILITY_VERSION_3;
+  header.pid = 0;
+  struct __user_cap_data_struct data[2];
+  memset(data, 0, sizeof(data));
+  data[0].effective = (uint32_t)effective;
+  data[1].effective = (uint32_t)(effective >> 32);
+  data[0].permitted = (uint32_t)permitted;
+  data[1].permitted = (uint32_t)(permitted >> 32);
+  data[0].inheritable = (uint32_t)inheritable;
+  data[1].inheritable = (uint32_t)(inheritable >> 32);
+  if (syscall(SYS_capset, &header, data) != 0) {
+    return current_errno();
+  }
+
+  for (unsigned long cap = 0; cap < 64; cap++) {
+    if (((bounding >> cap) & 1ull) != 0) {
+      continue;
+    }
+    int present = prctl(PR_CAPBSET_READ, cap, 0, 0, 0);
+    if (present < 0) {
+      // EINVAL from PR_CAPBSET_READ means cap is past the kernel's
+      // last supported capability; capability numbers are contiguous,
+      // so there is nothing further to drop.
+      if (errno == EINVAL) {
+        break;
+      }
+      return current_errno();
+    }
+    if (present == 1 && prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0) {
+      return current_errno();
+    }
+  }
+
+  if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0) {
+    return current_errno();
+  }
+  for (unsigned long cap = 0; cap < 64; cap++) {
+    if (((ambient >> cap) & 1ull) == 0) {
+      continue;
+    }
+    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0) != 0) {
+      return current_errno();
+    }
+  }
+  return 0;
+}
+
+// F6 seccomp filter load. `filter` is struct sock_filter bytes (8
+// bytes per instruction: u16 code, u8 jt, u8 jf, u32 k, little-endian
+// as the x86-64 ABI lays them out). Empty, a length not a multiple of
+// 8, or more than BPF_MAXINSNS (4096) instructions is EINVAL before
+// any syscall. The shim only fills struct sock_fprog and calls
+// seccomp(SECCOMP_SET_MODE_FILTER, 0, &prog): whether the caller may
+// install (CAP_SYS_ADMIN in its user namespace or native
+// no_new_privs) and whether the program is a valid filter are the
+// kernel's answers, returned as its raw errno (EACCES, EINVAL, ...).
+uint32_t yakuza_ffi_seccomp_load(const uint8_t *filter, size_t filter_len) {
+  if (filter == NULL && filter_len > 0) {
+    return as_errno(EINVAL);
+  }
+  if (filter_len == 0 || filter_len % 8 != 0) {
+    return as_errno(EINVAL);
+  }
+  size_t count = filter_len / 8;
+  if (count > (size_t)BPF_MAXINSNS) {
+    return as_errno(EINVAL);
+  }
+  struct sock_filter *insns = malloc(count * sizeof(struct sock_filter));
+  if (insns == NULL) {
+    return as_errno(ENOMEM);
+  }
+  memcpy(insns, filter, filter_len);
+  struct sock_fprog prog;
+  prog.len = (unsigned short)count;
+  prog.filter = insns;
+  long rc = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog);
+  uint32_t err = rc == 0 ? 0 : current_errno();
+  free(insns);
+  return err;
+}
+
+// F7 exec: replace the caller, by path (execve) or by descriptor
+// (execveat(dirfd, "", argv, envp, AT_EMPTY_PATH) when flags bit 0 is
+// set). Any other flag bit is EINVAL. `path` is the same non-empty
+// NUL-terminated wire form of at most 4096 bytes yakuza_ffi_start
+// validates; `argv` is the same wire form (argv[0] is the path, then
+// NUL-terminated arguments, ended by an empty string or the buffer's
+// end); `env` is the list form (the empty buffer is the empty
+// environment). This returns only on failure, with the raw errno
+// (ENOENT for a missing program, EBADF for a bad dirfd in
+// by-descriptor mode, and so on). On success the process image is
+// replaced and it never returns.
+uint32_t yakuza_ffi_exec(const uint8_t *path, size_t path_len,
+                         const uint8_t *argv_bytes, size_t argv_len,
+                         const uint8_t *env_bytes, size_t env_len,
+                         int32_t dirfd, uint32_t flags) {
+  if (flags > 1u) {
+    return as_errno(EINVAL);
+  }
+  if ((path == NULL && path_len > 0) ||
+      (argv_bytes == NULL && argv_len > 0) ||
+      (env_bytes == NULL && env_len > 0)) {
+    return as_errno(EINVAL);
+  }
+  if (path_len == 0 || path_len > 4096 || path[path_len - 1] != '\0') {
+    return as_errno(EINVAL);
+  }
+  {
+    // Same wire validation as start: a lone NUL is rejected, and no
+    // embedded NUL may hide trailing bytes after the terminator.
+    char *checked = NULL;
+    uint32_t err = wire_dup(path, path_len, 0, &checked);
+    if (err != 0) {
+      return err;
+    }
+    free(checked);
+  }
+  char *path_copy = NULL;
+  char **argv = build_argv(path, path_len, argv_bytes, argv_len, &path_copy);
+  if (argv == NULL) {
+    return as_errno(ENOMEM);
+  }
+  uint32_t err = 0;
+  char **envp = build_env(env_bytes, env_len, &err);
+  if (envp == NULL) {
+    free_argv(argv);
+    return err != 0 ? err : as_errno(ENOMEM);
+  }
+  if (flags & 1u) {
+    if (syscall(SYS_execveat, (int)dirfd, "", argv, envp, AT_EMPTY_PATH) !=
+        0) {
+      err = current_errno();
+    }
+  } else {
+    if (execve(path_copy, argv, envp) != 0) {
+      err = current_errno();
+    }
+  }
+  free_argv(argv);
+  free_argv(envp);
+  return err;
+}
+
+// F16 resource limit on the calling process: prlimit64(0, resource,
+// &{soft, hard}, NULL). The resource number is passed through (the
+// kernel validates it: unknown resource EINVAL, soft > hard EINVAL);
+// the shim makes no decisions and the kernel returns its raw errno.
+struct yakuza_rlimit64 {
+  uint64_t soft;
+  uint64_t hard;
+};
+
+uint32_t yakuza_ffi_setrlimit(uint32_t resource, uint64_t soft,
+                              uint64_t hard) {
+  struct yakuza_rlimit64 limit;
+  limit.soft = soft;
+  limit.hard = hard;
+  if (syscall(SYS_prlimit64, 0, (unsigned int)resource, &limit, NULL) != 0) {
     return current_errno();
   }
   return 0;

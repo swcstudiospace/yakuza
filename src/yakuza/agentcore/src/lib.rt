@@ -1,0 +1,2391 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Phase 18 proved sandbox core for the Rattle guest agent
+//! (`.planning/phase-18-plan.md` §2.3, §3.2, §3.5, §3.6, §5 unit 18-04;
+//! `.planning/phase-18-inventory.md` §2, §3, §10).
+//!
+//! This crate is data and decisions only. It opens nothing, runs nothing,
+//! and performs no I/O: facts arrive as values, and what the daemon shell
+//! should do leaves as data (an ordered step list, a decision, a refusal, a
+//! shutdown order). Four pieces live here:
+//!
+//! 1. **The gate order** (§3.2). `gate_plan` returns the ordered step list
+//!    for one request from the answers that are already in: verdict (method
+//!    kind), content policy, deploy admission (CreateContainer only), work,
+//!    policy state commit (four state-changing requests, after success).
+//!    Health is outside the gate. SetPolicy and unknown methods are refused
+//!    without asking. ReadStdout and ReadStderr keep the baseline oddity:
+//!    read first, ask policy second, and redact the data on refusal. Any
+//!    fault — no server, the 5 s timeout, a wrong sequence byte, extra
+//!    bytes, a dead helper — is a non-Pass answer and stays a denial. The
+//!    gate-order theorem is in `specs/Lib.antt` and the contracts on
+//!    `gate_plan`, `gate_agent`, `gate_work` and `gate_read_stream`; no
+//!    `WorkStep` appears until every needed gate answer is `Pass`.
+//! 2. **Errors** (§2.7, §3.5). `status_code` maps an unknown process or exec
+//!    id to NOT_FOUND (5), an unknown container to INVALID_ARGUMENT (3), a
+//!    policy refusal to PERMISSION_DENIED (7), and everything else to
+//!    INTERNAL (13) with its text. `error_report` carries the code and
+//!    text.
+//! 3. **Refused features** (§3.6, Q7). Each feature left out of this phase
+//!    is named by `Feature` and refused by `feature_name` /
+//!    `refuse_feature`; `setting_action` logs and ignores `agent.trace`
+//!    (the one exception) and refuses every other setting that needs a
+//!    left-out feature. Nothing is silently ignored.
+//! 4. **The sandbox state machine as data** (§2.3, Q9). Containers,
+//!    processes (container id, exec id, pid handle, state), the monotonic
+//!    exec-id allocator (unique, never reused), process exits with parallel
+//!    waiters that all receive the same exit, the FIFO OOM event queue,
+//!    RemoveContainer for an unregistered container, and DestroySandbox's
+//!    ordered shutdown: destroy every container, stop the pause keeper,
+//!    close the OOM queue, tell the daemon to exit.
+//!
+//! Request and method ids are defined locally (the 42 `AgentService` method
+//! numbers, in `agent.proto` order) so this core does not wait on
+//! `agentwire`. The ids are wire facts and are not proved to match the
+//! protocol here; agentwire and its tests own that.
+
+#![targets("x86_64-linux")]
+#![total]
+
+// ---------------------------------------------------------------------
+// ttrpc status codes (inventory §2.7, plan §3.5).
+
+/// Status 0: success.
+pub const CODE_OK: u32 = 0;
+/// Status 3: invalid argument.
+pub const CODE_INVALID_ARGUMENT: u32 = 3;
+/// Status 5: not found.
+pub const CODE_NOT_FOUND: u32 = 5;
+/// Status 7: permission denied.
+pub const CODE_PERMISSION_DENIED: u32 = 7;
+/// Status 12: unimplemented.
+pub const CODE_UNIMPLEMENTED: u32 = 12;
+/// Status 13: internal error, carrying its text.
+pub const CODE_INTERNAL: u32 = 13;
+/// Status 14: unavailable.
+pub const CODE_UNAVAILABLE: u32 = 14;
+
+// ---------------------------------------------------------------------
+// The 42 AgentService methods, in `agent.proto` order (the numbering the
+// verdict server and the policy file use).
+
+/// Method 0: CreateContainer.
+pub const METHOD_CREATE_CONTAINER: u16 = 0;
+/// Method 1: StartContainer.
+pub const METHOD_START_CONTAINER: u16 = 1;
+/// Method 2: RemoveContainer.
+pub const METHOD_REMOVE_CONTAINER: u16 = 2;
+/// Method 3: ExecProcess.
+pub const METHOD_EXEC_PROCESS: u16 = 3;
+/// Method 4: SignalProcess.
+pub const METHOD_SIGNAL_PROCESS: u16 = 4;
+/// Method 5: WaitProcess.
+pub const METHOD_WAIT_PROCESS: u16 = 5;
+/// Method 6: UpdateContainer.
+pub const METHOD_UPDATE_CONTAINER: u16 = 6;
+/// Method 7: UpdateEphemeralMounts (outside the freeze).
+pub const METHOD_UPDATE_EPHEMERAL_MOUNTS: u16 = 7;
+/// Method 8: StatsContainer.
+pub const METHOD_STATS_CONTAINER: u16 = 8;
+/// Method 9: PauseContainer.
+pub const METHOD_PAUSE_CONTAINER: u16 = 9;
+/// Method 10: ResumeContainer.
+pub const METHOD_RESUME_CONTAINER: u16 = 10;
+/// Method 11: RemoveStaleVirtiofsShareMounts (outside the freeze).
+pub const METHOD_REMOVE_STALE_VIRTIOFS_SHARE_MOUNTS: u16 = 11;
+/// Method 12: GetDiagnosticData.
+pub const METHOD_GET_DIAGNOSTIC_DATA: u16 = 12;
+/// Method 13: WriteStdin.
+pub const METHOD_WRITE_STDIN: u16 = 13;
+/// Method 14: ReadStdout (read first, ask policy second).
+pub const METHOD_READ_STDOUT: u16 = 14;
+/// Method 15: ReadStderr (read first, ask policy second).
+pub const METHOD_READ_STDERR: u16 = 15;
+/// Method 16: CloseStdin.
+pub const METHOD_CLOSE_STDIN: u16 = 16;
+/// Method 17: TtyWinResize.
+pub const METHOD_TTY_WIN_RESIZE: u16 = 17;
+/// Method 18: UpdateInterface.
+pub const METHOD_UPDATE_INTERFACE: u16 = 18;
+/// Method 19: UpdateRoutes.
+pub const METHOD_UPDATE_ROUTES: u16 = 19;
+/// Method 20: ListInterfaces.
+pub const METHOD_LIST_INTERFACES: u16 = 20;
+/// Method 21: ListRoutes.
+pub const METHOD_LIST_ROUTES: u16 = 21;
+/// Method 22: AddARPNeighbors.
+pub const METHOD_ADD_ARP_NEIGHBORS: u16 = 22;
+/// Method 23: GetIPTables.
+pub const METHOD_GET_IPTABLES: u16 = 23;
+/// Method 24: SetIPTables.
+pub const METHOD_SET_IPTABLES: u16 = 24;
+/// Method 25: GetMetrics.
+pub const METHOD_GET_METRICS: u16 = 25;
+/// Method 26: MemAgentMemcgSet (outside the freeze).
+pub const METHOD_MEM_AGENT_MEMCG_SET: u16 = 26;
+/// Method 27: MemAgentCompactSet (outside the freeze).
+pub const METHOD_MEM_AGENT_COMPACT_SET: u16 = 27;
+/// Method 28: CreateSandbox.
+pub const METHOD_CREATE_SANDBOX: u16 = 28;
+/// Method 29: DestroySandbox.
+pub const METHOD_DESTROY_SANDBOX: u16 = 29;
+/// Method 30: OnlineCPUMem.
+pub const METHOD_ONLINE_CPU_MEM: u16 = 30;
+/// Method 31: ReseedRandomDev.
+pub const METHOD_RESEED_RANDOM_DEV: u16 = 31;
+/// Method 32: GetGuestDetails.
+pub const METHOD_GET_GUEST_DETAILS: u16 = 32;
+/// Method 33: MemHotplugByProbe (outside the freeze).
+pub const METHOD_MEM_HOTPLUG_BY_PROBE: u16 = 33;
+/// Method 34: SetGuestDateTime.
+pub const METHOD_SET_GUEST_DATE_TIME: u16 = 34;
+/// Method 35: CopyFile.
+pub const METHOD_COPY_FILE: u16 = 35;
+/// Method 36: GetOOMEvent.
+pub const METHOD_GET_OOM_EVENT: u16 = 36;
+/// Method 37: AddSwap.
+pub const METHOD_ADD_SWAP: u16 = 37;
+/// Method 38: AddSwapPath.
+pub const METHOD_ADD_SWAP_PATH: u16 = 38;
+/// Method 39: GetVolumeStats.
+pub const METHOD_GET_VOLUME_STATS: u16 = 39;
+/// Method 40: ResizeVolume.
+pub const METHOD_RESIZE_VOLUME: u16 = 40;
+/// Method 41: SetPolicy (never allowed, never asked about).
+pub const METHOD_SET_POLICY: u16 = 41;
+/// How many AgentService methods there are. A number at or above it names none.
+pub const METHOD_COUNT: u16 = 42;
+
+// ---------------------------------------------------------------------
+// Errors (inventory §2.7, plan §3.5).
+
+/// A named refusal the core can return. The code mapping lives in
+/// `status_code`; the text in `error_report`.
+#[derive(Clone, Copy)]
+pub enum Error {
+    /// An unknown process or exec id: NOT_FOUND (5).
+    MissingProcess,
+    /// An unknown container id: INVALID_ARGUMENT (3).
+    MissingContainer,
+    /// A policy refusal (or an unknown/forbidden request): PERMISSION_DENIED (7).
+    PolicyRefused,
+    /// A deploy admission refusal: PERMISSION_DENIED (7).
+    AdmissionRefused,
+    /// A queue or service is closed or busy: UNAVAILABLE (14).
+    Unavailable,
+    /// An existing UNIMPLEMENTED case (ResizeVolume): UNIMPLEMENTED (12).
+    Unimplemented,
+    /// A feature refused by name (plan §3.6): INTERNAL (13), with the name.
+    FeatureRefused,
+    /// The requested state transition is not legal: INTERNAL (13), with text.
+    InvalidState,
+    /// The container already exists: INTERNAL (13), with text.
+    AlreadyExists,
+    /// Any other failure: INTERNAL (13), with text.
+    Internal,
+}
+
+/// A gate decision: admit the work, or refuse with a named error.
+#[derive(Clone, Copy)]
+pub enum Decision {
+    /// All needed gates passed (or the request is Health): do the work.
+    Admit,
+    /// Refuse with this error; no work is returned.
+    Refuse(Error),
+}
+
+/// The ttrpc code and text of one refusal.
+#[derive(Clone, Drop)]
+pub struct ErrorReport {
+    /// The ttrpc status code.
+    pub code: u32,
+    /// The message text.
+    pub text: Vec<u8>,
+}
+
+/// The status number of one named error (inventory §2.7, plan §3.5):
+/// NOT_FOUND for a missing process/exec id, INVALID_ARGUMENT for a missing
+/// container, PERMISSION_DENIED for a policy (or admission) refusal, and
+/// INTERNAL for everything else. UNAVAILABLE and UNIMPLEMENTED keep the
+/// cases the baseline has today.
+pub fn status_code(error: Error) -> u32
+    ensures { result ≡ specs.status_code error }
+{
+    match error {
+        Error::MissingProcess => 5,
+        Error::MissingContainer => 3,
+        Error::PolicyRefused => 7,
+        Error::AdmissionRefused => 7,
+        Error::Unavailable => 14,
+        Error::Unimplemented => 12,
+        Error::FeatureRefused => 13,
+        Error::InvalidState => 13,
+        Error::AlreadyExists => 13,
+        Error::Internal => 13,
+    }
+}
+
+/// One error's code and message text. Everything not mapped to a specific
+/// code crosses as INTERNAL with text.
+pub fn error_report(error: Error) -> ErrorReport
+    ensures { result.code ≡ specs.status_code error }
+{
+    let text = match error {
+        Error::MissingProcess => bytes_of(b"unknown process or exec id"),
+        Error::MissingContainer => bytes_of(b"unknown container id"),
+        Error::PolicyRefused => bytes_of(b"request refused by policy"),
+        Error::AdmissionRefused => bytes_of(b"request refused by deploy admission"),
+        Error::Unavailable => bytes_of(b"service unavailable"),
+        Error::Unimplemented => bytes_of(b"method unimplemented"),
+        Error::FeatureRefused => bytes_of(b"feature refused by this agent"),
+        Error::InvalidState => bytes_of(b"invalid state for the operation"),
+        Error::AlreadyExists => bytes_of(b"container already exists"),
+        Error::Internal => bytes_of(b"internal error"),
+    };
+    ErrorReport {
+        code: status_code(error),
+        text: text,
+    }
+}
+
+fn bytes_of(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &byte in bytes {
+        out.push(byte);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// Refused-by-design features (plan §3.6, Q7). Nothing here is silently
+// ignored: each setting or request that needs one of these is refused with
+// the feature's name. `agent.trace` is the one exception: logged and
+// ignored.
+
+/// A feature left out of this phase by plan §3.6.
+#[derive(Clone, Copy)]
+pub enum Feature {
+    /// Tracing spans over vsock (`agent.trace` is the exception in `Setting`).
+    Tracing,
+    /// The memory agent.
+    MemoryAgent,
+    /// The debug console shell.
+    DebugConsole,
+    /// CDI devices.
+    CdiDevices,
+    /// VFIO devices.
+    VfioDevices,
+    /// dm-verity layers.
+    DmVerity,
+    /// Init data found on a disk (stops the agent rather than continuing).
+    InitData,
+    /// The confidential guest components and their data hub.
+    ConfidentialComponents,
+    /// Guest image pull through the data hub.
+    GuestImagePull,
+    /// Sealed secrets through the data hub.
+    SealedSecrets,
+    /// The UpdateEphemeralMounts method (outside the freeze).
+    UpdateEphemeralMounts,
+    /// The RemoveStaleVirtiofsShareMounts method (outside the freeze).
+    RemoveStaleVirtiofsShareMounts,
+    /// The MemAgentMemcgSet method (outside the freeze).
+    MemAgentMemcgSet,
+    /// The MemAgentCompactSet method (outside the freeze).
+    MemAgentCompactSet,
+    /// The MemHotplugByProbe method (outside the freeze).
+    MemHotplugByProbe,
+}
+
+/// A setting that asks for a feature of plan §3.6.
+#[derive(Clone, Copy)]
+pub enum Setting {
+    /// `agent.trace`: the one exception — logged and ignored.
+    AgentTrace,
+    /// Any other setting that needs a feature: refused with its name.
+    RequiresFeature(Feature),
+}
+
+/// What the daemon does with a setting.
+#[derive(Clone, Copy)]
+pub enum SettingAction {
+    /// Log it and continue; never refuse (agent.trace).
+    IgnoreAndLog,
+    /// Refuse, naming this feature.
+    RefuseFeature(Feature),
+}
+
+/// The name of a refused feature, for the refusal text and tests.
+pub fn feature_name(feature: Feature) -> Vec<u8> {
+    match feature {
+        Feature::Tracing => bytes_of(b"tracing"),
+        Feature::MemoryAgent => bytes_of(b"memory agent"),
+        Feature::DebugConsole => bytes_of(b"debug console"),
+        Feature::CdiDevices => bytes_of(b"CDI devices"),
+        Feature::VfioDevices => bytes_of(b"VFIO devices"),
+        Feature::DmVerity => bytes_of(b"dm-verity layers"),
+        Feature::InitData => bytes_of(b"init data"),
+        Feature::ConfidentialComponents => bytes_of(b"confidential guest components"),
+        Feature::GuestImagePull => bytes_of(b"guest image pull"),
+        Feature::SealedSecrets => bytes_of(b"sealed secrets"),
+        Feature::UpdateEphemeralMounts => bytes_of(b"UpdateEphemeralMounts"),
+        Feature::RemoveStaleVirtiofsShareMounts => bytes_of(b"RemoveStaleVirtiofsShareMounts"),
+        Feature::MemAgentMemcgSet => bytes_of(b"MemAgentMemcgSet"),
+        Feature::MemAgentCompactSet => bytes_of(b"MemAgentCompactSet"),
+        Feature::MemHotplugByProbe => bytes_of(b"MemHotplugByProbe"),
+    }
+}
+
+/// The refusal for a feature left out of this phase, naming it.
+pub fn refuse_feature(feature: Feature) -> ErrorReport {
+    ErrorReport {
+        code: CODE_INTERNAL,
+        text: feature_name(feature),
+    }
+}
+
+/// What to do with one setting. `agent.trace` is logged and ignored;
+/// every setting that needs a left-out feature is refused by name.
+pub fn setting_action(setting: Setting) -> SettingAction {
+    match setting {
+        Setting::AgentTrace => SettingAction::IgnoreAndLog,
+        Setting::RequiresFeature(feature) => SettingAction::RefuseFeature(feature),
+    }
+}
+
+/// The feature a method needs, for the five methods outside the freeze.
+pub fn method_feature(method: u16) -> Option<Feature> {
+    if method == METHOD_UPDATE_EPHEMERAL_MOUNTS {
+        Some(Feature::UpdateEphemeralMounts)
+    } else if method == METHOD_REMOVE_STALE_VIRTIOFS_SHARE_MOUNTS {
+        Some(Feature::RemoveStaleVirtiofsShareMounts)
+    } else if method == METHOD_MEM_AGENT_MEMCG_SET {
+        Some(Feature::MemAgentMemcgSet)
+    } else if method == METHOD_MEM_AGENT_COMPACT_SET {
+        Some(Feature::MemAgentCompactSet)
+    } else if method == METHOD_MEM_HOTPLUG_BY_PROBE {
+        Some(Feature::MemHotplugByProbe)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------
+// The gate (plan §3.2). Answers arrive as data; this function never asks
+// for one and never performs the work. It returns the ordered steps and the
+// decision.
+
+/// The baseline's exchange timeout with the verdict server (plan §3.2).
+/// A timeout reaches this core as `Answer::Timeout` and is a denial.
+pub const EXCHANGE_TIMEOUT_SECS: u64 = 5;
+
+/// One gate answer. Only `Pass` allows; every other value — a refusal, a
+/// missing answer, and every fault the baseline treats as a denial — is a
+/// denial.
+#[derive(Clone, Copy)]
+pub enum Answer {
+    /// The gate allowed the request.
+    Pass,
+    /// The gate refused the request.
+    Deny,
+    /// No answer is in yet.
+    Missing,
+    /// The verdict server is not running.
+    NoServer,
+    /// No answer came within the 5 s exchange timeout.
+    Timeout,
+    /// The reply carried another question's sequence byte.
+    WrongSequence,
+    /// Extra bytes followed the reply.
+    ExtraBytes,
+    /// The helper (verdictd or policyd) died.
+    DeadHelper,
+}
+
+/// Which service method a gate is for. Health is outside the gate.
+#[derive(Clone, Copy)]
+pub enum RequestKind {
+    /// A method of `AgentService`, by its number (0..42).
+    Agent(u16),
+    /// Health `Check`: outside the gate.
+    HealthCheck,
+    /// Health `Version`: outside the gate.
+    HealthVersion,
+    /// A service or method the agent does not know: refused without asking.
+    UnknownRequest,
+}
+
+/// The answers one gate decision is made from. `admission` is used only for
+/// CreateContainer; `read_ok` only for ReadStdout/ReadStderr; `work_ok` only
+/// after the gates passed.
+#[derive(Clone, Copy)]
+pub struct GateAnswers {
+    /// The verdict server's answer for the method kind.
+    pub verdict: Answer,
+    /// The content policy's answer for the request.
+    pub policy: Answer,
+    /// The deploy admission answer (CreateContainer only).
+    pub admission: Answer,
+    /// Whether ReadStdout/ReadStderr's read succeeded (read-first paths).
+    pub read_ok: bool,
+    /// Whether the work itself succeeded (for the policy state commit).
+    pub work_ok: bool,
+}
+
+/// One step of the ordered gate plan, returned as data.
+#[derive(Clone, Copy)]
+pub enum Step {
+    /// Check the verdict answer (method kind).
+    VerdictStep,
+    /// Check the content policy answer.
+    PolicyStep,
+    /// Check deploy admission (CreateContainer only).
+    AdmissionStep,
+    /// Perform the request's work.
+    WorkStep,
+    /// Commit the policy state change (four state-changing requests, after success).
+    CommitStep,
+    /// Read the stream (ReadStdout/ReadStderr only, before the policy ask).
+    ReadStreamStep,
+    /// Ask the content policy after the read (ReadStdout/ReadStderr only).
+    AskPolicyStep,
+    /// Empty the returned data because the policy refused after the read.
+    RedactStep,
+}
+
+/// What the shell does with one gate plan.
+#[derive(Clone, Drop)]
+pub struct GatePlan {
+    /// Whether to do the work (or, on the read-first path, whether the read
+    /// may be returned), or the refusal.
+    pub decision: Decision,
+    /// The gates/steps in the order they were decided and must run.
+    pub steps: Vec<Step>,
+    /// Whether the read data must be emptied on the way out (ReadStdout/ReadStderr
+    /// policy refusal). Always false otherwise.
+    pub redact: bool,
+    /// The refused feature, when the refusal is a left-out feature.
+    pub feature: Option<Feature>,
+}
+
+fn answer_pass(answer: Answer) -> bool
+    ensures { result ≡ specs.answer_passes answer }
+{
+    match answer {
+        Answer::Pass => true,
+        Answer::Deny => false,
+        Answer::Missing => false,
+        Answer::NoServer => false,
+        Answer::Timeout => false,
+        Answer::WrongSequence => false,
+        Answer::ExtraBytes => false,
+        Answer::DeadHelper => false,
+    }
+}
+
+fn method_requires_admission(method: u16) -> bool
+    ensures { result ≡ specs.needs_admission method }
+{
+    method == METHOD_CREATE_CONTAINER
+}
+
+fn method_is_stateful(method: u16) -> bool
+    ensures { result ≡ specs.stateful method }
+{
+    if method == METHOD_CREATE_CONTAINER {
+        true
+    } else if method == METHOD_REMOVE_CONTAINER {
+        true
+    } else if method == METHOD_EXEC_PROCESS {
+        true
+    } else {
+        method == METHOD_CREATE_SANDBOX
+    }
+}
+
+fn method_outside_freeze(method: u16) -> bool
+    ensures { result ≡ specs.outside_freeze method }
+{
+    if method == METHOD_UPDATE_EPHEMERAL_MOUNTS {
+        true
+    } else if method == METHOD_REMOVE_STALE_VIRTIOFS_SHARE_MOUNTS {
+        true
+    } else if method == METHOD_MEM_AGENT_MEMCG_SET {
+        true
+    } else if method == METHOD_MEM_AGENT_COMPACT_SET {
+        true
+    } else {
+        method == METHOD_MEM_HOTPLUG_BY_PROBE
+    }
+}
+
+fn method_is_stream_read(method: u16) -> bool
+    ensures { result ≡ specs.stream_method method }
+{
+    if method == METHOD_READ_STDOUT {
+        true
+    } else {
+        method == METHOD_READ_STDERR
+    }
+}
+
+fn singleton_step(step: Step) -> Vec<Step>
+    ensures { result ≡ [ step ] }
+{
+    let mut steps: Vec<Step> = Vec::new();
+    steps.push(step);
+    steps
+}
+
+fn plan_refused(error: Error) -> GatePlan
+    ensures decision { result.decision ≡ types.Refuse error }
+    ensures steps { result.steps ≡ [] }
+    ensures redaction { result.redact ≡ false }
+{
+    GatePlan {
+        decision: Decision::Refuse(error),
+        steps: Vec::new(),
+        redact: false,
+        feature: None,
+    }
+}
+
+/// The read-first path of ReadStdout/ReadStderr: verdict first, then the
+/// read, then the content policy; a non-Pass policy answer redacts the data
+/// and still returns success (the baseline's shape).
+fn gate_read_stream(answers: GateAnswers) -> GatePlan
+    ensures decision { result.decision ≡ specs.read_decision answers }
+    ensures steps { result.steps ≡ specs.read_steps answers }
+    ensures redaction { result.redact ≡ specs.read_redact answers }
+{
+    let mut steps: Vec<Step> = Vec::new();
+    steps.push(Step::VerdictStep);
+    if !answer_pass(answers.verdict) {
+        return GatePlan {
+            decision: Decision::Refuse(Error::PolicyRefused),
+            steps: steps,
+            redact: false,
+            feature: None,
+        };
+    }
+    steps.push(Step::ReadStreamStep);
+    if !answers.read_ok {
+        return GatePlan {
+            decision: Decision::Refuse(Error::Internal),
+            steps: steps,
+            redact: false,
+            feature: None,
+        };
+    }
+    steps.push(Step::AskPolicyStep);
+    if !answer_pass(answers.policy) {
+        steps.push(Step::RedactStep);
+        return GatePlan {
+            decision: Decision::Admit,
+            steps: steps,
+            redact: true,
+            feature: None,
+        };
+    }
+    GatePlan {
+        decision: Decision::Admit,
+        steps: steps,
+        redact: false,
+        feature: None,
+    }
+}
+
+/// The ordinary gate order: verdict, content policy, deploy admission
+/// (CreateContainer only), work, and policy state commit (four requests,
+/// after success).
+fn gate_work(method: u16, answers: GateAnswers) -> GatePlan
+    ensures decision { result.decision ≡ specs.work_decision method answers }
+    ensures steps { result.steps ≡ specs.work_steps method answers }
+    ensures redaction { result.redact ≡ specs.work_redact method answers }
+{
+    let mut steps: Vec<Step> = Vec::new();
+    steps.push(Step::VerdictStep);
+    if !answer_pass(answers.verdict) {
+        return GatePlan {
+            decision: Decision::Refuse(Error::PolicyRefused),
+            steps: steps,
+            redact: false,
+            feature: None,
+        };
+    }
+    steps.push(Step::PolicyStep);
+    if !answer_pass(answers.policy) {
+        return GatePlan {
+            decision: Decision::Refuse(Error::PolicyRefused),
+            steps: steps,
+            redact: false,
+            feature: None,
+        };
+    }
+    if method_requires_admission(method) {
+        steps.push(Step::AdmissionStep);
+        if !answer_pass(answers.admission) {
+            return GatePlan {
+                decision: Decision::Refuse(Error::AdmissionRefused),
+                steps: steps,
+                redact: false,
+                feature: None,
+            };
+        }
+    }
+    steps.push(Step::WorkStep);
+    if !answers.work_ok {
+        return GatePlan {
+            decision: Decision::Refuse(Error::Internal),
+            steps: steps,
+            redact: false,
+            feature: None,
+        };
+    }
+    if method_is_stateful(method) {
+        steps.push(Step::CommitStep);
+    }
+    GatePlan {
+        decision: Decision::Admit,
+        steps: steps,
+        redact: false,
+        feature: None,
+    }
+}
+
+fn gate_agent(method: u16, answers: GateAnswers) -> GatePlan
+    ensures decision { result.decision ≡ specs.agent_decision method answers }
+    ensures steps { result.steps ≡ specs.agent_steps method answers }
+    ensures redaction { result.redact ≡ specs.agent_redact method answers }
+{
+    if method < METHOD_COUNT {
+        if method == METHOD_SET_POLICY {
+            return plan_refused(Error::PolicyRefused);
+        }
+        if method_outside_freeze(method) {
+            return GatePlan {
+                decision: Decision::Refuse(Error::FeatureRefused),
+                steps: Vec::new(),
+                redact: false,
+                feature: method_feature(method),
+            };
+        }
+        if method_is_stream_read(method) {
+            return gate_read_stream(answers);
+        }
+        return gate_work(method, answers);
+    }
+    plan_refused(Error::PolicyRefused)
+}
+
+/// The gate decision and ordered step list for one request, from the
+/// answers already in. Returns no work until every gate the request needs
+/// has answered `Pass`; every fault stays a denial. Health is outside the
+/// gate.
+pub fn gate_plan(kind: RequestKind, answers: GateAnswers) -> GatePlan
+    ensures decision { result.decision ≡ specs.plan_decision kind answers }
+    ensures steps { result.steps ≡ specs.plan_steps kind answers }
+    ensures redaction { result.redact ≡ specs.plan_redact kind answers }
+{
+    match kind {
+        RequestKind::HealthCheck => GatePlan {
+            decision: Decision::Admit,
+            steps: singleton_step(Step::WorkStep),
+            redact: false,
+            feature: None,
+        },
+        RequestKind::HealthVersion => GatePlan {
+            decision: Decision::Admit,
+            steps: singleton_step(Step::WorkStep),
+            redact: false,
+            feature: None,
+        },
+        RequestKind::UnknownRequest => plan_refused(Error::PolicyRefused),
+        RequestKind::Agent(method) => gate_agent(method, answers),
+    }
+}
+
+/// The refusal report for one plan: `None` when the plan admits; otherwise the
+/// named error's code and text. A refused feature is named from the plan's
+/// `feature` field, never a generic text.
+pub fn refusal_report(plan: &GatePlan) -> Option<ErrorReport> {
+    match plan.decision {
+        Decision::Admit => None,
+        Decision::Refuse(error) => match error {
+            Error::FeatureRefused => match &plan.feature {
+                Some(feature) => Some(refuse_feature(*feature)),
+                None => Some(error_report(Error::FeatureRefused)),
+            },
+            _ => Some(error_report(error)),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------
+// The sandbox state machine as data. No function here opens anything;
+// shell-supplied ids, pids and exit codes arrive as values, and state
+// transitions and shutdown orders leave as data.
+
+/// Container states.
+#[derive(Clone, Copy)]
+pub enum ContainerState {
+    /// Created, not started.
+    ContainerCreated,
+    /// Running (started).
+    ContainerRunning,
+    /// Paused (frozen).
+    ContainerPaused,
+    /// Stopped (destroyed).
+    ContainerStopped,
+}
+
+/// Process states.
+#[derive(Clone, Copy)]
+pub enum ProcessState {
+    /// Created, not started (or not yet running).
+    ProcessCreated,
+    /// Running.
+    ProcessRunning,
+    /// Exited (stopped); the exit code is final.
+    ProcessStopped,
+}
+
+/// One container.
+#[derive(Clone, Drop)]
+pub struct Container {
+    /// The container's id.
+    pub id: u64,
+    /// Its state.
+    pub state: ContainerState,
+}
+
+/// One process. It names its container, its exec id, the shell's pid handle
+/// and its state; its waiters and final exit code live here too.
+#[derive(Clone, Drop)]
+pub struct Process {
+    /// The container the process belongs to.
+    pub container_id: u64,
+    /// The process's exec id (allocated unique and never reused).
+    pub exec_id: u64,
+    /// The shell's pid handle.
+    pub pid: u32,
+    /// Its state.
+    pub state: ProcessState,
+    /// The exit code once stopped (0 before).
+    pub exit_code: u32,
+    /// Waiters parked on this process; all receive the same exit.
+    pub waiters: Vec<u32>,
+}
+
+/// The sandbox state as data: one sandbox, its containers, its processes,
+/// the monotonic exec-id allocator, the OOM event queue, the pause keeper
+/// flag and the daemon-exit flag.
+#[derive(Clone, Drop)]
+pub struct Sandbox {
+    /// The sandbox id.
+    pub id: u64,
+    /// Whether the sandbox was created and not yet destroyed.
+    pub running: bool,
+    /// The containers, in creation order.
+    pub containers: Vec<Container>,
+    /// The processes.
+    pub processes: Vec<Process>,
+    /// The next exec id. It only grows, so an exec id is unique and never reused.
+    pub next_exec_id: u64,
+    /// The FIFO queue of OOM events (container ids).
+    pub oom_events: Vec<u64>,
+    /// Whether the OOM queue is closed (DestroySandbox).
+    pub oom_closed: bool,
+    /// Whether the shared-PID-namespace pause keeper is running.
+    pub pause_keeper_running: bool,
+    /// Whether DestroySandbox told the daemon to exit.
+    pub daemon_exit: bool,
+}
+
+/// A state transition's outcome.
+#[derive(Clone, Copy)]
+pub enum Outcome {
+    /// The transition happened.
+    Done,
+    /// The transition was refused with this error.
+    Refused(Error),
+}
+
+/// What WaitProcess found.
+#[derive(Clone, Copy)]
+pub enum WaitResult {
+    /// The process has not exited; the waiter is now parked.
+    WaitPending,
+    /// The process exited with this code (all waiters see the same code).
+    WaitExited(u32),
+    /// The wait was refused (unknown container or process).
+    WaitRefused(Error),
+}
+
+/// What CreateProcess found.
+#[derive(Clone, Copy)]
+pub enum CreateResult {
+    /// The process was created with this allocated exec id.
+    CreateCreated(u64),
+    /// The create was refused.
+    CreateRefused(Error),
+}
+
+/// What ExitProcess reported.
+#[derive(Clone, Drop)]
+pub struct ExitOutcome {
+    /// Whether the exit was recorded.
+    pub outcome: Outcome,
+    /// The exit code (0 when refused).
+    pub code: u32,
+    /// The waiters woken by this exit (all receive the same code).
+    pub waiters: Vec<u32>,
+}
+
+/// What GetOOMEvent finds in the queue.
+#[derive(Clone, Copy)]
+pub enum OomPoll {
+    /// The next event (a container id), in FIFO order.
+    OomEvent(u64),
+    /// No event is queued and the queue is open.
+    OomPending,
+    /// The queue is closed (DestroySandbox).
+    OomClosed,
+}
+
+/// One step of DestroySandbox's shutdown order.
+#[derive(Clone, Copy)]
+pub enum ShutdownStep {
+    /// Destroy every container.
+    DestroyContainersStep,
+    /// Stop the shared-PID-namespace pause keeper.
+    StopPauseKeeperStep,
+    /// Close the OOM event queue.
+    CloseOomQueueStep,
+    /// Tell the daemon to exit.
+    TellDaemonExitStep,
+}
+
+/// The result of DestroySandbox: every container id destroyed (in order)
+/// and the shutdown steps in order.
+#[derive(Clone, Drop)]
+pub struct Shutdown {
+    /// The containers that were destroyed, in creation order.
+    pub containers: Vec<u64>,
+    /// The ordered shutdown steps.
+    pub steps: Vec<ShutdownStep>,
+}
+
+/// A fresh empty sandbox with no containers or processes, an open OOM
+/// queue, no pause keeper running, and the daemon not told to exit.
+pub fn new_sandbox(id: u64) -> Sandbox {
+    Sandbox {
+        id: id,
+        running: false,
+        containers: Vec::new(),
+        processes: Vec::new(),
+        next_exec_id: 0,
+        oom_events: Vec::new(),
+        oom_closed: false,
+        pause_keeper_running: false,
+        daemon_exit: false,
+    }
+}
+
+/// The index of the container with this id, if there is one.
+pub fn find_container(state: &Sandbox, id: u64) -> Option<usize>
+    ensures { elim result [ Some index ↦ index < length state.now.containers | None ↦ ⊤ ] }
+{
+    let mut found: Option<usize> = None;
+    for i in 0..state.containers.len() {
+        if state.containers[i].id == id {
+            found = Some(i);
+        }
+    }
+    if let Some(index) = found {
+        if index < state.containers.len() {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// The index of the process with this container id and exec id, if there is one.
+pub fn find_process(state: &Sandbox, container_id: u64, exec_id: u64) -> Option<usize>
+    ensures { elim result [ Some index ↦ index < length state.now.processes | None ↦ ⊤ ] }
+{
+    let mut found: Option<usize> = None;
+    for i in 0..state.processes.len() {
+        if state.processes[i].container_id == container_id && state.processes[i].exec_id == exec_id {
+            found = Some(i);
+        }
+    }
+    if let Some(index) = found {
+        if index < state.processes.len() {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn has_waiter(waiters: &[u32], waiter: u32) -> bool {
+    let mut found = false;
+    for &w in waiters {
+        if w == waiter {
+            found = true;
+        }
+    }
+    found
+}
+
+/// Start the sandbox (CreateSandbox's state effect). Refused if already running.
+pub fn start_sandbox(state: &mut Sandbox) -> Outcome {
+    if state.running {
+        return Outcome::Refused(Error::InvalidState);
+    }
+    state.running = true;
+    Outcome::Done
+}
+
+/// Start the shared-PID-namespace pause keeper. Refused if already running.
+pub fn start_pause_keeper(state: &mut Sandbox) -> Outcome {
+    if state.pause_keeper_running {
+        return Outcome::Refused(Error::InvalidState);
+    }
+    state.pause_keeper_running = true;
+    Outcome::Done
+}
+
+/// Create a container in the Created state. A duplicate id is refused.
+pub fn create_container(state: &mut Sandbox, container_id: u64) -> Outcome {
+    if find_container(state, container_id).is_some() {
+        return Outcome::Refused(Error::AlreadyExists);
+    }
+    state.containers.push(Container {
+        id: container_id,
+        state: ContainerState::ContainerCreated,
+    });
+    Outcome::Done
+}
+
+/// Start a created container: Created -> Running. Any other current state is invalid.
+pub fn start_container(state: &mut Sandbox, container_id: u64) -> Outcome {
+    let index = match find_container(state, container_id) {
+        Some(index) => index,
+        None => return Outcome::Refused(Error::MissingContainer),
+    };
+    if matches!(state.containers[index].state, ContainerState::ContainerCreated) {
+        state.containers[index].state = ContainerState::ContainerRunning;
+        Outcome::Done
+    } else {
+        Outcome::Refused(Error::InvalidState)
+    }
+}
+
+/// Pause a container: Created or Running -> Paused. Any other state is invalid.
+pub fn pause_container(state: &mut Sandbox, container_id: u64) -> Outcome {
+    let index = match find_container(state, container_id) {
+        Some(index) => index,
+        None => return Outcome::Refused(Error::MissingContainer),
+    };
+    let allowed = matches!(state.containers[index].state, ContainerState::ContainerRunning)
+        || matches!(state.containers[index].state, ContainerState::ContainerCreated);
+    if allowed {
+        state.containers[index].state = ContainerState::ContainerPaused;
+        Outcome::Done
+    } else {
+        Outcome::Refused(Error::InvalidState)
+    }
+}
+
+/// Resume a paused container: Paused -> Running. Any other state is invalid.
+pub fn resume_container(state: &mut Sandbox, container_id: u64) -> Outcome {
+    let index = match find_container(state, container_id) {
+        Some(index) => index,
+        None => return Outcome::Refused(Error::MissingContainer),
+    };
+    if matches!(state.containers[index].state, ContainerState::ContainerPaused) {
+        state.containers[index].state = ContainerState::ContainerRunning;
+        Outcome::Done
+    } else {
+        Outcome::Refused(Error::InvalidState)
+    }
+}
+
+/// Stop a container and every process in it. Idempotent once stopped; an
+/// unknown container is INVALID_ARGUMENT.
+pub fn stop_container(state: &mut Sandbox, container_id: u64) -> Outcome {
+    let index = match find_container(state, container_id) {
+        Some(index) => index,
+        None => return Outcome::Refused(Error::MissingContainer),
+    };
+    state.containers[index].state = ContainerState::ContainerStopped;
+    let mut next_processes: Vec<Process> = Vec::new();
+    for i in 0..state.processes.len() {
+        let mut process = state.processes[i].clone();
+        if process.container_id == container_id {
+            if !matches!(process.state, ProcessState::ProcessStopped) {
+                process.state = ProcessState::ProcessStopped;
+                process.exit_code = 137;
+            }
+        }
+        next_processes.push(process);
+    }
+    state.processes = next_processes;
+    Outcome::Done
+}
+
+/// Remove a container and its processes. Works for an unregistered
+/// container too (the baseline's cleanup path): always succeeds.
+pub fn remove_container(state: &mut Sandbox, container_id: u64) -> Outcome {
+    match find_container(state, container_id) {
+        Some(index) => {
+            let _ = state.containers.remove(index);
+        }
+        None => {}
+    }
+    let mut kept: Vec<Process> = Vec::new();
+    for i in 0..state.processes.len() {
+        if state.processes[i].container_id != container_id {
+            kept.push(state.processes[i].clone());
+        }
+    }
+    state.processes = kept;
+    Outcome::Done
+}
+
+/// Allocate the next exec id. Monotonic and never reused; `None` at the
+/// u64 limit (never wrapping, so an old id can never come back).
+pub fn allocate_exec_id(state: &mut Sandbox) -> Option<u64> {
+    if state.next_exec_id == u64::MAX {
+        return None;
+    }
+    let exec_id = state.next_exec_id;
+    state.next_exec_id = exec_id + 1;
+    Some(exec_id)
+}
+
+/// Create a process in a Created or Running container, allocating its
+/// unique, never-reused exec id.
+pub fn create_process(state: &mut Sandbox, container_id: u64, pid: u32) -> CreateResult {
+    let index = match find_container(state, container_id) {
+        Some(index) => index,
+        None => return CreateResult::CreateRefused(Error::MissingContainer),
+    };
+    let allowed = matches!(state.containers[index].state, ContainerState::ContainerCreated)
+        || matches!(state.containers[index].state, ContainerState::ContainerRunning);
+    if !allowed {
+        return CreateResult::CreateRefused(Error::InvalidState);
+    }
+    match allocate_exec_id(state) {
+        Some(exec_id) => {
+            state.processes.push(Process {
+                container_id: container_id,
+                exec_id: exec_id,
+                pid: pid,
+                state: ProcessState::ProcessCreated,
+                exit_code: 0,
+                waiters: Vec::new(),
+            });
+            CreateResult::CreateCreated(exec_id)
+        }
+        None => CreateResult::CreateRefused(Error::Internal),
+    }
+}
+
+/// Start a created process: Created -> Running. Any other state is invalid,
+/// and the container must not be paused or stopped.
+pub fn start_process(state: &mut Sandbox, container_id: u64, exec_id: u64) -> Outcome {
+    let cindex = match find_container(state, container_id) {
+        Some(index) => index,
+        None => return Outcome::Refused(Error::MissingContainer),
+    };
+    let container_ok = matches!(state.containers[cindex].state, ContainerState::ContainerCreated)
+        || matches!(state.containers[cindex].state, ContainerState::ContainerRunning);
+    if !container_ok {
+        return Outcome::Refused(Error::InvalidState);
+    }
+    let index = match find_process(state, container_id, exec_id) {
+        Some(index) => index,
+        None => return Outcome::Refused(Error::MissingProcess),
+    };
+    if matches!(state.processes[index].state, ProcessState::ProcessCreated) {
+        state.processes[index].state = ProcessState::ProcessRunning;
+        Outcome::Done
+    } else {
+        Outcome::Refused(Error::InvalidState)
+    }
+}
+
+/// Record a process exit. The first exit is final (code and state); a
+/// second exit is invalid. Returns every waiter parked on the process so
+/// the shell can wake them all with the same code.
+pub fn exit_process(
+    state: &mut Sandbox,
+    container_id: u64,
+    exec_id: u64,
+    code: u32,
+) -> ExitOutcome {
+    if find_container(state, container_id).is_none() {
+        return ExitOutcome {
+            outcome: Outcome::Refused(Error::MissingContainer),
+            code: 0,
+            waiters: Vec::new(),
+        };
+    }
+    let index = match find_process(state, container_id, exec_id) {
+        Some(index) => index,
+        None => {
+            return ExitOutcome {
+                outcome: Outcome::Refused(Error::MissingProcess),
+                code: 0,
+                waiters: Vec::new(),
+            };
+        }
+    };
+    if matches!(state.processes[index].state, ProcessState::ProcessStopped) {
+        return ExitOutcome {
+            outcome: Outcome::Refused(Error::InvalidState),
+            code: 0,
+            waiters: Vec::new(),
+        };
+    }
+    state.processes[index].state = ProcessState::ProcessStopped;
+    state.processes[index].exit_code = code;
+    let waiters = state.processes[index].waiters.clone();
+    ExitOutcome {
+        outcome: Outcome::Done,
+        code: code,
+        waiters: waiters,
+    }
+}
+
+/// Park on a process until it exits. A live process adds this waiter and
+/// returns Pending; a stopped process returns its exit code to every
+/// waiter, so parallel waiters all receive the same exit.
+pub fn wait_process(
+    state: &mut Sandbox,
+    container_id: u64,
+    exec_id: u64,
+    waiter: u32,
+) -> WaitResult {
+    if find_container(state, container_id).is_none() {
+        return WaitResult::WaitRefused(Error::MissingContainer);
+    }
+    let index = match find_process(state, container_id, exec_id) {
+        Some(index) => index,
+        None => return WaitResult::WaitRefused(Error::MissingProcess),
+    };
+    if matches!(state.processes[index].state, ProcessState::ProcessStopped) {
+        return WaitResult::WaitExited(state.processes[index].exit_code);
+    }
+    let already = has_waiter(&state.processes[index].waiters, waiter);
+    if !already {
+        state.processes[index].waiters.push(waiter);
+    }
+    WaitResult::WaitPending
+}
+
+/// Queue an OOM event (a container id) at the back of the FIFO queue.
+/// Refused once DestroySandbox closed the queue, or for an unknown container.
+pub fn push_oom(state: &mut Sandbox, container_id: u64) -> Outcome {
+    if state.oom_closed {
+        return Outcome::Refused(Error::Unavailable);
+    }
+    if find_container(state, container_id).is_none() {
+        return Outcome::Refused(Error::MissingContainer);
+    }
+    state.oom_events.push(container_id);
+    Outcome::Done
+}
+
+/// Take the next OOM event from the front of the FIFO queue, or report it
+/// pending or closed.
+pub fn pop_oom(state: &mut Sandbox) -> OomPoll {
+    if state.oom_events.len() > 0 {
+        let id = state.oom_events.remove(0);
+        OomPoll::OomEvent(id)
+    } else if state.oom_closed {
+        OomPoll::OomClosed
+    } else {
+        OomPoll::OomPending
+    }
+}
+
+/// Destroy the sandbox: destroy every container (and stop their
+/// processes), stop the pause keeper, close the OOM queue, and tell the
+/// daemon to exit — in that order (plan §3.2, inventory §2.4).
+pub fn destroy_sandbox(state: &mut Sandbox) -> Shutdown {
+    let mut containers: Vec<u64> = Vec::new();
+    let mut next_containers: Vec<Container> = Vec::new();
+    for i in 0..state.containers.len() {
+        let mut container = state.containers[i].clone();
+        container.state = ContainerState::ContainerStopped;
+        containers.push(container.id);
+        next_containers.push(container);
+    }
+    state.containers = next_containers;
+    let mut next_processes: Vec<Process> = Vec::new();
+    for i in 0..state.processes.len() {
+        let mut process = state.processes[i].clone();
+        if !matches!(process.state, ProcessState::ProcessStopped) {
+            process.state = ProcessState::ProcessStopped;
+            process.exit_code = 137;
+        }
+        next_processes.push(process);
+    }
+    state.processes = next_processes;
+    state.running = false;
+    state.pause_keeper_running = false;
+    state.oom_events = Vec::new();
+    state.oom_closed = true;
+    state.daemon_exit = true;
+    let mut steps: Vec<ShutdownStep> = Vec::new();
+    steps.push(ShutdownStep::DestroyContainersStep);
+    steps.push(ShutdownStep::StopPauseKeeperStep);
+    steps.push(ShutdownStep::CloseOomQueueStep);
+    steps.push(ShutdownStep::TellDaemonExitStep);
+    Shutdown {
+        containers: containers,
+        steps: steps,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Byte equality (for the named-feature refusal tests).
+
+/// Byte equality, for ids, names and error texts.
+pub fn bytes_eq(left: &[u8], right: &[u8]) -> bool
+    ensures { result ≡ specs.same_bytes left.now right.now }
+{
+    let mut rest = right;
+    let mut same = true;
+    for x in left {
+        match rest.split_first() {
+            Some((y, tail)) => {
+                same = same && *x == *y;
+                rest = tail;
+            }
+            None => same = false,
+        }
+    }
+    same && rest.is_empty()
+}
+
+// ---------------------------------------------------------------------
+// Test helpers.
+
+#[cfg(test)]
+fn passing_answers() -> GateAnswers {
+    GateAnswers {
+        verdict: Answer::Pass,
+        policy: Answer::Pass,
+        admission: Answer::Pass,
+        read_ok: true,
+        work_ok: true,
+    }
+}
+
+#[cfg(test)]
+fn same_feature(left: Feature, right: Feature) -> bool {
+    match left {
+        Feature::Tracing => matches!(right, Feature::Tracing),
+        Feature::MemoryAgent => matches!(right, Feature::MemoryAgent),
+        Feature::DebugConsole => matches!(right, Feature::DebugConsole),
+        Feature::CdiDevices => matches!(right, Feature::CdiDevices),
+        Feature::VfioDevices => matches!(right, Feature::VfioDevices),
+        Feature::DmVerity => matches!(right, Feature::DmVerity),
+        Feature::InitData => matches!(right, Feature::InitData),
+        Feature::ConfidentialComponents => matches!(right, Feature::ConfidentialComponents),
+        Feature::GuestImagePull => matches!(right, Feature::GuestImagePull),
+        Feature::SealedSecrets => matches!(right, Feature::SealedSecrets),
+        Feature::UpdateEphemeralMounts => matches!(right, Feature::UpdateEphemeralMounts),
+        Feature::RemoveStaleVirtiofsShareMounts => matches!(right, Feature::RemoveStaleVirtiofsShareMounts),
+        Feature::MemAgentMemcgSet => matches!(right, Feature::MemAgentMemcgSet),
+        Feature::MemAgentCompactSet => matches!(right, Feature::MemAgentCompactSet),
+        Feature::MemHotplugByProbe => matches!(right, Feature::MemHotplugByProbe),
+    }
+}
+
+#[cfg(test)]
+fn same_gate_step(left: Step, right: Step) -> bool {
+    match left {
+        Step::VerdictStep => matches!(right, Step::VerdictStep),
+        Step::PolicyStep => matches!(right, Step::PolicyStep),
+        Step::AdmissionStep => matches!(right, Step::AdmissionStep),
+        Step::WorkStep => matches!(right, Step::WorkStep),
+        Step::CommitStep => matches!(right, Step::CommitStep),
+        Step::ReadStreamStep => matches!(right, Step::ReadStreamStep),
+        Step::AskPolicyStep => matches!(right, Step::AskPolicyStep),
+        Step::RedactStep => matches!(right, Step::RedactStep),
+    }
+}
+
+#[cfg(test)]
+fn same_shutdown_step(left: ShutdownStep, right: ShutdownStep) -> bool {
+    match left {
+        ShutdownStep::DestroyContainersStep => matches!(right, ShutdownStep::DestroyContainersStep),
+        ShutdownStep::StopPauseKeeperStep => matches!(right, ShutdownStep::StopPauseKeeperStep),
+        ShutdownStep::CloseOomQueueStep => matches!(right, ShutdownStep::CloseOomQueueStep),
+        ShutdownStep::TellDaemonExitStep => matches!(right, ShutdownStep::TellDaemonExitStep),
+    }
+}
+
+#[cfg(test)]
+fn gate_steps_eq(got: &[Step], want: &[Step]) -> bool {
+    let mut rest = want;
+    let mut same = true;
+    for &step in got {
+        match rest.split_first() {
+            Some((expected, tail)) => {
+                same = same && same_gate_step(step, *expected);
+                rest = tail;
+            }
+            None => {
+                same = false;
+            }
+        }
+    }
+    same && rest.is_empty()
+}
+
+#[cfg(test)]
+fn shutdown_steps_eq(got: &[ShutdownStep], want: &[ShutdownStep]) -> bool {
+    let mut rest = want;
+    let mut same = true;
+    for &step in got {
+        match rest.split_first() {
+            Some((expected, tail)) => {
+                same = same && same_shutdown_step(step, *expected);
+                rest = tail;
+            }
+            None => {
+                same = false;
+            }
+        }
+    }
+    same && rest.is_empty()
+}
+
+#[cfg(test)]
+fn has_gate_step(plan: &GatePlan, want: Step) -> bool {
+    let mut found = false;
+    for &step in plan.steps.as_slice() {
+        if same_gate_step(step, want) {
+            found = true;
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+fn same_u64s(left: &[u64], right: &[u64]) -> bool {
+    let mut rest = right;
+    let mut same = true;
+    for &x in left {
+        match rest.split_first() {
+            Some((y, tail)) => {
+                same = same && x == *y;
+                rest = tail;
+            }
+            None => {
+                same = false;
+            }
+        }
+    }
+    same && rest.is_empty()
+}
+
+#[cfg(test)]
+fn same_u32s(left: &[u32], right: &[u32]) -> bool {
+    let mut rest = right;
+    let mut same = true;
+    for &x in left {
+        match rest.split_first() {
+            Some((y, tail)) => {
+                same = same && x == *y;
+                rest = tail;
+            }
+            None => {
+                same = false;
+            }
+        }
+    }
+    same && rest.is_empty()
+}
+
+#[cfg(test)]
+fn container_state(state: &Sandbox, id: u64) -> Option<ContainerState> {
+    let index = match find_container(state, id) {
+        Some(index) => index,
+        None => return None,
+    };
+    Some(state.containers[index].state)
+}
+
+#[cfg(test)]
+fn process_state(state: &Sandbox, container_id: u64, exec_id: u64) -> Option<ProcessState> {
+    let index = match find_process(state, container_id, exec_id) {
+        Some(index) => index,
+        None => return None,
+    };
+    Some(state.processes[index].state)
+}
+
+#[cfg(test)]
+fn process_exit_code(state: &Sandbox, container_id: u64, exec_id: u64) -> Option<u32> {
+    let index = match find_process(state, container_id, exec_id) {
+        Some(index) => index,
+        None => return None,
+    };
+    Some(state.processes[index].exit_code)
+}
+
+#[cfg(test)]
+fn process_pid(state: &Sandbox, container_id: u64, exec_id: u64) -> Option<u32> {
+    let index = match find_process(state, container_id, exec_id) {
+        Some(index) => index,
+        None => return None,
+    };
+    Some(state.processes[index].pid)
+}
+
+// ---------------------------------------------------------------------
+// Tests.
+
+#[test]
+fn error_codes_match_the_mapping()
+    panics_only_if { ⊤ }
+{
+    assert!(status_code(Error::MissingProcess) == CODE_NOT_FOUND);
+    assert!(status_code(Error::MissingContainer) == CODE_INVALID_ARGUMENT);
+    assert!(status_code(Error::PolicyRefused) == CODE_PERMISSION_DENIED);
+    assert!(status_code(Error::AdmissionRefused) == CODE_PERMISSION_DENIED);
+    assert!(status_code(Error::Unavailable) == CODE_UNAVAILABLE);
+    assert!(status_code(Error::Unimplemented) == CODE_UNIMPLEMENTED);
+    assert!(status_code(Error::FeatureRefused) == CODE_INTERNAL);
+    assert!(status_code(Error::InvalidState) == CODE_INTERNAL);
+    assert!(status_code(Error::AlreadyExists) == CODE_INTERNAL);
+    assert!(status_code(Error::Internal) == CODE_INTERNAL);
+    for error in [
+        Error::MissingProcess,
+        Error::MissingContainer,
+        Error::PolicyRefused,
+        Error::AdmissionRefused,
+        Error::Unavailable,
+        Error::Unimplemented,
+        Error::FeatureRefused,
+        Error::InvalidState,
+        Error::AlreadyExists,
+        Error::Internal,
+    ] {
+        let report = error_report(error);
+        assert!(report.code == status_code(error));
+        assert!(report.text.len() > 0);
+    }
+}
+
+#[test]
+fn every_left_out_feature_is_refused_by_name()
+    panics_only_if { ⊤ }
+{
+    for feature in [
+        Feature::Tracing,
+        Feature::MemoryAgent,
+        Feature::DebugConsole,
+        Feature::CdiDevices,
+        Feature::VfioDevices,
+        Feature::DmVerity,
+        Feature::InitData,
+        Feature::ConfidentialComponents,
+        Feature::GuestImagePull,
+        Feature::SealedSecrets,
+        Feature::UpdateEphemeralMounts,
+        Feature::RemoveStaleVirtiofsShareMounts,
+        Feature::MemAgentMemcgSet,
+        Feature::MemAgentCompactSet,
+        Feature::MemHotplugByProbe,
+    ] {
+        let name = feature_name(feature);
+        assert!(name.len() > 0);
+        let report = refuse_feature(feature);
+        assert!(report.code == CODE_INTERNAL);
+        assert!(bytes_eq(&report.text, &name));
+        match setting_action(Setting::RequiresFeature(feature)) {
+            SettingAction::RefuseFeature(got) => assert!(same_feature(got, feature)),
+            _ => panic!(),
+        }
+    }
+    // agent.trace is the one exception: logged and ignored, never refused.
+    assert!(matches!(
+        setting_action(Setting::AgentTrace),
+        SettingAction::IgnoreAndLog
+    ));
+    assert!(bytes_eq(&feature_name(Feature::Tracing), b"tracing"));
+    assert!(bytes_eq(&feature_name(Feature::MemoryAgent), b"memory agent"));
+    assert!(bytes_eq(&feature_name(Feature::DebugConsole), b"debug console"));
+    assert!(bytes_eq(&feature_name(Feature::CdiDevices), b"CDI devices"));
+    assert!(bytes_eq(&feature_name(Feature::VfioDevices), b"VFIO devices"));
+    assert!(bytes_eq(&feature_name(Feature::DmVerity), b"dm-verity layers"));
+    assert!(bytes_eq(&feature_name(Feature::InitData), b"init data"));
+    assert!(bytes_eq(
+        &feature_name(Feature::ConfidentialComponents),
+        b"confidential guest components"
+    ));
+    assert!(bytes_eq(&feature_name(Feature::GuestImagePull), b"guest image pull"));
+    assert!(bytes_eq(&feature_name(Feature::SealedSecrets), b"sealed secrets"));
+    assert!(bytes_eq(
+        &feature_name(Feature::UpdateEphemeralMounts),
+        b"UpdateEphemeralMounts"
+    ));
+    assert!(bytes_eq(
+        &feature_name(Feature::RemoveStaleVirtiofsShareMounts),
+        b"RemoveStaleVirtiofsShareMounts"
+    ));
+    assert!(bytes_eq(&feature_name(Feature::MemAgentMemcgSet), b"MemAgentMemcgSet"));
+    assert!(bytes_eq(&feature_name(Feature::MemAgentCompactSet), b"MemAgentCompactSet"));
+    assert!(bytes_eq(&feature_name(Feature::MemHotplugByProbe), b"MemHotplugByProbe"));
+}
+
+#[test]
+fn the_five_outside_freeze_methods_name_their_feature()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(
+        method_feature(METHOD_UPDATE_EPHEMERAL_MOUNTS),
+        Some(Feature::UpdateEphemeralMounts)
+    ));
+    assert!(matches!(
+        method_feature(METHOD_REMOVE_STALE_VIRTIOFS_SHARE_MOUNTS),
+        Some(Feature::RemoveStaleVirtiofsShareMounts)
+    ));
+    assert!(matches!(
+        method_feature(METHOD_MEM_AGENT_MEMCG_SET),
+        Some(Feature::MemAgentMemcgSet)
+    ));
+    assert!(matches!(
+        method_feature(METHOD_MEM_AGENT_COMPACT_SET),
+        Some(Feature::MemAgentCompactSet)
+    ));
+    assert!(matches!(
+        method_feature(METHOD_MEM_HOTPLUG_BY_PROBE),
+        Some(Feature::MemHotplugByProbe)
+    ));
+    assert!(method_feature(METHOD_CREATE_CONTAINER).is_none());
+    assert!(method_feature(METHOD_SET_POLICY).is_none());
+    assert!(method_feature(METHOD_COUNT).is_none());
+    for method in [
+        METHOD_UPDATE_EPHEMERAL_MOUNTS,
+        METHOD_REMOVE_STALE_VIRTIOFS_SHARE_MOUNTS,
+        METHOD_MEM_AGENT_MEMCG_SET,
+        METHOD_MEM_AGENT_COMPACT_SET,
+        METHOD_MEM_HOTPLUG_BY_PROBE,
+    ] {
+        let plan = gate_plan(RequestKind::Agent(method), passing_answers());
+        assert!(matches!(plan.decision, Decision::Refuse(Error::FeatureRefused)));
+        assert!(gate_steps_eq(plan.steps.as_slice(), &[]));
+        assert!(!plan.redact);
+        match &plan.feature {
+            Some(feature) => match method_feature(method) {
+                Some(expected) => {
+                    assert!(same_feature(*feature, expected));
+                    match refusal_report(&plan) {
+                        Some(report) => {
+                            assert!(report.code == CODE_INTERNAL);
+                            assert!(bytes_eq(&report.text, &feature_name(*feature)));
+                        }
+                        None => panic!(),
+                    }
+                }
+                None => panic!(),
+            },
+            None => panic!(),
+        }
+    }
+}
+
+#[test]
+fn health_is_outside_the_gate()
+    panics_only_if { ⊤ }
+{
+    let denied = GateAnswers {
+        verdict: Answer::Deny,
+        policy: Answer::NoServer,
+        admission: Answer::Timeout,
+        read_ok: false,
+        work_ok: false,
+    };
+    for kind in [RequestKind::HealthCheck, RequestKind::HealthVersion] {
+        let plan = gate_plan(kind, denied);
+        assert!(matches!(plan.decision, Decision::Admit));
+        assert!(gate_steps_eq(plan.steps.as_slice(), &[Step::WorkStep]));
+        assert!(!plan.redact);
+    }
+}
+
+#[test]
+fn unknown_requests_and_set_policy_are_refused_without_asking()
+    panics_only_if { ⊤ }
+{
+    let unknown = gate_plan(RequestKind::UnknownRequest, passing_answers());
+    assert!(matches!(unknown.decision, Decision::Refuse(Error::PolicyRefused)));
+    assert!(gate_steps_eq(unknown.steps.as_slice(), &[]));
+    assert!(!unknown.redact);
+
+    for method in [METHOD_SET_POLICY, METHOD_COUNT, 65535] {
+        let plan = gate_plan(RequestKind::Agent(method), passing_answers());
+        assert!(matches!(plan.decision, Decision::Refuse(Error::PolicyRefused)));
+        assert!(gate_steps_eq(plan.steps.as_slice(), &[]));
+        assert!(!plan.redact);
+        assert!(plan.feature.is_none());
+    }
+}
+
+#[test]
+fn every_verdict_fault_denies_with_no_work()
+    panics_only_if { ⊤ }
+{
+    for fault in [
+        Answer::Deny,
+        Answer::Missing,
+        Answer::NoServer,
+        Answer::Timeout,
+        Answer::WrongSequence,
+        Answer::ExtraBytes,
+        Answer::DeadHelper,
+    ] {
+        let answers = GateAnswers {
+            verdict: fault,
+            policy: Answer::Pass,
+            admission: Answer::Pass,
+            read_ok: true,
+            work_ok: true,
+        };
+        let plan = gate_plan(RequestKind::Agent(METHOD_CREATE_CONTAINER), answers);
+        assert!(matches!(plan.decision, Decision::Refuse(Error::PolicyRefused)));
+        assert!(gate_steps_eq(plan.steps.as_slice(), &[Step::VerdictStep]));
+        assert!(!has_gate_step(&plan, Step::WorkStep));
+        assert!(!has_gate_step(&plan, Step::CommitStep));
+        assert!(!plan.redact);
+    }
+}
+
+#[test]
+fn every_policy_fault_denies_with_no_work()
+    panics_only_if { ⊤ }
+{
+    for fault in [
+        Answer::Deny,
+        Answer::Missing,
+        Answer::NoServer,
+        Answer::Timeout,
+        Answer::WrongSequence,
+        Answer::ExtraBytes,
+        Answer::DeadHelper,
+    ] {
+        let answers = GateAnswers {
+            verdict: Answer::Pass,
+            policy: fault,
+            admission: Answer::Pass,
+            read_ok: true,
+            work_ok: true,
+        };
+        let plan = gate_plan(RequestKind::Agent(METHOD_CREATE_CONTAINER), answers);
+        assert!(matches!(plan.decision, Decision::Refuse(Error::PolicyRefused)));
+        assert!(gate_steps_eq(
+            plan.steps.as_slice(),
+            &[Step::VerdictStep, Step::PolicyStep]
+        ));
+        assert!(!has_gate_step(&plan, Step::WorkStep));
+        assert!(!has_gate_step(&plan, Step::CommitStep));
+        assert!(!plan.redact);
+    }
+}
+
+#[test]
+fn every_admission_fault_denies_create_container_only()
+    panics_only_if { ⊤ }
+{
+    for fault in [
+        Answer::Deny,
+        Answer::Missing,
+        Answer::NoServer,
+        Answer::Timeout,
+        Answer::WrongSequence,
+        Answer::ExtraBytes,
+        Answer::DeadHelper,
+    ] {
+        let answers = GateAnswers {
+            verdict: Answer::Pass,
+            policy: Answer::Pass,
+            admission: fault,
+            read_ok: true,
+            work_ok: true,
+        };
+        let plan = gate_plan(RequestKind::Agent(METHOD_CREATE_CONTAINER), answers);
+        assert!(matches!(plan.decision, Decision::Refuse(Error::AdmissionRefused)));
+        assert!(gate_steps_eq(
+            plan.steps.as_slice(),
+            &[Step::VerdictStep, Step::PolicyStep, Step::AdmissionStep]
+        ));
+        assert!(!has_gate_step(&plan, Step::WorkStep));
+        assert!(!has_gate_step(&plan, Step::CommitStep));
+        assert!(!plan.redact);
+        assert!(status_code(Error::AdmissionRefused) == CODE_PERMISSION_DENIED);
+
+        // Admission is not needed for any other method.
+        let start = gate_plan(RequestKind::Agent(METHOD_START_CONTAINER), answers);
+        assert!(matches!(start.decision, Decision::Admit));
+        assert!(gate_steps_eq(
+            start.steps.as_slice(),
+            &[Step::VerdictStep, Step::PolicyStep, Step::WorkStep]
+        ));
+        assert!(matches!(
+            gate_plan(RequestKind::Agent(METHOD_CREATE_SANDBOX), answers).decision,
+            Decision::Admit
+        ));
+    }
+}
+
+#[test]
+fn create_container_success_has_the_full_order()
+    panics_only_if { ⊤ }
+{
+    let plan = gate_plan(RequestKind::Agent(METHOD_CREATE_CONTAINER), passing_answers());
+    assert!(matches!(plan.decision, Decision::Admit));
+    assert!(gate_steps_eq(
+        plan.steps.as_slice(),
+        &[
+            Step::VerdictStep,
+            Step::PolicyStep,
+            Step::AdmissionStep,
+            Step::WorkStep,
+            Step::CommitStep,
+        ]
+    ));
+    assert!(!plan.redact);
+    assert!(plan.feature.is_none());
+}
+
+#[test]
+fn the_four_state_changing_requests_commit_only_after_success()
+    panics_only_if { ⊤ }
+{
+    for method in [
+        METHOD_CREATE_CONTAINER,
+        METHOD_REMOVE_CONTAINER,
+        METHOD_EXEC_PROCESS,
+        METHOD_CREATE_SANDBOX,
+    ] {
+        let ok = gate_plan(RequestKind::Agent(method), passing_answers());
+        assert!(matches!(ok.decision, Decision::Admit));
+        assert!(has_gate_step(&ok, Step::WorkStep));
+        assert!(has_gate_step(&ok, Step::CommitStep));
+        if method == METHOD_CREATE_CONTAINER {
+            assert!(gate_steps_eq(
+                ok.steps.as_slice(),
+                &[
+                    Step::VerdictStep,
+                    Step::PolicyStep,
+                    Step::AdmissionStep,
+                    Step::WorkStep,
+                    Step::CommitStep,
+                ]
+            ));
+        } else {
+            assert!(gate_steps_eq(
+                ok.steps.as_slice(),
+                &[
+                    Step::VerdictStep,
+                    Step::PolicyStep,
+                    Step::WorkStep,
+                    Step::CommitStep,
+                ]
+            ));
+        }
+
+        let failed = GateAnswers {
+            verdict: Answer::Pass,
+            policy: Answer::Pass,
+            admission: Answer::Pass,
+            read_ok: true,
+            work_ok: false,
+        };
+        let plan = gate_plan(RequestKind::Agent(method), failed);
+        assert!(matches!(plan.decision, Decision::Refuse(Error::Internal)));
+        assert!(has_gate_step(&plan, Step::WorkStep));
+        assert!(!has_gate_step(&plan, Step::CommitStep));
+    }
+    // Non-state-changing requests never commit, success or failure.
+    let start = gate_plan(RequestKind::Agent(METHOD_START_CONTAINER), passing_answers());
+    assert!(matches!(start.decision, Decision::Admit));
+    assert!(gate_steps_eq(
+        start.steps.as_slice(),
+        &[Step::VerdictStep, Step::PolicyStep, Step::WorkStep]
+    ));
+    assert!(!has_gate_step(&start, Step::CommitStep));
+    let failed = GateAnswers {
+        verdict: Answer::Pass,
+        policy: Answer::Pass,
+        admission: Answer::Pass,
+        read_ok: true,
+        work_ok: false,
+    };
+    let plan = gate_plan(RequestKind::Agent(METHOD_START_CONTAINER), failed);
+    assert!(matches!(plan.decision, Decision::Refuse(Error::Internal)));
+    assert!(!has_gate_step(&plan, Step::CommitStep));
+}
+
+#[test]
+fn read_stdout_and_stderr_read_first_then_ask_policy()
+    panics_only_if { ⊤ }
+{
+    for method in [METHOD_READ_STDOUT, METHOD_READ_STDERR] {
+        for fault in [
+            Answer::Deny,
+            Answer::Missing,
+            Answer::NoServer,
+            Answer::Timeout,
+            Answer::WrongSequence,
+            Answer::ExtraBytes,
+            Answer::DeadHelper,
+        ] {
+            // A verdict fault still refuses before the read.
+            let answers = GateAnswers {
+                verdict: fault,
+                policy: Answer::Pass,
+                admission: Answer::Pass,
+                read_ok: true,
+                work_ok: true,
+            };
+            let verdict_plan = gate_plan(RequestKind::Agent(method), answers);
+            assert!(matches!(verdict_plan.decision, Decision::Refuse(Error::PolicyRefused)));
+            assert!(gate_steps_eq(verdict_plan.steps.as_slice(), &[Step::VerdictStep]));
+            assert!(!verdict_plan.redact);
+
+            // A read failure refuses after the read and before asking policy.
+            let read_failed = GateAnswers {
+                verdict: Answer::Pass,
+                policy: Answer::Pass,
+                admission: Answer::Pass,
+                read_ok: false,
+                work_ok: true,
+            };
+            let read_plan = gate_plan(RequestKind::Agent(method), read_failed);
+            assert!(matches!(read_plan.decision, Decision::Refuse(Error::Internal)));
+            assert!(gate_steps_eq(
+                read_plan.steps.as_slice(),
+                &[Step::VerdictStep, Step::ReadStreamStep]
+            ));
+            assert!(!read_plan.redact);
+
+            // A policy fault after a successful read empties the data.
+            let policy_failed = GateAnswers {
+                verdict: Answer::Pass,
+                policy: fault,
+                admission: Answer::Pass,
+                read_ok: true,
+                work_ok: true,
+            };
+            let policy_plan = gate_plan(RequestKind::Agent(method), policy_failed);
+            assert!(matches!(policy_plan.decision, Decision::Admit));
+            assert!(policy_plan.redact);
+            assert!(gate_steps_eq(
+                policy_plan.steps.as_slice(),
+                &[
+                    Step::VerdictStep,
+                    Step::ReadStreamStep,
+                    Step::AskPolicyStep,
+                    Step::RedactStep,
+                ]
+            ));
+            assert!(!has_gate_step(&policy_plan, Step::WorkStep));
+            assert!(!has_gate_step(&policy_plan, Step::CommitStep));
+        }
+        let allowed = gate_plan(RequestKind::Agent(method), passing_answers());
+        assert!(matches!(allowed.decision, Decision::Admit));
+        assert!(!allowed.redact);
+        assert!(gate_steps_eq(
+            allowed.steps.as_slice(),
+            &[
+                Step::VerdictStep,
+                Step::ReadStreamStep,
+                Step::AskPolicyStep,
+            ]
+        ));
+    }
+}
+
+#[test]
+fn missing_or_denied_answers_never_become_allow()
+    panics_only_if { ⊤ }
+{
+    for verdict in [
+        Answer::Pass,
+        Answer::Deny,
+        Answer::Missing,
+        Answer::NoServer,
+        Answer::Timeout,
+        Answer::WrongSequence,
+        Answer::ExtraBytes,
+        Answer::DeadHelper,
+    ] {
+        for policy in [
+            Answer::Pass,
+            Answer::Deny,
+            Answer::Missing,
+            Answer::NoServer,
+            Answer::Timeout,
+            Answer::WrongSequence,
+            Answer::ExtraBytes,
+            Answer::DeadHelper,
+        ] {
+            for admission in [
+                Answer::Pass,
+                Answer::Deny,
+                Answer::Missing,
+                Answer::NoServer,
+                Answer::Timeout,
+                Answer::WrongSequence,
+                Answer::ExtraBytes,
+                Answer::DeadHelper,
+            ] {
+                let given = GateAnswers {
+                    verdict: verdict,
+                    policy: policy,
+                    admission: admission,
+                    read_ok: true,
+                    work_ok: true,
+                };
+                let plan = gate_plan(RequestKind::Agent(METHOD_CREATE_CONTAINER), given);
+                let gates_ok = answer_pass(verdict) && answer_pass(policy) && answer_pass(admission);
+                assert!(has_gate_step(&plan, Step::WorkStep) == gates_ok);
+                assert!(has_gate_step(&plan, Step::CommitStep) == gates_ok);
+                assert!(matches!(plan.decision, Decision::Admit) == gates_ok);
+
+                let start = gate_plan(RequestKind::Agent(METHOD_START_CONTAINER), given);
+                let start_ok = answer_pass(verdict) && answer_pass(policy);
+                assert!(has_gate_step(&start, Step::WorkStep) == start_ok);
+                assert!(!has_gate_step(&start, Step::CommitStep));
+                assert!(matches!(start.decision, Decision::Admit) == start_ok);
+            }
+        }
+    }
+}
+
+#[test]
+fn container_states_follow_the_table()
+    panics_only_if { ⊤ }
+{
+    let mut sandbox = new_sandbox(1);
+    assert!(matches!(create_container(&mut sandbox, 10), Outcome::Done));
+    assert!(matches!(
+        container_state(&sandbox, 10),
+        Some(ContainerState::ContainerCreated)
+    ));
+    assert!(matches!(
+        create_container(&mut sandbox, 10),
+        Outcome::Refused(Error::AlreadyExists)
+    ));
+
+    assert!(matches!(start_container(&mut sandbox, 10), Outcome::Done));
+    assert!(matches!(
+        container_state(&sandbox, 10),
+        Some(ContainerState::ContainerRunning)
+    ));
+    assert!(matches!(
+        start_container(&mut sandbox, 10),
+        Outcome::Refused(Error::InvalidState)
+    ));
+
+    assert!(matches!(pause_container(&mut sandbox, 10), Outcome::Done));
+    assert!(matches!(
+        container_state(&sandbox, 10),
+        Some(ContainerState::ContainerPaused)
+    ));
+    assert!(matches!(
+        pause_container(&mut sandbox, 10),
+        Outcome::Refused(Error::InvalidState)
+    ));
+    assert!(matches!(
+        start_container(&mut sandbox, 10),
+        Outcome::Refused(Error::InvalidState)
+    ));
+
+    assert!(matches!(resume_container(&mut sandbox, 10), Outcome::Done));
+    assert!(matches!(
+        container_state(&sandbox, 10),
+        Some(ContainerState::ContainerRunning)
+    ));
+    assert!(matches!(
+        resume_container(&mut sandbox, 10),
+        Outcome::Refused(Error::InvalidState)
+    ));
+
+    assert!(matches!(stop_container(&mut sandbox, 10), Outcome::Done));
+    assert!(matches!(
+        container_state(&sandbox, 10),
+        Some(ContainerState::ContainerStopped)
+    ));
+    assert!(matches!(stop_container(&mut sandbox, 10), Outcome::Done));
+    assert!(matches!(
+        start_container(&mut sandbox, 10),
+        Outcome::Refused(Error::InvalidState)
+    ));
+    assert!(matches!(
+        pause_container(&mut sandbox, 10),
+        Outcome::Refused(Error::InvalidState)
+    ));
+    assert!(matches!(
+        resume_container(&mut sandbox, 10),
+        Outcome::Refused(Error::InvalidState)
+    ));
+
+    // Pause is also legal from Created.
+    assert!(matches!(create_container(&mut sandbox, 11), Outcome::Done));
+    assert!(matches!(pause_container(&mut sandbox, 11), Outcome::Done));
+    assert!(matches!(
+        container_state(&sandbox, 11),
+        Some(ContainerState::ContainerPaused)
+    ));
+    assert!(matches!(resume_container(&mut sandbox, 11), Outcome::Done));
+
+    // Unknown containers are INVALID_ARGUMENT.
+    assert!(matches!(
+        start_container(&mut sandbox, 99),
+        Outcome::Refused(Error::MissingContainer)
+    ));
+    assert!(matches!(
+        pause_container(&mut sandbox, 99),
+        Outcome::Refused(Error::MissingContainer)
+    ));
+    assert!(matches!(
+        resume_container(&mut sandbox, 99),
+        Outcome::Refused(Error::MissingContainer)
+    ));
+    assert!(matches!(
+        stop_container(&mut sandbox, 99),
+        Outcome::Refused(Error::MissingContainer)
+    ));
+    assert!(status_code(Error::MissingContainer) == CODE_INVALID_ARGUMENT);
+
+    // RemoveContainer works for a registered and an unregistered container.
+    assert!(matches!(remove_container(&mut sandbox, 10), Outcome::Done));
+    assert!(!matches!(
+        container_state(&sandbox, 10),
+        Some(ContainerState::ContainerRunning)
+    ));
+    assert!(container_state(&sandbox, 10).is_none());
+    assert!(matches!(remove_container(&mut sandbox, 10), Outcome::Done));
+    assert!(matches!(remove_container(&mut sandbox, 999), Outcome::Done));
+}
+
+#[test]
+fn process_states_and_errors()
+    panics_only_if { ⊤ }
+{
+    let mut sandbox = new_sandbox(2);
+    assert!(matches!(create_container(&mut sandbox, 20), Outcome::Done));
+
+    let eid = match create_process(&mut sandbox, 20, 500) {
+        CreateResult::CreateCreated(id) => id,
+        _ => panic!(),
+    };
+    assert!(matches!(
+        process_state(&sandbox, 20, eid),
+        Some(ProcessState::ProcessCreated)
+    ));
+    assert!(process_pid(&sandbox, 20, eid) == Some(500));
+
+    assert!(matches!(
+        create_process(&mut sandbox, 999, 501),
+        CreateResult::CreateRefused(Error::MissingContainer)
+    ));
+    assert!(status_code(Error::MissingContainer) == CODE_INVALID_ARGUMENT);
+
+    assert!(matches!(start_process(&mut sandbox, 20, eid), Outcome::Done));
+    assert!(matches!(
+        process_state(&sandbox, 20, eid),
+        Some(ProcessState::ProcessRunning)
+    ));
+    assert!(matches!(
+        start_process(&mut sandbox, 20, eid),
+        Outcome::Refused(Error::InvalidState)
+    ));
+
+    // A paused container refuses new processes and refuses to start a
+    // created one; resume restores both.
+    let held = match create_process(&mut sandbox, 20, 502) {
+        CreateResult::CreateCreated(id) => id,
+        _ => panic!(),
+    };
+    assert!(matches!(pause_container(&mut sandbox, 20), Outcome::Done));
+    assert!(matches!(
+        create_process(&mut sandbox, 20, 503),
+        CreateResult::CreateRefused(Error::InvalidState)
+    ));
+    assert!(matches!(
+        start_process(&mut sandbox, 20, held),
+        Outcome::Refused(Error::InvalidState)
+    ));
+    assert!(matches!(resume_container(&mut sandbox, 20), Outcome::Done));
+    assert!(matches!(start_process(&mut sandbox, 20, held), Outcome::Done));
+
+    // Unknown exec id and unknown container map to NOT_FOUND and INVALID_ARGUMENT.
+    assert!(matches!(
+        start_process(&mut sandbox, 20, 9999),
+        Outcome::Refused(Error::MissingProcess)
+    ));
+    assert!(matches!(
+        wait_process(&mut sandbox, 20, 9999, 1),
+        WaitResult::WaitRefused(Error::MissingProcess)
+    ));
+    assert!(matches!(
+        wait_process(&mut sandbox, 999, eid, 1),
+        WaitResult::WaitRefused(Error::MissingContainer)
+    ));
+    assert!(status_code(Error::MissingProcess) == CODE_NOT_FOUND);
+
+    let exit = exit_process(&mut sandbox, 20, eid, 7);
+    assert!(matches!(exit.outcome, Outcome::Done));
+    assert!(exit.code == 7);
+    assert!(process_exit_code(&sandbox, 20, eid) == Some(7));
+    assert!(matches!(
+        process_state(&sandbox, 20, eid),
+        Some(ProcessState::ProcessStopped)
+    ));
+    let second_exit = exit_process(&mut sandbox, 20, eid, 9);
+    assert!(matches!(
+        second_exit.outcome,
+        Outcome::Refused(Error::InvalidState)
+    ));
+    assert!(matches!(
+        start_process(&mut sandbox, 20, eid),
+        Outcome::Refused(Error::InvalidState)
+    ));
+    let missing_process = exit_process(&mut sandbox, 20, 9999, 1);
+    assert!(matches!(
+        missing_process.outcome,
+        Outcome::Refused(Error::MissingProcess)
+    ));
+    let missing_container = exit_process(&mut sandbox, 999, eid, 1);
+    assert!(matches!(
+        missing_container.outcome,
+        Outcome::Refused(Error::MissingContainer)
+    ));
+
+    // A Created process can exit before it is started.
+    let early = match create_process(&mut sandbox, 20, 503) {
+        CreateResult::CreateCreated(id) => id,
+        _ => panic!(),
+    };
+    let exited = exit_process(&mut sandbox, 20, early, 0);
+    assert!(matches!(exited.outcome, Outcome::Done));
+    assert!(exited.code == 0);
+    assert!(matches!(
+        process_state(&sandbox, 20, early),
+        Some(ProcessState::ProcessStopped)
+    ));
+
+    // Stopping the container stops its processes and refuses new ones.
+    let live = match create_process(&mut sandbox, 20, 504) {
+        CreateResult::CreateCreated(id) => id,
+        _ => panic!(),
+    };
+    assert!(matches!(start_process(&mut sandbox, 20, live), Outcome::Done));
+    assert!(matches!(stop_container(&mut sandbox, 20), Outcome::Done));
+    assert!(matches!(
+        process_state(&sandbox, 20, live),
+        Some(ProcessState::ProcessStopped)
+    ));
+    assert!(matches!(
+        create_process(&mut sandbox, 20, 505),
+        CreateResult::CreateRefused(Error::InvalidState)
+    ));
+
+    // Removing the container removes its processes.
+    assert!(matches!(remove_container(&mut sandbox, 20), Outcome::Done));
+    assert!(find_process(&sandbox, 20, live).is_none());
+}
+
+#[test]
+fn parallel_waiters_all_receive_the_same_exit()
+    panics_only_if { ⊤ }
+{
+    let mut sandbox = new_sandbox(3);
+    assert!(matches!(create_container(&mut sandbox, 30), Outcome::Done));
+    let eid = match create_process(&mut sandbox, 30, 600) {
+        CreateResult::CreateCreated(id) => id,
+        _ => panic!(),
+    };
+    assert!(matches!(start_process(&mut sandbox, 30, eid), Outcome::Done));
+
+    assert!(matches!(
+        wait_process(&mut sandbox, 30, eid, 1),
+        WaitResult::WaitPending
+    ));
+    assert!(matches!(
+        wait_process(&mut sandbox, 30, eid, 2),
+        WaitResult::WaitPending
+    ));
+    // A duplicate waiter is not queued twice.
+    assert!(matches!(
+        wait_process(&mut sandbox, 30, eid, 1),
+        WaitResult::WaitPending
+    ));
+
+    let exit = exit_process(&mut sandbox, 30, eid, 42);
+    assert!(matches!(exit.outcome, Outcome::Done));
+    assert!(exit.code == 42);
+    assert!(exit.waiters.len() == 2);
+    assert!(same_u32s(exit.waiters.as_slice(), &[1, 2]));
+
+    // Every waiter sees the same code, including one that asks after the exit.
+    assert!(matches!(
+        wait_process(&mut sandbox, 30, eid, 1),
+        WaitResult::WaitExited(42)
+    ));
+    assert!(matches!(
+        wait_process(&mut sandbox, 30, eid, 2),
+        WaitResult::WaitExited(42)
+    ));
+    assert!(matches!(
+        wait_process(&mut sandbox, 30, eid, 3),
+        WaitResult::WaitExited(42)
+    ));
+}
+
+#[test]
+fn exec_ids_are_unique_and_never_reused()
+    panics_only_if { ⊤ }
+{
+    let mut sandbox = new_sandbox(4);
+    let first = match allocate_exec_id(&mut sandbox) {
+        Some(id) => id,
+        None => panic!(),
+    };
+    let second = match allocate_exec_id(&mut sandbox) {
+        Some(id) => id,
+        None => panic!(),
+    };
+    assert!(first != second && first < second);
+
+    assert!(matches!(create_container(&mut sandbox, 40), Outcome::Done));
+    let a = match create_process(&mut sandbox, 40, 700) {
+        CreateResult::CreateCreated(id) => id,
+        _ => panic!(),
+    };
+    let b = match create_process(&mut sandbox, 40, 701) {
+        CreateResult::CreateCreated(id) => id,
+        _ => panic!(),
+    };
+    assert!(a != b && a < b);
+
+    // Remove the whole container; the allocator still never goes back.
+    assert!(matches!(remove_container(&mut sandbox, 40), Outcome::Done));
+    assert!(matches!(create_container(&mut sandbox, 41), Outcome::Done));
+    let c = match create_process(&mut sandbox, 41, 702) {
+        CreateResult::CreateCreated(id) => id,
+        _ => panic!(),
+    };
+    assert!(c != a && c != b && c > b);
+
+    assert!(matches!(create_container(&mut sandbox, 42), Outcome::Done));
+    let d = match create_process(&mut sandbox, 42, 703) {
+        CreateResult::CreateCreated(id) => id,
+        _ => panic!(),
+    };
+    assert!(d != a && d != b && d != c && d > c);
+}
+
+#[test]
+fn oom_queue_is_fifo_and_closes_on_shutdown()
+    panics_only_if { ⊤ }
+{
+    let mut sandbox = new_sandbox(5);
+    assert!(matches!(start_sandbox(&mut sandbox), Outcome::Done));
+    assert!(matches!(
+        start_sandbox(&mut sandbox),
+        Outcome::Refused(Error::InvalidState)
+    ));
+    assert!(matches!(create_container(&mut sandbox, 50), Outcome::Done));
+    assert!(matches!(create_container(&mut sandbox, 51), Outcome::Done));
+
+    assert!(matches!(pop_oom(&mut sandbox), OomPoll::OomPending));
+    assert!(matches!(push_oom(&mut sandbox, 50), Outcome::Done));
+    assert!(matches!(push_oom(&mut sandbox, 51), Outcome::Done));
+    assert!(matches!(
+        push_oom(&mut sandbox, 999),
+        Outcome::Refused(Error::MissingContainer)
+    ));
+    assert!(matches!(pop_oom(&mut sandbox), OomPoll::OomEvent(50)));
+    assert!(matches!(pop_oom(&mut sandbox), OomPoll::OomEvent(51)));
+    assert!(matches!(pop_oom(&mut sandbox), OomPoll::OomPending));
+
+    assert!(matches!(start_pause_keeper(&mut sandbox), Outcome::Done));
+    assert!(matches!(
+        start_pause_keeper(&mut sandbox),
+        Outcome::Refused(Error::InvalidState)
+    ));
+    assert!(matches!(push_oom(&mut sandbox, 50), Outcome::Done));
+
+    let shutdown = destroy_sandbox(&mut sandbox);
+    assert!(sandbox.oom_closed);
+    assert!(sandbox.oom_events.is_empty());
+    assert!(matches!(pop_oom(&mut sandbox), OomPoll::OomClosed));
+    let refused = push_oom(&mut sandbox, 50);
+    assert!(matches!(refused, Outcome::Refused(Error::Unavailable)));
+    assert!(status_code(Error::Unavailable) == CODE_UNAVAILABLE);
+    assert!(!shutdown.containers.is_empty());
+}
+
+#[test]
+fn destroy_sandbox_shuts_down_in_order()
+    panics_only_if { ⊤ }
+{
+    let mut sandbox = new_sandbox(6);
+    assert!(matches!(start_sandbox(&mut sandbox), Outcome::Done));
+    assert!(matches!(create_container(&mut sandbox, 60), Outcome::Done));
+    assert!(matches!(create_container(&mut sandbox, 61), Outcome::Done));
+    assert!(matches!(start_container(&mut sandbox, 60), Outcome::Done));
+    let eid = match create_process(&mut sandbox, 60, 800) {
+        CreateResult::CreateCreated(id) => id,
+        _ => panic!(),
+    };
+    assert!(matches!(start_process(&mut sandbox, 60, eid), Outcome::Done));
+    assert!(matches!(start_pause_keeper(&mut sandbox), Outcome::Done));
+    assert!(matches!(push_oom(&mut sandbox, 60), Outcome::Done));
+
+    let shutdown = destroy_sandbox(&mut sandbox);
+
+    // The shutdown steps are in the stated order.
+    assert!(shutdown_steps_eq(
+        shutdown.steps.as_slice(),
+        &[
+            ShutdownStep::DestroyContainersStep,
+            ShutdownStep::StopPauseKeeperStep,
+            ShutdownStep::CloseOomQueueStep,
+            ShutdownStep::TellDaemonExitStep,
+        ]
+    ));
+    // Every container was destroyed, in creation order.
+    assert!(same_u64s(shutdown.containers.as_slice(), &[60, 61]));
+    for i in 0..sandbox.containers.len() {
+        assert!(matches!(
+            sandbox.containers[i].state,
+            ContainerState::ContainerStopped
+        ));
+    }
+    for i in 0..sandbox.processes.len() {
+        assert!(matches!(
+            sandbox.processes[i].state,
+            ProcessState::ProcessStopped
+        ));
+    }
+    assert!(!sandbox.running);
+    assert!(!sandbox.pause_keeper_running);
+    assert!(sandbox.oom_closed);
+    assert!(sandbox.oom_events.is_empty());
+    assert!(sandbox.daemon_exit);
+    assert!(matches!(pop_oom(&mut sandbox), OomPoll::OomClosed));
+}

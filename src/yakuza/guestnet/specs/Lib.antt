@@ -1,0 +1,56 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the guest network and event core promises. The contracts in src/ are the claim; proofs/
+-- shows that the code meets them. They cover the byte-layout arithmetic every netlink message
+-- depends on (four-byte alignment and the header-plus-payload length), the bound checks that
+-- guard every reader (no out-of-bounds read is representable), and the hexadecimal digit
+-- conversion every address formatter and parser is built from. The remaining parsing and
+-- formatting rules are pinned by the crate's deterministic corpus and fuzz tests, in the shape
+-- the shim and runtime cores set: a proved crate need not contract every function.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌^◌, min
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, cond, ◌&&◌
+from RattleGenerated.Prelude use Option, Some, None
+
+-- The largest `usize` on the 64-bit target this crate is proved for.
+abbrev pub max_usize : ℕ
+max_usize = (2 ^ 64) - 1
+
+-- Addition that saturates at `max_usize` instead of overflowing.
+abbrev pub add_sat : ℕ → ℕ → ℕ
+add_sat a b = min (a + b) max_usize
+
+-- Netlink aligns every header, attribute and message to four bytes: the smallest multiple of
+-- four at or above `n`.
+abbrev pub align4 : ℕ → ℕ
+align4 n = ((add_sat n 3) / 4) * 4
+
+-- One netlink message's `nlmsg_len`: the sixteen-byte header plus the payload.
+abbrev pub nlmsg_total : ℕ → ℕ
+nlmsg_total payload = add_sat payload 16
+
+-- One netlink attribute occupies its four-byte header, its payload and the padding to the next
+-- four-byte boundary.
+abbrev pub attr_total : ℕ → ℕ
+attr_total payload = ((add_sat (add_sat payload 4) 3) / 4) * 4
+
+-- A lowercase hexadecimal digit, or `?` (63) for a value that is not a digit.
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit value =
+  cond (ltb value 10) (48 + value) (cond (ltb value 16) (87 + value) 63)
+
+-- The value of one hexadecimal digit, upper or lower case.
+abbrev pub hex_value : ℕ → Option ℕ
+hex_value byte =
+  cond (leb 48 byte && leb byte 57) (Some (byte - 48))
+    (cond (leb 97 byte && leb byte 102) (Some (byte - 87))
+      (cond (leb 65 byte && leb byte 70) (Some (byte - 55)) None))
+
+-- Formatting a digit and reading it back gives the digit itself for every hexadecimal digit.
+abbrev pub hex_roundtrip : ℕ → Bool
+hex_roundtrip value =
+  elim (hex_value (hex_digit value)) [
+    Some digit ↦ eqb digit value
+  | None ↦ false
+  ]

@@ -38,3 +38,8 @@ yakuza_ffi_kvm_ioeventfd        lib.rt:yakuza_ffi_kvm_ioeventfd  ffi_selftest kv
 yakuza_ffi_kvm_irqfd            lib.rt:yakuza_ffi_kvm_irqfd      ffi_selftest kvm (when /dev/kvm opens)
 yakuza_ffi_send_fds             lib.rt:yakuza_ffi_send_fds       ffi_selftest fd passing
 yakuza_ffi_recv_fds             lib.rt:yakuza_ffi_recv_fds       ffi_selftest fd passing
+yakuza_ffi_unshare              lib.rt:yakuza_ffi_unshare        ffi_selftest confinement unshare
+yakuza_ffi_set_identity         lib.rt:yakuza_ffi_set_identity   ffi_selftest confinement identity
+yakuza_ffi_seccomp_load         lib.rt:yakuza_ffi_seccomp_load   ffi_selftest confinement seccomp
+yakuza_ffi_exec                 lib.rt:yakuza_ffi_exec           ffi_selftest confinement exec
+yakuza_ffi_setrlimit            lib.rt:yakuza_ffi_setrlimit      ffi_selftest confinement setrlimit

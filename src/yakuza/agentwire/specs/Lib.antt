@@ -1,0 +1,36 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the agent wire core promises. This file and the contracts in src/ are the
+-- claim; proofs/ only shows that the code meets it. The moved wire helpers keep the
+-- shim core's contracts unchanged, so the shim fixtures must stay byte-identical.
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌*◌, ◌+◌, ◌/◌, ◌%◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, true, cond, ◌&&◌
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌
+
+-- Two byte strings are equal when they have the same length and the same byte at every
+-- position.
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes [] (_ ∷ _) = false
+same_bytes (_ ∷ _) [] = false
+same_bytes (a ∷ rest_a) (b ∷ rest_b) = eqb a b && same_bytes rest_a rest_b
+
+-- A varint's bytes: seven bits at a time, least significant group first, every group but the
+-- last with 128 added (the continuation bit). The recursion is counted: a u64 varint is at
+-- most ten bytes, and the counter is the argument that gets smaller, as the checker requires
+-- (division alone is not a pattern). Ten counts suffice for every u64: after nine divisions
+-- the value is below 128 and the last byte goes out plain.
+abbrev pub varint_bytes_counted : ℕ → ℕ → List ℕ
+varint_bytes_counted zero value = (value % 256) ∷ []
+varint_bytes_counted (suc count) value =
+  cond (ltb value 128) (value ∷ [])
+    ((value % 128 + 128) ∷ varint_bytes_counted count (value / 128))
+
+abbrev pub varint_bytes : ℕ → List ℕ
+varint_bytes value = varint_bytes_counted 10 value
+
+-- Appending a varint appends exactly its bytes.
+abbrev pub put_varint : List ℕ → ℕ → List ℕ
+put_varint out value = out ++ varint_bytes value

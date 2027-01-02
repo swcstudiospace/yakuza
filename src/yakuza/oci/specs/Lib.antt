@@ -1,0 +1,91 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the OCI and settings core promises: the spec's JSON subset, the
+-- validator's checks, the kernel command line and settings file, and
+-- mount option/mountinfo classification. This file and the contracts in
+-- src/ are the claim; proofs/ shows that the code meets it. The decoders
+-- carry totality (no input traps) and are pinned by the deterministic
+-- corpus and fuzz tests; the contracts here cover the small rules whose
+-- statement is the rule itself: byte equality, the validator's namespace
+-- and gating conditions, and the Linux mount flag table.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true, cond, ◌||◌, ◌&&◌, not
+from RattleGenerated.Prelude use List, [], ◌∷◌
+from Rattle.oci.types use Arr, Bind, Dirsync, Iversion, JsonValue, JsonValue-list, JsonValue-list-cons, JsonValue-list-nil, Lazytime, Mandlock, MountFlag, Move, Nil, Noatime, Nodev, Noexec, Nodiratime, Nosymfollow, Nosuid, Num, Obj, Posixacl, Private, Rdonly, Rec, Relatime, Remount, Shared, Silent, Slave, Str, Strictatime, Synchronous, Truth, Unbindable
+
+-- Two byte strings are equal when they have the same length and the same byte
+-- at every position.
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes [] (_ ∷ _) = false
+same_bytes (_ ∷ _) [] = false
+same_bytes (a ∷ rest_a) (b ∷ rest_b) = eqb a b && same_bytes rest_a rest_b
+
+-- A hostname is allowed when none was set or a UTS namespace is present.
+abbrev pub hostname_allowed : Bool → Bool → Bool
+hostname_allowed present has_uts = cond present has_uts true
+
+-- Masked or read-only paths need a mount namespace.
+abbrev pub requires_mount_namespace : Bool → Bool → Bool
+requires_mount_namespace masked readonly = masked || readonly
+
+-- A gated agent ignores the debug console and tracing settings.
+abbrev pub debug_console_effective : Bool → Bool → Bool
+debug_console_effective parsed gated = parsed && not gated
+
+abbrev pub tracing_effective : Bool → Bool → Bool
+tracing_effective parsed gated = parsed && not gated
+
+-- Byte-list sizes; they do not call the recursive JSON size, so they are
+-- declared before the mutual block the compiler requires.
+abbrev pub json_bytes_size : List ℕ → ℕ
+json_bytes_size [] = 0
+json_bytes_size (_ ∷ rest) = json_bytes_size rest + 1
+
+abbrev pub json_bytes_list_size : List (List ℕ) → ℕ
+json_bytes_list_size [] = 0
+json_bytes_list_size (item ∷ rest) = json_bytes_size item + json_bytes_list_size rest + 1
+
+-- A structural size of a JSON value, for the derived drop of the
+-- recursive type (each child is smaller than its parent).
+abbrev mutual
+  pub json_value_size : JsonValue → ℕ
+  json_value_size Nil = 1
+  json_value_size (Truth _) = 1
+  json_value_size (Num bytes) = json_bytes_size bytes + 1
+  json_value_size (Str bytes) = json_bytes_size bytes + 1
+  json_value_size (Arr items) = json_list_size items + 1
+  json_value_size (Obj keys values) = json_bytes_list_size keys + json_list_size values + 1
+
+  pub json_list_size : JsonValue-list → ℕ
+  json_list_size JsonValue-list-nil = 0
+  json_list_size (JsonValue-list-cons item rest) = json_value_size item + json_list_size rest + 1
+
+-- The Linux mount(2) flag bits, by the flag's name.
+abbrev pub mount_flag_bit : MountFlag → ℕ
+mount_flag_bit Rdonly = 1
+mount_flag_bit Nosuid = 2
+mount_flag_bit Nodev = 4
+mount_flag_bit Noexec = 8
+mount_flag_bit Synchronous = 16
+mount_flag_bit Remount = 32
+mount_flag_bit Mandlock = 64
+mount_flag_bit Dirsync = 128
+mount_flag_bit Nosymfollow = 256
+mount_flag_bit Noatime = 1024
+mount_flag_bit Nodiratime = 2048
+mount_flag_bit Bind = 4096
+mount_flag_bit Move = 8192
+mount_flag_bit Rec = 16384
+mount_flag_bit Silent = 32768
+mount_flag_bit Posixacl = 65536
+mount_flag_bit Unbindable = 131072
+mount_flag_bit Private = 262144
+mount_flag_bit Slave = 524288
+mount_flag_bit Shared = 1048576
+mount_flag_bit Relatime = 2097152
+mount_flag_bit Iversion = 8388608
+mount_flag_bit Strictatime = 16777216
+mount_flag_bit Lazytime = 33554432

@@ -1,0 +1,16 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.agentcore.crate.given use bytes_eq-given
+from Rattle.agentcore.specs use same_bytes
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use ◌&&◌, ◌≡◌
+
+-- The verdict so far, joined with the comparison of what is left of both, is
+-- the comparison of the whole strings.
+abbrev pub bytes_eq {𝓁} : bytes_eq-given {𝓁, _}
+bytes_eq = record {
+  loop-x = λ now. (now.same && same_bytes now.x-iterator now.rest.now) ≡ same_bytes now.left.now now.right.now;
+}

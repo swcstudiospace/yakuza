@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+use Rattle.oci.crate.given as given
+from Rattle.oci.specs use json_value_size, same_bytes
+from Rattle.oci.types use JsonValue
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌
+from RattleGenerated.Prelude use ◌&&◌, ◌≡◌
+
+-- The JSON tree is recursive, so its derived drop has to end by the
+-- structural size of the value.
+abbrev pub JsonValue-impl-Drop-drop-size : JsonValue → ℕ
+JsonValue-impl-Drop-drop-size = json_value_size
+
+-- The comparison so far, joined with the comparison of what is left of both
+-- strings, is the comparison of the whole strings.
+abbrev pub bytes_eq {𝓁} : given.bytes_eq-given {𝓁, _}
+bytes_eq = record {
+  loop-x = λ now. (now.same && same_bytes now.x-iterator now.rest.now) ≡ same_bytes now.left.now now.right.now;
+}
+
+-- A JSON value opens an object or array with the same fuel, and each of those
+-- reads its values with one less, so twice the fuel orders every call in the
+-- recursion.
+abbrev pub json_value-size {𝓁} : given.json_value-size-type {𝓁}
+json_value-size bytes at fuel = 2 * fuel + 1
+
+abbrev pub json_object-size {𝓁} : given.json_object-size-type {𝓁}
+json_object-size bytes at fuel = 2 * fuel
+
+abbrev pub json_array-size {𝓁} : given.json_array-size-type {𝓁}
+json_array-size bytes at fuel = 2 * fuel

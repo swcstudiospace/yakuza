@@ -1,0 +1,59 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.oci.crate.needs use
+    JsonValue-impl-Drop-drop-drop-value-field-0-ends-goal,
+    JsonValue-impl-Drop-drop-drop-value-field-1-ends-goal
+from Rattle.oci.specs use json_bytes_list_size, json_list_size, json_value_size
+from Rattle.oci.types use JsonValue, JsonValue-list-back
+from native.List use get_elem?
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub ruleset default_tactic = (auto)
+
+-- Each element of the decoded list is smaller than the JSON list copy it came from.
+back_smaller : (items : List JsonValue) (index : ℕ) (child : JsonValue)
+    → HasAt items index child
+    → json_value_size child < json_list_size (JsonValue-list-back items)
+back_smaller [] _ _ at = absurd (grind only at)
+back_smaller (first ∷ _) zero child at = grind only at
+back_smaller (_ ∷ rest) (suc index) child at =
+    let inside = back_smaller rest index child at in omega only inside
+
+-- The Arr variant holds a Vec<JsonValue>. Its decoded field is a List, whose
+-- elements go back into the recursive `JsonValue-list` copy of the value.
+pub JsonValue-impl-Drop-drop-drop-value-field-0-ends {𝓁} :
+    JsonValue-impl-Drop-drop-drop-value-field-0-ends-goal {𝓁}
+JsonValue-impl-Drop-drop-drop-value-field-0-ends known =
+    λ _ limit within.
+      let own = known.in-Arr in
+      let size : json_value_size known.args.self ≡ json_list_size (JsonValue-list-back own.field-0) + 1 =
+          grind only own.is in
+      ( λ index child at.
+          let smaller = back_smaller own.field-0 index child at in
+          (record {}, omega only (smaller, size, within))
+      , grind
+      , grind
+      )
+
+-- The Obj variant's second field is also a Vec<JsonValue>.
+pub JsonValue-impl-Drop-drop-drop-value-field-1-ends {𝓁} :
+    JsonValue-impl-Drop-drop-drop-value-field-1-ends-goal {𝓁}
+JsonValue-impl-Drop-drop-drop-value-field-1-ends known =
+    λ _ limit within.
+      let own = known.in-Obj in
+      let size : json_value_size known.args.self ≡ json_bytes_list_size own.field-0 + json_list_size (JsonValue-list-back own.field-1) + 1 =
+          grind only own.is in
+      ( λ index child at.
+          let smaller = back_smaller own.field-1 index child at in
+          (record {}, omega only (smaller, size, within))
+      , grind
+      , grind
+      )

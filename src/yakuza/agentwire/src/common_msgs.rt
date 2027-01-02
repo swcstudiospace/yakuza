@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The typed messages from types.proto, health.proto and csi.proto,
+//! plus the well-known Empty (inventory §2.7: 4 + 3 + 3 + Empty).
+
+use crate::{
+    decode_schema, field_bytes, int32_field, put_bytes_field, put_field_bool, put_field_i32,
+    put_field_string, put_field_u32, repeated_bytes, text_field, u32_field, MSG_CHECK_REQUEST,
+    MSG_EMPTY, MSG_HEALTH_CHECK_RESPONSE, MSG_TYPE_ARP_NEIGHBOR, MSG_TYPE_INTERFACE,
+    MSG_TYPE_IP_ADDRESS, MSG_TYPE_ROUTE, MSG_VERSION_CHECK_RESPONSE, MSG_VOLUME_CONDITION,
+    MSG_VOLUME_STATS_RESPONSE, MSG_VOLUME_USAGE,
+};
+
+// ---------------------------------------------------------------------
+// types.proto
+
+/// `types.IPAddress`.
+#[derive(Clone, Drop)]
+pub struct IPAddress {
+    pub family: u32,
+    pub address: Vec<u8>,
+    pub mask: Vec<u8>,
+}
+
+pub fn decode_ip_address(bytes: &[u8]) -> Option<IPAddress> {
+    let fields = match decode_schema(MSG_TYPE_IP_ADDRESS, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(IPAddress {
+        family: u32_field(&fields, 1),
+        address: text_field(&fields, 2),
+        mask: text_field(&fields, 3),
+    })
+}
+
+pub fn encode_ip_address(message: &IPAddress) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_u32(out, 1, message.family);
+    out = put_field_string(out, 2, &message.address);
+    out = put_field_string(out, 3, &message.mask);
+    out
+}
+
+/// `types.Interface`.
+#[derive(Clone, Drop)]
+pub struct Interface {
+    pub device: Vec<u8>,
+    pub name: Vec<u8>,
+    pub ip_addresses: Vec<IPAddress>,
+    pub mtu: u64,
+    pub hw_addr: Vec<u8>,
+    pub device_path: Vec<u8>,
+    pub type_name: Vec<u8>,
+    pub raw_flags: u32,
+}
+
+pub fn decode_interface(bytes: &[u8]) -> Option<Interface> {
+    let fields = match decode_schema(MSG_TYPE_INTERFACE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut ip_addresses = Vec::new();
+    let encoded = repeated_bytes(&fields, 3);
+    for i in 0..encoded.len() {
+        match decode_ip_address(encoded[i].as_slice()) {
+            Some(value) => ip_addresses.push(value),
+            None => return None,
+        }
+    }
+    Some(Interface {
+        device: text_field(&fields, 1),
+        name: text_field(&fields, 2),
+        ip_addresses: ip_addresses,
+        mtu: crate::varint_field(&fields, 4),
+        hw_addr: text_field(&fields, 5),
+        device_path: text_field(&fields, 6),
+        type_name: text_field(&fields, 7),
+        raw_flags: u32_field(&fields, 8),
+    })
+}
+
+pub fn encode_interface(message: &Interface) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.device);
+    out = put_field_string(out, 2, &message.name);
+    for i in 0..message.ip_addresses.len() {
+        let body = encode_ip_address(&message.ip_addresses[i]);
+        out = put_bytes_field(out, 3, &body);
+    }
+    out = crate::put_field_uint(out, 4, message.mtu);
+    out = put_field_string(out, 5, &message.hw_addr);
+    out = put_field_string(out, 6, &message.device_path);
+    out = put_field_string(out, 7, &message.type_name);
+    out = put_field_u32(out, 8, message.raw_flags);
+    out
+}
+
+/// `types.Route`.
+#[derive(Clone, Drop)]
+pub struct Route {
+    pub dest: Vec<u8>,
+    pub gateway: Vec<u8>,
+    pub device: Vec<u8>,
+    pub source: Vec<u8>,
+    pub scope: u32,
+    pub family: u32,
+    pub flags: u32,
+    pub mtu: u32,
+}
+
+pub fn decode_route(bytes: &[u8]) -> Option<Route> {
+    let fields = match decode_schema(MSG_TYPE_ROUTE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(Route {
+        dest: text_field(&fields, 1),
+        gateway: text_field(&fields, 2),
+        device: text_field(&fields, 3),
+        source: text_field(&fields, 4),
+        scope: u32_field(&fields, 5),
+        family: u32_field(&fields, 6),
+        flags: u32_field(&fields, 7),
+        mtu: u32_field(&fields, 8),
+    })
+}
+
+pub fn encode_route(message: &Route) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.dest);
+    out = put_field_string(out, 2, &message.gateway);
+    out = put_field_string(out, 3, &message.device);
+    out = put_field_string(out, 4, &message.source);
+    out = put_field_u32(out, 5, message.scope);
+    out = put_field_u32(out, 6, message.family);
+    out = put_field_u32(out, 7, message.flags);
+    out = put_field_u32(out, 8, message.mtu);
+    out
+}
+
+/// `types.ARPNeighbor`.
+#[derive(Clone, Drop)]
+pub struct ARPNeighbor {
+    pub to_ip_address: Option<IPAddress>,
+    pub device: Vec<u8>,
+    pub lladdr: Vec<u8>,
+    pub state: i32,
+    pub flags: i32,
+}
+
+pub fn decode_arp_neighbor(bytes: &[u8]) -> Option<ARPNeighbor> {
+    let fields = match decode_schema(MSG_TYPE_ARP_NEIGHBOR, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let to_ip_address = match field_bytes(&fields, 1) {
+        Some(data) => match decode_ip_address(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(ARPNeighbor {
+        to_ip_address: to_ip_address,
+        device: text_field(&fields, 2),
+        lladdr: text_field(&fields, 3),
+        state: int32_field(&fields, 4),
+        flags: int32_field(&fields, 5),
+    })
+}
+
+pub fn encode_arp_neighbor(message: &ARPNeighbor) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(inner) = &message.to_ip_address {
+        let body = encode_ip_address(inner);
+        out = put_bytes_field(out, 1, &body);
+    }
+    out = put_field_string(out, 2, &message.device);
+    out = put_field_string(out, 3, &message.lladdr);
+    out = put_field_i32(out, 4, message.state);
+    out = put_field_i32(out, 5, message.flags);
+    out
+}
+
+// ---------------------------------------------------------------------
+// health.proto
+
+/// `CheckRequest` (the request for both Health methods).
+#[derive(Clone, Drop)]
+pub struct CheckRequest {
+    pub service: Vec<u8>,
+}
+
+pub fn decode_check_request(bytes: &[u8]) -> Option<CheckRequest> {
+    let fields = match decode_schema(MSG_CHECK_REQUEST, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(CheckRequest {
+        service: text_field(&fields, 1),
+    })
+}
+
+pub fn encode_check_request(message: &CheckRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.service);
+    out
+}
+
+/// `HealthCheckResponse`.
+#[derive(Clone, Drop)]
+pub struct HealthCheckResponse {
+    pub status: u32,
+}
+
+pub fn decode_health_check_response(bytes: &[u8]) -> Option<HealthCheckResponse> {
+    let fields = match decode_schema(MSG_HEALTH_CHECK_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(HealthCheckResponse {
+        status: u32_field(&fields, 1),
+    })
+}
+
+pub fn encode_health_check_response(message: &HealthCheckResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_u32(out, 1, message.status);
+    out
+}
+
+/// `VersionCheckResponse`.
+#[derive(Clone, Drop)]
+pub struct VersionCheckResponse {
+    pub grpc_version: Vec<u8>,
+    pub agent_version: Vec<u8>,
+}
+
+pub fn decode_version_check_response(bytes: &[u8]) -> Option<VersionCheckResponse> {
+    let fields = match decode_schema(MSG_VERSION_CHECK_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(VersionCheckResponse {
+        grpc_version: text_field(&fields, 1),
+        agent_version: text_field(&fields, 2),
+    })
+}
+
+pub fn encode_version_check_response(message: &VersionCheckResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_string(out, 1, &message.grpc_version);
+    out = put_field_string(out, 2, &message.agent_version);
+    out
+}
+
+// ---------------------------------------------------------------------
+// csi.proto
+
+/// `VolumeStatsResponse`.
+#[derive(Clone, Drop)]
+pub struct VolumeStatsResponse {
+    pub usage: Vec<VolumeUsage>,
+    pub volume_condition: Option<VolumeCondition>,
+}
+
+pub fn decode_volume_stats_response(bytes: &[u8]) -> Option<VolumeStatsResponse> {
+    let fields = match decode_schema(MSG_VOLUME_STATS_RESPONSE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let mut usage = Vec::new();
+    let encoded = repeated_bytes(&fields, 1);
+    for i in 0..encoded.len() {
+        match decode_volume_usage(encoded[i].as_slice()) {
+            Some(value) => usage.push(value),
+            None => return None,
+        }
+    }
+    let volume_condition = match field_bytes(&fields, 2) {
+        Some(data) => match decode_volume_condition(&data) {
+            Some(value) => Some(value),
+            None => return None,
+        },
+        None => None,
+    };
+    Some(VolumeStatsResponse {
+        usage: usage,
+        volume_condition: volume_condition,
+    })
+}
+
+pub fn encode_volume_stats_response(message: &VolumeStatsResponse) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..message.usage.len() {
+        let body = encode_volume_usage(&message.usage[i]);
+        out = put_bytes_field(out, 1, &body);
+    }
+    if let Some(inner) = &message.volume_condition {
+        let body = encode_volume_condition(inner);
+        out = put_bytes_field(out, 2, &body);
+    }
+    out
+}
+
+/// `VolumeUsage`.
+#[derive(Clone, Drop)]
+pub struct VolumeUsage {
+    pub available: u64,
+    pub total: u64,
+    pub used: u64,
+    pub unit: u32,
+}
+
+pub fn decode_volume_usage(bytes: &[u8]) -> Option<VolumeUsage> {
+    let fields = match decode_schema(MSG_VOLUME_USAGE, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(VolumeUsage {
+        available: crate::varint_field(&fields, 1),
+        total: crate::varint_field(&fields, 2),
+        used: crate::varint_field(&fields, 3),
+        unit: u32_field(&fields, 4),
+    })
+}
+
+pub fn encode_volume_usage(message: &VolumeUsage) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = crate::put_field_uint(out, 1, message.available);
+    out = crate::put_field_uint(out, 2, message.total);
+    out = crate::put_field_uint(out, 3, message.used);
+    out = put_field_u32(out, 4, message.unit);
+    out
+}
+
+/// `VolumeCondition`.
+#[derive(Clone, Drop)]
+pub struct VolumeCondition {
+    pub abnormal: bool,
+    pub message: Vec<u8>,
+}
+
+pub fn decode_volume_condition(bytes: &[u8]) -> Option<VolumeCondition> {
+    let fields = match decode_schema(MSG_VOLUME_CONDITION, bytes) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    Some(VolumeCondition {
+        abnormal: crate::bool_field(&fields, 1),
+        message: text_field(&fields, 2),
+    })
+}
+
+pub fn encode_volume_condition(message: &VolumeCondition) -> Vec<u8> {
+    let mut out = Vec::new();
+    out = put_field_bool(out, 1, message.abnormal);
+    out = put_field_string(out, 2, &message.message);
+    out
+}
+
+// ---------------------------------------------------------------------
+// google.protobuf.Empty
+
+/// `google.protobuf.Empty`.
+#[derive(Clone, Copy)]
+pub struct Empty;
+
+pub fn decode_empty(bytes: &[u8]) -> Option<Empty> {
+    match decode_schema(MSG_EMPTY, bytes) {
+        Some(_) => Some(Empty),
+        None => None,
+    }
+}
+
+pub fn encode_empty(message: &Empty) -> Vec<u8> {
+    let _ = message;
+    Vec::new()
+}

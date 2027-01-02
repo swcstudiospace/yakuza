@@ -358,4 +358,119 @@ unsafe extern "C" {
     #[total]
     pub safe fn yakuza_ffi_recv_fds(sock: i32, out_fds: &mut [i32], out_count: &mut u32) -> u32
         ensures { result < 4096 };
+
+    /// Creates one or more new namespaces in the calling process
+    /// (16-11, inventory F3; unshare(2)). `namespaces` is the OR of
+    /// the kernel's named namespace bits this layer admits:
+    /// CLONE_NEWUSER (0x10000000), CLONE_NEWNS (0x00020000),
+    /// CLONE_NEWUTS (0x04000000), CLONE_NEWIPC (0x08000000),
+    /// CLONE_NEWNET (0x40000000), CLONE_NEWCGROUP (0x02000000) and
+    /// CLONE_NEWPID (0x20000000). Any other bit is EINVAL from the
+    /// shim before any syscall; zero reaches the kernel as
+    /// unshare(0), the raw syscall's successful no-op. Success returns
+    /// 0; a kernel refusal (for example EPERM without CAP_SYS_ADMIN
+    /// in the caller's user namespace, or EINVAL for a namespace the
+    /// kernel does not support) is its raw errno value. No output
+    /// slots; the caller's own process is changed on success, which
+    /// is why this is a named operation.
+    #[total]
+    pub safe fn yakuza_ffi_unshare(namespaces: u32) -> u32
+        ensures { result < 4096 };
+
+    /// Applies an identity and the five capability sets in one call
+    /// (16-11, inventory F5). `identity` is one fixed-layout
+    /// little-endian byte span: u32 gid, u32 group_count,
+    /// group_count × u32 supplementary groups, u32 uid, then the five
+    /// 64-bit capability masks in the order bounding, effective,
+    /// permitted, inheritable, ambient (each a 64-bit mask, the same
+    /// value space `_LINUX_CAPABILITY_VERSION_3`'s
+    /// `struct __user_cap_data_struct[2]` carries for capset). The
+    /// exact length is 52 + 4 * group_count bytes; any other length,
+    /// a group_count above INT_MAX, or uid/gid 0xffffffff (the
+    /// kernel's "leave unchanged" sentinel) is EINVAL from the shim
+    /// before any syscall. The shim applies the syscalls in the
+    /// kernel's required order: setgroups(2), then setresgid(2), then
+    /// setresuid(2), then the capability sets. setgroups must precede
+    /// the gid/uid changes because it needs CAP_SETGID and changing
+    /// uid from 0 clears the capability sets; setresgid precedes
+    /// setresuid because a uid change can clear the sets needed to
+    /// change gid; capabilities are applied last because a uid
+    /// transition from 0 clears permitted/effective/ambient, so
+    /// installing them last establishes exactly the requested sets.
+    /// The capability phase calls capset(2) (raw SYS_capset, version
+    /// 3, `struct __user_cap_data_struct[2]`) for effective,
+    /// permitted and inheritable, then drops every capability the
+    /// bounding mask omits that is still in the kernel's bounding set
+    /// (the kernel offers no operation to add to the bounding set, so
+    /// a bit set in the mask but already absent stays absent: the
+    /// result is the subset the kernel allows; dropping needs
+    /// CAP_SETPCAP, and the kernel returns EPERM if the effective set
+    /// lacks it), then clears the ambient set and raises the
+    /// requested ambient bits (raise requires the capability in both
+    /// the final permitted and inheritable sets, so it follows
+    /// capset). Returns 0 on success or the first failing syscall's
+    /// raw errno; nothing is retried and it never traps. A failure
+    /// after an earlier syscall has succeeded returns that failing
+    /// syscall's errno and leaves the earlier change in place (the
+    /// kernel does not roll it back; the shim keeps no state). No
+    /// output slots. `no_new_privs` and dumpability stay native (`prctl` is
+    /// in the pinned release's subset); changing uid away from 0
+    /// clears capabilities unless the caller set PR_SET_KEEPCAPS
+    /// natively beforehand, and the kernel's EPERM is returned if
+    /// setresuid or capset cannot install the requested sets.
+    #[total]
+    pub safe fn yakuza_ffi_set_identity(identity: &[u8]) -> u32
+        ensures { result < 4096 };
+
+    /// Loads a seccomp-BPF program into the calling process (16-11,
+    /// inventory F6). `filter` is a span of `struct sock_filter`
+    /// instructions (8 bytes each, x86-64 little-endian layout: u16
+    /// code, u8 jt, u8 jf, u32 k). Empty, a length not a multiple of
+    /// 8, or more than BPF_MAXINSNS (4096) instructions is EINVAL
+    /// from the shim before any syscall. The shim fills
+    /// `struct sock_fprog { len, filter }` and calls
+    /// `syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog)`:
+    /// success returns 0, and a kernel refusal (for example EACCES
+    /// without CAP_SYS_ADMIN in the caller's user namespace and with
+    /// no_new_privs clear, or EINVAL for a malformed filter) is its
+    /// raw errno. Installing needs either CAP_SYS_ADMIN or native
+    /// no_new_privs set beforehand. The filter bytes are borrowed only
+    /// for the call; the shim keeps no state. No output slots.
+    #[total]
+    pub safe fn yakuza_ffi_seccomp_load(filter: &[u8]) -> u32
+        ensures { result < 4096 };
+
+    /// Replaces the calling process with a program (16-11, inventory
+    /// F7), returning only on failure with the raw errno. `path` is
+    /// the layer's non-empty NUL-terminated wire form of at most 4096
+    /// bytes (empty, a lone NUL, an unterminated path, or bytes after
+    /// the NUL are EINVAL). `argv` is the wire form
+    /// `yakuza_ffi_start` takes: argv[0] is the path, then
+    /// NUL-terminated arguments, ended by an empty string or the end
+    /// of the buffer. `env` is the same list form with no argv[0]
+    /// prefix — the empty buffer is the empty environment, never the
+    /// caller's. `flags` bit 0 selects execution by descriptor: the
+    /// shim calls `execveat(dirfd, "", argv, envp, AT_EMPTY_PATH)` so
+    /// `dirfd` names the program; any other flag bit is EINVAL. With
+    /// bit 0 clear the shim calls `execve(path, argv, envp)` and
+    /// `dirfd` is ignored. A missing program returns the kernel's
+    /// ENOENT, a bad `dirfd` in by-descriptor mode EBADF, every other
+    /// kernel refusal its raw errno. On success the process image is
+    /// replaced and this call never returns to Rattle code; no output
+    /// slots.
+    #[total]
+    pub safe fn yakuza_ffi_exec(path: &[u8], argv: &[u8], env: &[u8], dirfd: i32, flags: u32) -> u32
+        ensures { result < 4096 };
+
+    /// Sets a resource limit on the calling process (16-11, inventory
+    /// F16): `prlimit64(0, resource, &{soft, hard}, NULL)`. `resource`
+    /// is the kernel's RLIMIT_* number; the shim makes no decisions
+    /// and passes it through, so the kernel validates it (unknown
+    /// resource EINVAL, soft > hard EINVAL) and returns its raw errno.
+    /// Returns 0 on success, otherwise the raw errno (lowering a
+    /// limit is unprivileged; raising above the current hard limit
+    /// needs CAP_SYS_RESOURCE and returns EPERM). No output slots.
+    #[total]
+    pub safe fn yakuza_ffi_setrlimit(resource: u32, soft: u64, hard: u64) -> u32
+        ensures { result < 4096 };
 }
