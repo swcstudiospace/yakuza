@@ -10,7 +10,6 @@ pub ruleset default_tactic = (auto)
 from Rattle.oci.crate.needs use
     JsonValue-impl-Drop-drop-drop-value-field-0-ends-goal,
     JsonValue-impl-Drop-drop-drop-value-field-1-ends-goal
-from Rattle.oci.specs use JsonValue-impl-Drop-drop-size, json_value_size
 
 pub JsonValue-impl-Drop-drop-drop-value-field-0-ends {𝓁} :
     JsonValue-impl-Drop-drop-drop-value-field-0-ends-goal {𝓁}
