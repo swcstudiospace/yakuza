@@ -413,13 +413,17 @@ fn parse_i32_text(text: &[u8]) -> Option<i32> {
             return None;
         }
         let digit = (byte - 48) as i32;
-        if value > 214748364 || (value == 214748364 && digit > 7) {
-            return None;
-        }
-        value = value * 10 + digit;
+        let multiplied = match value.checked_mul(10) {
+            Some(result) => result,
+            None => return None,
+        };
+        value = match multiplied.checked_add(digit) {
+            Some(result) => result,
+            None => return None,
+        };
     }
     if negative {
-        Some(0 - value)
+        value.checked_neg()
     } else {
         Some(value)
     }
@@ -447,13 +451,17 @@ fn parse_i64_text(text: &[u8]) -> Option<i64> {
             return None;
         }
         let digit = (byte - 48) as i64;
-        if value > 922337203685477580 || (value == 922337203685477580 && digit > 7) {
-            return None;
-        }
-        value = value * 10 + digit;
+        let multiplied = match value.checked_mul(10) {
+            Some(result) => result,
+            None => return None,
+        };
+        value = match multiplied.checked_add(digit) {
+            Some(result) => result,
+            None => return None,
+        };
     }
     if negative {
-        Some(0 - value)
+        value.checked_neg()
     } else {
         Some(value)
     }
@@ -756,7 +764,10 @@ fn json_value(bytes: &[u8], at: usize, fuel: u32) -> Option<(JsonValue, usize)> 
     };
     let mut raw = Vec::new();
     for i in start..end {
-        raw.push(bytes[i]);
+        match bytes.get(i) {
+            Some(byte) => raw.push(*byte),
+            None => return None,
+        }
     }
     Some((JsonValue::Num(raw), end))
 }
@@ -7588,6 +7599,7 @@ fn mountinfo_parses_and_refuses()
         Ok(infos) => infos,
         Err(_) => panic!(),
     };
+    assert!(infos.len() >= 1);
     assert!(bytes_eq(&infos[0].root, b"/foo - bar"));
     assert!(bytes_eq(&infos[0].mount_point, b"/sys"));
 
@@ -7677,6 +7689,7 @@ fn mount_field_unescaping_carries_over()
         Ok(infos) => infos,
         Err(_) => panic!(),
     };
+    assert!(infos.len() >= 1);
     assert!(bytes_eq(&infos[0].mount_point, b"/m/space dir"));
 }
 
@@ -7952,11 +7965,15 @@ fn cgroup_mount_tree_plan()
     assert!(bytes_eq(&mounts[0].destination, b"/sys/fs/cgroup"));
     assert!(bytes_eq(&mounts[1].fs_type, b"cgroup"));
     assert!(bytes_eq(&mounts[1].destination, b"/sys/fs/cgroup/cpu"));
+    assert!(mounts.len() > 1);
+    assert!(mounts[1].options.len() > 4);
     assert!(bytes_eq(&mounts[1].options[4], b"cpu"));
     assert!(bytes_eq(&mounts[2].destination, b"/sys/fs/cgroup/cpuacct"));
     assert!(bytes_eq(&mounts[3].destination, b"/sys/fs/cgroup/memory"));
     assert!(bytes_eq(&mounts[4].destination, b"/sys/fs/cgroup/devices"));
     assert!(bytes_eq(&mounts[5].fs_type, b"tmpfs"));
+    assert!(mounts.len() > 5);
+    assert!(mounts[5].options.len() > 1);
     assert!(bytes_eq(&mounts[5].options[0], b"remount"));
     assert!(bytes_eq(&mounts[5].options[1], b"ro"));
 
