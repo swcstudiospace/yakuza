@@ -6,6 +6,7 @@ rattle_binary(
     visibility = ["//visibility:public"],
     deps = [
         "//admission",
+        "//admission_files",
         "//chainfile",
         "//solana_memo",
         "@rattle//library/std",

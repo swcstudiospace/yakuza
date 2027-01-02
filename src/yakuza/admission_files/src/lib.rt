@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The owner's statement files: how a line is written, and what the four chains' files say about a
+//! deploy. `//admission_verify` and `//threshold_verify` read them the same way because both read
+//! them here.
+//!
+//! This is I/O, in the Rust dialect: checked for memory safety, with no contract, so only the tests
+//! of the programs that use it say what it does.
+
+#![dialect(Rust)]
+
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use admission::{Id, Kind, Says, Statement};
+use chainfile::{bytes32, invalid, open_distinct};
+
+/// The first words of the two statement lines, with the format's version.
+pub const GRANT: &str = "yakuza-grant-v1";
+pub const REVOKE: &str = "yakuza-revoke-v1";
+
+/// The longest file of statements read.
+const MAX_STATEMENTS: u64 = 16 << 20;
+
+/// 32 bytes as the rule takes them.
+pub fn id(text: &str) -> Option<Id> {
+    let bytes = bytes32(text)?;
+    let (high, low) = bytes.split_at(16);
+    Some(Id {
+        high: u128::from_be_bytes(high.try_into().ok()?),
+        low: u128::from_be_bytes(low.try_into().ok()?),
+    })
+}
+
+pub fn hex(id: &Id) -> String {
+    format!("{:032x}{:032x}", id.high, id.low)
+}
+
+pub fn line(statement: &Statement) -> String {
+    let tag = match statement.kind {
+        Kind::Grant => GRANT,
+        Kind::Revoke => REVOKE,
+    };
+    format!(
+        "{tag} {} {}",
+        hex(&statement.authority),
+        hex(&statement.deploy)
+    )
+}
+
+/// The statement of one line.
+pub fn statement(line: &str) -> Option<Statement> {
+    let words: Vec<&str> = line.split(' ').collect();
+    let &[tag, authority, deploy] = words.as_slice() else {
+        return None;
+    };
+    let kind = match tag {
+        GRANT => Kind::Grant,
+        REVOKE => Kind::Revoke,
+        _ => return None,
+    };
+    Some(Statement {
+        authority: id(authority)?,
+        deploy: id(deploy)?,
+        kind,
+    })
+}
+
+/// The statements of a file of lines, or the number, from 1, of the first line that is not one.
+pub fn statements(text: &[u8]) -> Result<Vec<Statement>, usize> {
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    text.split(|&byte| byte == b'\n')
+        .enumerate()
+        .map(|(index, raw)| {
+            std::str::from_utf8(raw)
+                .ok()
+                .and_then(statement)
+                .ok_or(index + 1)
+        })
+        .collect()
+}
+
+/// The files of statements, by chain. The first two are required.
+#[derive(Default)]
+pub struct Chains<'a> {
+    solana: Option<&'a Path>,
+    icp: Option<&'a Path>,
+    expchain: Option<&'a Path>,
+    bridge: Option<&'a Path>,
+    /// How long ago a file may have been written, if that is bounded.
+    max_age: Option<Duration>,
+}
+
+/// The chains, in the order `check` answers in.
+pub const NAMES: [&str; 4] = ["solana", "icp", "expchain", "bridge"];
+
+/// A number of seconds above zero, written in decimal digits.
+pub fn seconds(text: &str) -> Option<Duration> {
+    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    digits
+        .then(|| text.parse().ok())
+        .flatten()
+        .filter(|&seconds| seconds > 0)
+        .map(Duration::from_secs)
+}
+
+/// Reads `--<chain> <file>` pairs, each chain at most once, Solana and ICP always, and
+/// `--max-age <seconds>` at most once.
+pub fn chains(arguments: &[OsString]) -> Option<Chains<'_>> {
+    let mut chains = Chains::default();
+    for pair in arguments.chunks(2) {
+        let [flag, file] = pair else {
+            return None;
+        };
+        let flag = flag.to_str()?;
+        if flag == "--max-age" {
+            if chains.max_age.replace(seconds(file.to_str()?)?).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let slot = match flag {
+            "--solana" => &mut chains.solana,
+            "--icp" => &mut chains.icp,
+            "--expchain" => &mut chains.expchain,
+            "--bridge" => &mut chains.bridge,
+            _ => return None,
+        };
+        if slot.replace(Path::new(file)).is_some() {
+            return None;
+        }
+    }
+    (chains.solana.is_some() && chains.icp.is_some()).then_some(chains)
+}
+
+pub fn word(says: Says) -> &'static str {
+    match says {
+        Says::Granted => "granted",
+        Says::Silent => "no grant",
+        Says::Revoked => "REVOKED",
+        Says::Off => "not asked",
+    }
+}
+
+/// An error if a file written at `written` is older than `limit` at `now`, or is dated after
+/// `now`, which would keep it young for longer than the limit.
+pub fn fresh(written: SystemTime, now: SystemTime, limit: Duration) -> Result<(), &'static str> {
+    match now.duration_since(written) {
+        Ok(age) if age <= limit => Ok(()),
+        Ok(_) => Err("is too old"),
+        Err(_) => Err("is dated in the future"),
+    }
+}
+
+/// What each chain's file says about the deploy.
+pub fn check(authority: &Id, deploy: &Id, files: &Chains) -> io::Result<[Says; 4]> {
+    let opened = open_distinct([files.solana, files.icp, files.expchain, files.bridge])?;
+    let mut found = [Says::Off; 4];
+    for (says, input) in found.iter_mut().zip(opened) {
+        let Some(input) = input else {
+            continue;
+        };
+        let path = input.path();
+        if let Some(limit) = files.max_age {
+            // Of the file that is read below, not of whatever its path names by then.
+            let written = input.modified()?;
+            fresh(written, SystemTime::now(), limit)
+                .map_err(|why| invalid(format!("{} {why}", path.display())))?;
+        }
+        let list = statements(&input.read(MAX_STATEMENTS)?).map_err(|number| {
+            invalid(format!(
+                "{}: line {number} is not a statement line",
+                path.display()
+            ))
+        })?;
+        *says = admission::says(&list, authority, deploy);
+    }
+    Ok(found)
+}
