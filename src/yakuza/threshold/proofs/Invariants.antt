@@ -4,7 +4,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.threshold.crate.given use distinct-given, has_approval-given, has_revoke-given, member-given, missing-given, vetoed-given
-from Rattle.threshold.specs use count, distinct, has-approval, has-revoke, member, vetoed
+-- The spec's names that a function's answer below also has are brought in as other names.
+from Rattle.threshold.specs use count, distinct as all-distinct, has-approval, has-revoke, member as listed,
+    vetoed as any-revoked
 from RattleGenerated.Prelude use length, ◌&&◌, ◌-◌, ◌||◌, ◌≡◌
 
 -- What has been seen, or what is left to see, holds an approval exactly when the whole list does.
@@ -25,22 +27,22 @@ has_revoke = record {
 abbrev pub member {𝓁} : member-given {𝓁, _}
 member = record {
   loop-other = λ now.
-    (now.found || member now.other-iterator now.verifier.now)
-      ≡ member now.verifiers.now now.verifier.now;
+    (now.found || listed now.other-iterator now.verifier.now)
+      ≡ listed now.verifiers.now now.verifier.now;
 }
 
 -- What is left is distinct, and nothing passed over repeats, exactly when the whole list is.
 abbrev pub distinct {𝓁} : distinct-given {𝓁, _}
 distinct = record {
-  loop-rest = λ now. (now.unique && distinct now.rest.now) ≡ distinct now.verifiers.now;
+  loop-rest = λ now. (now.unique && all-distinct now.rest.now) ≡ all-distinct now.verifiers.now;
   loop-rest-measure = λ now. length now.rest;
 }
 
 abbrev pub vetoed {𝓁} : vetoed-given {𝓁, _}
 vetoed = record {
   loop-verifier = λ now.
-    (now.found || vetoed now.statements.now now.verifier-iterator now.release.now)
-      ≡ vetoed now.statements.now now.verifiers.now now.release.now;
+    (now.found || any-revoked now.statements.now now.verifier-iterator now.release.now)
+      ≡ any-revoked now.statements.now now.verifiers.now now.release.now;
 }
 
 -- What is still needed beyond what the rest can give is what the whole list leaves missing.
