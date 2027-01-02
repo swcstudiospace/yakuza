@@ -229,7 +229,7 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
 **Requirements**: [RTL-03, RW-01]
 **Success Criteria** (what must be TRUE):
   1. Process start, mmap and KVM ioctls work from Rattle and are tested
-**Plans**: 6 (`.planning/phase-16-plan.md`)
+**Plans**: 14 (`.planning/phase-16-plan.md`)
 - [x] 16-01: The FFI inventory made exhaustive from the tree — every foreign call the shim, runtime,
   agent and Dragonball call sites need, classified native or FFI with its contract sketched — as the
   FFI-LIST data file the CI list check reads. Docs and list only
@@ -253,6 +253,17 @@ The order follows decision D1 in PROJECT.md: the security core comes before the 
   covering name/dumpable/no-new-privs only
 - [x] 16-06: Evidence write-back and the downstream freeze: boundary version v1 frozen with its
   FFI-LIST hash; a boundary change re-opens parity for every consumer (Phases 17-20)
+- [x] 16-10: Start and reap (filed by 18-02, inventory F1, F2, F4 and the C5 delta): start with
+  descriptors, exact env, cwd, session and PID namespace; non-blocking reap any; subreaper;
+  block SIGCHLD for signalfd
+- [ ] 16-11: Confinement (filed by 18-02): unshare, identity and capability sets, seccomp
+  filter load, exec, resource limits
+- [ ] 16-12: Mounts and root (filed by 18-02): pivot_root/chroot, hostname, long overlay mount,
+  copy a mount tree
+- [ ] 16-13: Terminal and machine (filed by 18-02): terminal open/size/controlling, entropy
+  reseed, swapon, power-off
+- [ ] 16-14: Boundary v2 frozen (filed by 18-02; after wave 4): FFI-LIST v2 hash, the 46 calls,
+  and the parity re-open record
 
 #### Phase 17: Shim and runtime
 **Goal**: The containerd shim and runtime are Rattle
