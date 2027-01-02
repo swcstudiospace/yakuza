@@ -9,7 +9,7 @@
 -- statement is the rule itself: byte equality, the validator's namespace
 -- and gating conditions, and the Linux mount flag table.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌
 from native.Bool use eqb
 from std.Bool use Bool, false, true, cond, ◌||◌, ◌&&◌, not
 from RattleGenerated.Prelude use List, [], ◌∷◌
