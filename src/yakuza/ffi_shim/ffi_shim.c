@@ -31,8 +31,13 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
 
 extern char **environ;
 
@@ -1022,5 +1027,720 @@ uint32_t yakuza_ffi_recv_fds(int32_t sock, int32_t *out_fds, size_t out_len,
   }
   free(control);
   *out_count = count;
+  return 0;
+}
+
+// ---------------------------------------------------------------------
+// Unit 16-10 (Phase 18 unit 18-02 filing): F1 start, F2 reap any,
+// F4 subreaper and the C5 delta block_sigchld. Same rules as every
+// listed call: raw errno, output slots untouched unless the call
+// succeeds, no decisions, no retries, no callbacks into Rattle.
+
+// start flags: the known bits are the low four.
+#define START_NEW_SESSION 1u
+#define START_NEW_PID_NS 2u
+#define START_NEW_MOUNT_NS 4u
+#define START_DEFAULT_SIGNALS 8u
+#define START_KNOWN_LIMIT 16u
+#define START_MAX_DESCRIPTORS 1024u
+
+struct start_pair {
+  int src;
+  int dst;
+};
+
+struct start_plan {
+  char *path;
+  char **argv;
+  char **envp;
+  char *cwd;
+  struct start_pair *pairs;
+  size_t pair_count;
+  int *temps;
+  int *keep;
+  uint32_t flags;
+  int32_t pidns_fd;
+};
+
+struct start_ns_msg {
+  uint32_t pid;
+  uint32_t err;
+};
+
+// Parses the layer's wire form of an environment: NUL-terminated
+// strings laid end to end, ended by an empty string or the end of the
+// buffer. An empty buffer is the empty environment (never inherited).
+// Returns NULL on ENOMEM (errno is set to ENOMEM) or EINVAL for NULL
+// with length.
+static char **build_env(const uint8_t *env, size_t env_len, uint32_t *err) {
+  *err = 0;
+  if (env == NULL && env_len > 0) {
+    *err = as_errno(EINVAL);
+    return NULL;
+  }
+  size_t count = 0;
+  for (size_t at = 0; at < env_len && env[at] != '\0';) {
+    count++;
+    while (at < env_len && env[at] != '\0') {
+      at++;
+    }
+    at++;
+  }
+  char **envp = calloc(count + 1, sizeof(char *));
+  if (envp == NULL) {
+    *err = as_errno(ENOMEM);
+    return NULL;
+  }
+  size_t slot = 0;
+  for (size_t at = 0; at < env_len && env[at] != '\0'; slot++) {
+    size_t len = 0;
+    while (at + len < env_len && env[at + len] != '\0') {
+      len++;
+    }
+    envp[slot] = malloc(len + 1);
+    if (envp[slot] == NULL) {
+      for (size_t i = 0; i < slot; i++) {
+        free(envp[i]);
+      }
+      free(envp);
+      *err = as_errno(ENOMEM);
+      return NULL;
+    }
+    memcpy(envp[slot], env + at, len);
+    envp[slot][len] = '\0';
+    at += len + 1;
+  }
+  return envp;
+}
+
+// Parses the descriptor table: little-endian pairs (source fd, target
+// fd). Length must be a multiple of 8, each value an int32 bound, no
+// duplicate target (which would leave the last one silently winning),
+// and at most 1024 pairs.
+static uint32_t parse_pairs(const uint8_t *desc, size_t desc_len,
+                            struct start_pair **out, size_t *out_count) {
+  *out = NULL;
+  *out_count = 0;
+  if (desc == NULL && desc_len > 0) {
+    return as_errno(EINVAL);
+  }
+  if (desc_len % 8 != 0) {
+    return as_errno(EINVAL);
+  }
+  size_t count = desc_len / 8;
+  if (count > START_MAX_DESCRIPTORS) {
+    return as_errno(EINVAL);
+  }
+  if (count == 0) {
+    return 0;
+  }
+  struct start_pair *pairs = calloc(count, sizeof(*pairs));
+  if (pairs == NULL) {
+    return as_errno(ENOMEM);
+  }
+  for (size_t i = 0; i < count; i++) {
+    const uint8_t *p = desc + i * 8;
+    uint32_t src = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                   ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    uint32_t dst = (uint32_t)p[4] | ((uint32_t)p[5] << 8) |
+                   ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+    if (src > (uint32_t)INT_MAX || dst > (uint32_t)INT_MAX) {
+      free(pairs);
+      return as_errno(EINVAL);
+    }
+    for (size_t j = 0; j < i; j++) {
+      if (pairs[j].dst == (int)dst) {
+        free(pairs);
+        return as_errno(EINVAL);
+      }
+    }
+    pairs[i].src = (int)src;
+    pairs[i].dst = (int)dst;
+  }
+  *out = pairs;
+  *out_count = count;
+  return 0;
+}
+
+static void sort_ints(int *values, size_t count) {
+  for (size_t i = 1; i < count; i++) {
+    int value = values[i];
+    size_t j = i;
+    while (j > 0 && values[j - 1] > value) {
+      values[j] = values[j - 1];
+      j--;
+    }
+    values[j] = value;
+  }
+}
+
+// Closes every descriptor not in `keep` by closing the gaps around the
+// sorted keep list with close_range(2). A kernel that lacks
+// close_range (ENOSYS) returns its errno: the child must never exec
+// with an unlisted descriptor still open.
+static int close_unlisted(int *keep, size_t count) {
+  sort_ints(keep, count);
+  uint32_t next = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (keep[i] < 0) {
+      continue;
+    }
+    uint32_t fd = (uint32_t)keep[i];
+    if (fd < next) {
+      continue;
+    }
+    if (fd > next) {
+      if (syscall(SYS_close_range, next, fd - 1, 0) != 0) {
+        return errno;
+      }
+    }
+    if (fd == UINT32_MAX) {
+      return 0;
+    }
+    next = fd + 1;
+  }
+  if (next != 0 && syscall(SYS_close_range, next, UINT32_MAX, 0) != 0) {
+    return errno;
+  }
+  return 0;
+}
+
+// Restores default signal handling in the child: empty signal mask and
+// every catchable signal set to SIG_DFL, through raw syscalls (the
+// child after clone must not rely on libc state copied from a possibly
+// multithreaded parent).
+static int reset_signals(void) {
+  unsigned long empty[1] = {0};
+  if (syscall(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, empty, NULL, 8) != 0) {
+    return errno;
+  }
+  for (int sig = 1; sig <= 64; sig++) {
+    if (sig == SIGKILL || sig == SIGSTOP) {
+      continue;
+    }
+    unsigned long action[4] = {0, 0, 0, 0};
+    if (syscall(SYS_rt_sigaction, sig, action, NULL, 8) != 0 && errno != EINVAL) {
+      return errno;
+    }
+  }
+  return 0;
+}
+
+// The child half of start: signal reset, session, descriptor table,
+// directory, then exec. Uses only preallocated memory and syscalls and
+// never returns (execve success replaces the process; every failure
+// writes its errno to the CLOEXEC error pipe and exits 127).
+static void start_child(const struct start_plan *plan, int error_fd) {
+  int err = 0;
+  if (plan->flags & START_DEFAULT_SIGNALS) {
+    err = reset_signals();
+    if (err != 0) {
+      goto fail;
+    }
+  }
+  if (plan->flags & START_NEW_SESSION) {
+    if (setsid() == (pid_t)-1) {
+      err = errno;
+      goto fail;
+    }
+  }
+  {
+    int max_target = -1;
+    for (size_t i = 0; i < plan->pair_count; i++) {
+      if (plan->pairs[i].dst > max_target) {
+        max_target = plan->pairs[i].dst;
+      }
+    }
+    // Compute in long: max_target may be INT_MAX, where +1 overflows int.
+    long min_long = (long)max_target + 1;
+    if (min_long < 1024) {
+      min_long = 1024;
+    }
+    if ((long)error_fd >= min_long) {
+      min_long = (long)error_fd + 1;
+    }
+    if (min_long > INT_MAX) {
+      err = EINVAL;
+      goto fail;
+    }
+    int min_fd = (int)min_long;
+    for (size_t i = 0; i < plan->pair_count; i++) {
+      int temp = fcntl(plan->pairs[i].src, F_DUPFD_CLOEXEC, min_fd);
+      if (temp < 0) {
+        err = errno;
+        goto fail;
+      }
+      plan->temps[i] = temp;
+      min_fd = temp + 1;
+    }
+    for (size_t i = 0; i < plan->pair_count; i++) {
+      if (dup2(plan->temps[i], plan->pairs[i].dst) < 0) {
+        err = errno;
+        goto fail;
+      }
+    }
+    for (size_t i = 0; i < plan->pair_count; i++) {
+      close(plan->temps[i]);
+      plan->keep[i] = plan->pairs[i].dst;
+    }
+    plan->keep[plan->pair_count] = error_fd;
+    err = close_unlisted(plan->keep, plan->pair_count + 1);
+    if (err != 0) {
+      goto fail;
+    }
+  }
+  if (plan->cwd != NULL && chdir(plan->cwd) != 0) {
+    err = errno;
+    goto fail;
+  }
+  execve(plan->path, plan->argv, plan->envp);
+  err = errno;
+fail: {
+  ssize_t ignored = write(error_fd, &err, sizeof(err));
+  (void)ignored;
+}
+  _exit(127);
+}
+
+// Reads the exec error pipe: true when the child wrote an errno,
+// false when every write end closed (exec succeeded).
+static int read_exec_error(int fd, int *out_err) {
+  size_t got = 0;
+  char *into = (char *)out_err;
+  while (got < sizeof(int)) {
+    ssize_t n = read(fd, into + got, sizeof(int) - got);
+    if (n == 0) {
+      break;
+    }
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    got += (size_t)n;
+  }
+  return got == sizeof(int);
+}
+
+static void wait_for_pid(pid_t pid) {
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+}
+
+static void free_start_plan(struct start_plan *plan) {
+  if (plan->argv != NULL) {
+    // argv[0] is plan->path: freed by free_argv.
+    free_argv(plan->argv);
+    plan->path = NULL;
+  }
+  if (plan->path != NULL) {
+    free(plan->path);
+  }
+  if (plan->envp != NULL) {
+    free_argv(plan->envp);
+  }
+  if (plan->cwd != NULL) {
+    free(plan->cwd);
+  }
+  free(plan->pairs);
+  free(plan->temps);
+  free(plan->keep);
+}
+
+// F1 start: one program with stated argv, exact environment, directory,
+// descriptor table, optional new session, new PID namespace or join of
+// a given PID namespace, and optional new mount namespace and default
+// signal handling. Returns a pidfd in out_pidfd and the child's pid in
+// out_pid; on failure no child is left running and both slots are
+// untouched. The clone happens in the shim (never a fork returning into
+// Rattle code), and the child only runs C setup before execve.
+uint32_t yakuza_ffi_start(const uint8_t *path, size_t path_len,
+                          const uint8_t *argv_bytes, size_t argv_len,
+                          const uint8_t *env_bytes, size_t env_len,
+                          const uint8_t *cwd, size_t cwd_len,
+                          const uint8_t *desc, size_t desc_len,
+                          uint32_t flags, int32_t pidns_fd,
+                          int32_t *out_pidfd, uint32_t *out_pid) {
+  if (flags >= START_KNOWN_LIMIT || pidns_fd < -1) {
+    return as_errno(EINVAL);
+  }
+  if ((flags & START_NEW_PID_NS) && pidns_fd >= 0) {
+    return as_errno(EINVAL);
+  }
+  if ((path == NULL && path_len > 0) || (argv_bytes == NULL && argv_len > 0) ||
+      (env_bytes == NULL && env_len > 0) || (cwd == NULL && cwd_len > 0) ||
+      (desc == NULL && desc_len > 0)) {
+    return as_errno(EINVAL);
+  }
+  struct start_plan plan;
+  memset(&plan, 0, sizeof(plan));
+  plan.flags = flags;
+  plan.pidns_fd = pidns_fd;
+  uint32_t err = 0;
+
+  // Validate the path wire form and the 4096-byte bound the proved
+  // side's spawn_path_valid states.
+  if (path_len == 0 || path_len > 4096 || path[path_len - 1] != '\0') {
+    return as_errno(EINVAL);
+  }
+  {
+    char *checked = NULL;
+    err = wire_dup(path, path_len, 0, &checked);
+    if (err != 0) {
+      return err;
+    }
+    free(checked);
+  }
+  char *path_copy = NULL;
+  plan.argv = build_argv(path, path_len, argv_bytes, argv_len, &path_copy);
+  if (plan.argv == NULL) {
+    return as_errno(ENOMEM);
+  }
+  plan.path = path_copy;
+  plan.envp = build_env(env_bytes, env_len, &err);
+  if (plan.envp == NULL) {
+    free_start_plan(&plan);
+    return err != 0 ? err : as_errno(ENOMEM);
+  }
+  err = wire_dup(cwd, cwd_len, 1, &plan.cwd);
+  if (err != 0) {
+    free_start_plan(&plan);
+    return err;
+  }
+  err = parse_pairs(desc, desc_len, &plan.pairs, &plan.pair_count);
+  if (err != 0) {
+    free_start_plan(&plan);
+    return err;
+  }
+  plan.keep = calloc(plan.pair_count + 1, sizeof(int));
+  if (plan.pair_count > 0) {
+    plan.temps = calloc(plan.pair_count, sizeof(int));
+  }
+  if (plan.keep == NULL || (plan.pair_count > 0 && plan.temps == NULL)) {
+    free_start_plan(&plan);
+    return as_errno(ENOMEM);
+  }
+  int max_target = -1;
+  for (size_t i = 0; i < plan.pair_count; i++) {
+    if (plan.pairs[i].dst > max_target) {
+      max_target = plan.pairs[i].dst;
+    }
+  }
+  long move_long = (long)max_target + 1;
+  if (move_long < 1024) {
+    move_long = 1024;
+  }
+  if (move_long > INT_MAX) {
+    free_start_plan(&plan);
+    return as_errno(EINVAL);
+  }
+  int pipe_fds[2];
+  if (pipe2(pipe_fds, O_CLOEXEC) != 0) {
+    err = current_errno();
+    free_start_plan(&plan);
+    return err;
+  }
+  // Move the error pipe's write end above every target fd so a caller
+  // target number can never collide with the shim's private pipe.
+  int move_from = (int)move_long;
+  int error_w = fcntl(pipe_fds[1], F_DUPFD_CLOEXEC, move_from);
+  if (error_w < 0) {
+    err = current_errno();
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+    free_start_plan(&plan);
+    return err;
+  }
+  close(pipe_fds[1]);
+  int error_r = pipe_fds[0];
+
+  if (pidns_fd < 0) {
+    int pidfd = -1;
+    unsigned long clone_flags = SIGCHLD | CLONE_PIDFD;
+    if (flags & START_NEW_PID_NS) {
+      clone_flags |= CLONE_NEWPID;
+    }
+    if (flags & START_NEW_MOUNT_NS) {
+      clone_flags |= CLONE_NEWNS;
+    }
+    long pid = syscall(SYS_clone, clone_flags, 0, &pidfd, 0, 0);
+    if (pid < 0) {
+      err = current_errno();
+      close(error_r);
+      close(error_w);
+      free_start_plan(&plan);
+      return err;
+    }
+    if (pid == 0) {
+      start_child(&plan, error_w);
+    }
+    close(error_w);
+    int child_err = 0;
+    int failed = read_exec_error(error_r, &child_err);
+    close(error_r);
+    if (failed) {
+      if (pidfd >= 0) {
+        close(pidfd);
+      }
+      wait_for_pid((pid_t)pid);
+      free_start_plan(&plan);
+      return as_errno(child_err);
+    }
+    *out_pidfd = pidfd;
+    *out_pid = (uint32_t)pid;
+    free_start_plan(&plan);
+    return 0;
+  }
+
+  // Given PID namespace: a short-lived intermediate enters it with
+  // setns(CLONE_NEWPID) and clones the real child with CLONE_PARENT,
+  // so the child is in the target namespace and remains this process's
+  // own child. The intermediate passes the child's pidfd back over a
+  // private SCM_RIGHTS socketpair and exits.
+  int sock[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sock) != 0) {
+    err = current_errno();
+    close(error_r);
+    close(error_w);
+    free_start_plan(&plan);
+    return err;
+  }
+  long mid = syscall(SYS_clone, SIGCHLD, 0, NULL, 0, 0);
+  if (mid < 0) {
+    err = current_errno();
+    close(sock[0]);
+    close(sock[1]);
+    close(error_r);
+    close(error_w);
+    free_start_plan(&plan);
+    return err;
+  }
+  if (mid == 0) {
+    close(sock[0]);
+    close(error_r);
+    uint32_t child_err = 0;
+    int child_pidfd = -1;
+    uint32_t child_pid = 0;
+    int ns_fd = fcntl(plan.pidns_fd, F_DUPFD_CLOEXEC, 0);
+    if (ns_fd < 0) {
+      child_err = current_errno();
+    } else {
+      if (syscall(SYS_setns, ns_fd, CLONE_NEWPID) != 0) {
+        child_err = current_errno();
+      }
+      close(ns_fd);
+    }
+    if (child_err == 0) {
+      unsigned long child_flags = SIGCHLD | CLONE_PIDFD | CLONE_PARENT;
+      if (plan.flags & START_NEW_MOUNT_NS) {
+        child_flags |= CLONE_NEWNS;
+      }
+      long pid = syscall(SYS_clone, child_flags, 0, &child_pidfd, 0, 0);
+      if (pid < 0) {
+        child_err = current_errno();
+      } else if (pid == 0) {
+        start_child(&plan, error_w);
+      } else {
+        child_pid = (uint32_t)pid;
+      }
+    }
+    struct start_ns_msg message;
+    message.pid = child_pid;
+    message.err = child_err;
+    struct iovec iov;
+    iov.iov_base = &message;
+    iov.iov_len = sizeof(message);
+    char control[CMSG_SPACE(sizeof(int))];
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (child_err == 0 && child_pidfd >= 0) {
+      memset(control, 0, sizeof(control));
+      msg.msg_control = control;
+      msg.msg_controllen = sizeof(control);
+      struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+      cmsg->cmsg_level = SOL_SOCKET;
+      cmsg->cmsg_type = SCM_RIGHTS;
+      cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(cmsg), &child_pidfd, sizeof(int));
+    }
+    if (sendmsg(sock[1], &msg, 0) < 0 && child_pid != 0) {
+      // The parent will never learn this child's pid; do not leave it
+      // running unattached when the descriptor hand-off failed.
+      kill((pid_t)child_pid, SIGKILL);
+    }
+    if (child_pidfd >= 0) {
+      close(child_pidfd);
+    }
+    close(error_w);
+    close(sock[1]);
+    _exit(0);
+  }
+  close(sock[1]);
+  struct start_ns_msg message;
+  memset(&message, 0, sizeof(message));
+  struct iovec iov;
+  iov.iov_base = &message;
+  iov.iov_len = sizeof(message);
+  char control[CMSG_SPACE(sizeof(int))];
+  memset(control, 0, sizeof(control));
+  struct msghdr msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  ssize_t received;
+  do {
+    received = recvmsg(sock[0], &msg, MSG_CMSG_CLOEXEC);
+  } while (received < 0 && errno == EINTR);
+  uint32_t recv_err = received < 0 ? current_errno() : 0;
+  int received_fd = -1;
+  size_t received_fds = 0;
+  if (received > 0) {
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+      if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+        size_t n = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < n; i++) {
+          int fd = -1;
+          memcpy(&fd, (const char *)CMSG_DATA(cmsg) + i * sizeof(int), sizeof(fd));
+          if (received_fd < 0) {
+            received_fd = fd;
+          } else {
+            close(fd);
+          }
+          received_fds++;
+        }
+      }
+    }
+  }
+  close(sock[0]);
+  close(error_w);
+  wait_for_pid((pid_t)mid);
+  if (received < 0 || recv_err != 0) {
+    if (received_fd >= 0) {
+      close(received_fd);
+    }
+    close(error_r);
+    free_start_plan(&plan);
+    return recv_err != 0 ? recv_err : as_errno(EIO);
+  }
+  if (received != (ssize_t)sizeof(message)) {
+    if (received_fd >= 0) {
+      close(received_fd);
+    }
+    close(error_r);
+    free_start_plan(&plan);
+    return as_errno(EIO);
+  }
+  if (message.err != 0) {
+    if (received_fd >= 0) {
+      close(received_fd);
+    }
+    close(error_r);
+    free_start_plan(&plan);
+    return message.err;
+  }
+  if (received_fd < 0 || received_fds != 1 || message.pid == 0) {
+    if (received_fd >= 0) {
+      close(received_fd);
+    }
+    close(error_r);
+    free_start_plan(&plan);
+    return as_errno(EIO);
+  }
+  int child_err = 0;
+  int failed = read_exec_error(error_r, &child_err);
+  close(error_r);
+  if (failed) {
+    close(received_fd);
+    kill((pid_t)message.pid, SIGKILL);
+    wait_for_pid((pid_t)message.pid);
+    free_start_plan(&plan);
+    return as_errno(child_err);
+  }
+  *out_pidfd = received_fd;
+  *out_pid = message.pid;
+  free_start_plan(&plan);
+  return 0;
+}
+
+// F2 reap any: non-blocking reap of any finished child (including
+// reparented orphans when the caller is a subreaper). On success
+// (result 0) writes out_reaped (1 when a child was reaped, 0 when
+// nothing was ready or there are no children), and, when 1, out_pid
+// and the 8-byte exit structure ffi::parse_exit decodes. out_status
+// must have room for exactly 8 bytes (EINVAL otherwise). On an errno
+// no slot is written.
+uint32_t yakuza_ffi_reap_any(uint32_t *out_reaped, uint32_t *out_pid,
+                             uint8_t *out_status, size_t out_status_len) {
+  if (out_status_len != 8) {
+    return as_errno(EINVAL);
+  }
+  int status = 0;
+  pid_t pid;
+  do {
+    pid = waitpid(-1, &status, WNOHANG | __WALL);
+  } while (pid < 0 && errno == EINTR);
+  if (pid < 0) {
+    if (errno == ECHILD) {
+      *out_reaped = 0;
+      return 0;
+    }
+    return current_errno();
+  }
+  if (pid == 0) {
+    *out_reaped = 0;
+    return 0;
+  }
+  uint8_t exit[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  if (WIFEXITED(status)) {
+    int code = WEXITSTATUS(status);
+    exit[0] = 1;
+    exit[2] = (uint8_t)((code >> 8) & 0xff);
+    exit[3] = (uint8_t)(code & 0xff);
+  } else if (WIFSIGNALED(status)) {
+    int signal_number = WTERMSIG(status);
+    exit[0] = 2;
+    exit[1] = WCOREDUMP(status) ? 1 : 0;
+    exit[2] = (uint8_t)((signal_number >> 8) & 0xff);
+    exit[3] = (uint8_t)(signal_number & 0xff);
+  } else {
+    // Stopped/continued children are not requested (no WUNTRACED /
+    // WCONTINUED): return EINVAL rather than claiming a bogus exit.
+    return as_errno(EINVAL);
+  }
+  memcpy(out_status, exit, 8);
+  *out_pid = (uint32_t)pid;
+  *out_reaped = 1;
+  return 0;
+}
+
+// F4 subreaper: become a child subreaper in the calling process.
+uint32_t yakuza_ffi_set_subreaper(void) {
+  if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+    return current_errno();
+  }
+  return 0;
+}
+
+// C5 delta: block SIGCHLD in the calling thread. Threads started
+// afterwards inherit the mask; call it once before any thread starts
+// when the caller's signalfd is to receive child exits. The public
+// signalfd4 (Rattle std) then delivers them.
+uint32_t yakuza_ffi_block_sigchld(void) {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGCHLD);
+  // rt_sigprocmask on the calling thread (SIG_BLOCK = 0, sigset size 8):
+  // the kernel mask is per thread, so this affects only the caller and
+  // the threads it starts afterwards (their inherited mask).
+  if (syscall(SYS_rt_sigprocmask, 0, &set, NULL, 8) != 0) {
+    return current_errno();
+  }
   return 0;
 }

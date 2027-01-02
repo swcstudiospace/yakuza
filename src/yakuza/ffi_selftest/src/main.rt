@@ -19,6 +19,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::linux;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::{fs, process};
@@ -994,6 +995,382 @@ fn spawn_true_pidfd() -> i32 {
         pidfd
     } else {
         -1
+    }
+}
+
+/// Builds one descriptor-table pair (source fd, target fd), both
+/// little-endian u32, the wire form `yakuza_ffi_start` takes.
+fn push_pair(out: &mut Vec<u8>, src: i32, dst: i32) {
+    let values = [src as u32, dst as u32];
+    let mut index = 0;
+    while index < 2 {
+        let value = values[index];
+        out.push((value % 256) as u8);
+        out.push(((value / 256) % 256) as u8);
+        out.push(((value / 65536) % 256) as u8);
+        out.push(((value / 16777216) % 256) as u8);
+        index += 1;
+    }
+}
+
+/// A path as a NUL-terminated byte string.
+fn c_path(path: &std::path::Path) -> Vec<u8> {
+    let mut bytes = format!("{}", path.display()).into_bytes();
+    bytes.push(0);
+    bytes
+}
+
+/// Unit 16-10's real-call cases: F1 start (descriptors, exact
+/// environment, directory, session, given/new PID namespace), F2 reap
+/// any, F4 subreaper and the C5 delta block_sigchld with the public
+/// signalfd4.
+fn start_reap_signal_tests(cases: &mut Cases) {
+    // Invalid forms leave both output slots untouched.
+    let mut pidfd: i32 = -7;
+    let mut child_pid: u32 = 0xdeadbeef;
+    let raw = ffi_shim::yakuza_ffi_start(
+        b"/bin/true\0", b"", b"", b"", b"", 16, -1, &mut pidfd, &mut child_pid,
+    );
+    cases.check(
+        "start with an unknown flag is EINVAL and leaves both outputs untouched",
+        matches!(ffi::decode_errno(raw), ffi::Errno::Invalid)
+            && pidfd == -7
+            && child_pid == 0xdeadbeef,
+    );
+    let raw = ffi_shim::yakuza_ffi_start(
+        b"/bin/true\0", b"", b"", b"", &[1, 2, 3, 4], 0, -1, &mut pidfd, &mut child_pid,
+    );
+    cases.check(
+        "start with a descriptor span not a multiple of 8 is EINVAL",
+        matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+    );
+    let raw = ffi_shim::yakuza_ffi_start(
+        b"/bin/true\0", b"", b"", b"", b"", 2, 0, &mut pidfd, &mut child_pid,
+    );
+    cases.check(
+        "start with new and given PID namespace together is EINVAL",
+        matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+    );
+    let mut duplicate_target: Vec<u8> = Vec::new();
+    push_pair(&mut duplicate_target, 0, 3);
+    push_pair(&mut duplicate_target, 1, 3);
+    let raw = ffi_shim::yakuza_ffi_start(
+        b"/bin/true\0", b"", b"", b"", &duplicate_target, 0, -1, &mut pidfd, &mut child_pid,
+    );
+    cases.check(
+        "start with duplicate descriptor targets is EINVAL",
+        matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+    );
+    let raw = ffi_shim::yakuza_ffi_start(
+        b"/yakuza-no-such-program\0", b"", b"", b"", b"", 8, -1, &mut pidfd, &mut child_pid,
+    );
+    cases.check(
+        "start of a missing program is ENOENT and leaves both outputs untouched",
+        matches!(ffi::decode_errno(raw), ffi::Errno::NoEntry)
+            && pidfd == -7
+            && child_pid == 0xdeadbeef,
+    );
+
+    // Full start: descriptors closed to the listed table, exact
+    // environment, directory and a new session (pid == pgrp == session).
+    let scratch = std::env::temp_dir().join(format!("yakuza-ffi-start-{}", process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let scratch_ok = fs::create_dir(&scratch).is_ok();
+    let _ = fs::write(scratch.join("marker"), "x");
+    let null = fs::OpenOptions::new().read(true).write(true).open("/dev/null");
+    let marker = fs::File::open(scratch.join("marker"));
+    let leak = fs::File::open("/dev/null");
+    if let (Ok(null_file), Ok(marker_file), Ok(leak_file)) = (null, marker, leak) {
+        let null_fd = null_file.as_raw_fd();
+        let marker_fd = marker_file.as_raw_fd();
+        let leak_fd = leak_file.as_raw_fd();
+        let mut desc: Vec<u8> = Vec::new();
+        push_pair(&mut desc, null_fd, 0);
+        push_pair(&mut desc, null_fd, 1);
+        push_pair(&mut desc, null_fd, 2);
+        push_pair(&mut desc, marker_fd, 3);
+        let command = format!(
+            "test -f marker && test -e /proc/$$/fd/3 && test \"$FOO\" = bar && test -z \"${{HOME+x}}\" && test ! -e /proc/$$/fd/{} && read -r a b c d e f rest < /proc/$$/stat && test \"$a\" = \"$e\" && test \"$a\" = \"$f\"",
+            leak_fd
+        );
+        let mut args: Vec<u8> = Vec::new();
+        args.extend_from_slice(b"-c\0");
+        args.extend_from_slice(command.as_bytes());
+        args.push(0);
+        args.push(0);
+        let cwd = c_path(&scratch);
+        let mut started_pidfd: i32 = -1;
+        let mut started_pid: u32 = 0;
+        let raw = ffi_shim::yakuza_ffi_start(
+            b"/bin/sh\0",
+            &args,
+            b"FOO=bar\0\0",
+            &cwd,
+            &desc,
+            1 | 8,
+            -1,
+            &mut started_pidfd,
+            &mut started_pid,
+        );
+        let started = is_success(raw) && started_pidfd >= 0 && started_pid > 0;
+        cases.check(
+            "start with descriptors, exact env, cwd and a new session succeeds",
+            started,
+        );
+        if started {
+            let mut status: Vec<u8> = vec![0; 8];
+            let raw = ffi_shim::yakuza_ffi_wait(started_pidfd, &mut status);
+            cases.check(
+                "the started shell sees its descriptors/env/cwd/session and exits 0",
+                is_success(raw) && matches!(ffi::parse_exit(&status), ffi::ExitState::Exited(0)),
+            );
+            let _ = ffi_shim::yakuza_ffi_close(started_pidfd);
+        }
+        // Given PID namespace: joining the caller's own namespace through
+        // the intermediate path works as root and is refused by an
+        // unprivileged runner (decoded refusal recorded, never hidden).
+        match fs::File::open("/proc/self/ns/pid") {
+            Ok(pidns) => {
+                let mut joined_pidfd: i32 = -1;
+                let mut joined_pid: u32 = 0;
+                let raw = ffi_shim::yakuza_ffi_start(
+                    b"/bin/true\0",
+                    b"",
+                    b"",
+                    b"",
+                    b"",
+                    8,
+                    pidns.as_raw_fd(),
+                    &mut joined_pidfd,
+                    &mut joined_pid,
+                );
+                match ffi::decode_errno(raw) {
+                    ffi::Errno::Success => {
+                        let mut status: Vec<u8> = vec![0; 8];
+                        let raw = ffi_shim::yakuza_ffi_wait(joined_pidfd, &mut status);
+                        cases.check(
+                            "start in a given PID namespace runs and exits 0",
+                            is_success(raw)
+                                && matches!(ffi::parse_exit(&status), ffi::ExitState::Exited(0)),
+                        );
+                        let _ = ffi_shim::yakuza_ffi_close(joined_pidfd);
+                    }
+                    ffi::Errno::Access | ffi::Errno::NoMemory | ffi::Errno::Unknown(_) => {
+                        cases.note(
+                            "start in a given PID namespace runs and exits 0",
+                            "runner refuses the namespace entry, decoded losslessly",
+                        );
+                    }
+                    _other => cases.check("start in a given PID namespace runs and exits 0", false),
+                }
+            }
+            Err(_) => cases.note(
+                "start in a given PID namespace runs and exits 0",
+                "no /proc/self/ns/pid on this host",
+            ),
+        }
+    } else {
+        cases.check("the start test's temporary descriptors open", false);
+    }
+    let _ = fs::remove_dir_all(&scratch);
+    cases.check("the start test's scratch directory was created", scratch_ok);
+
+    // New PID namespace: the child is PID 1 in it.
+    {
+        let mut args: Vec<u8> = Vec::new();
+        args.extend_from_slice(b"-c\0");
+        args.extend_from_slice(b"test \"$$\" = 1");
+        args.push(0);
+        args.push(0);
+        let mut ns_pidfd: i32 = -1;
+        let mut ns_pid: u32 = 0;
+        let raw = ffi_shim::yakuza_ffi_start(
+            b"/bin/sh\0",
+            &args,
+            b"PATH=/usr/bin:/bin\0\0",
+            b"",
+            b"",
+            2 | 8,
+            -1,
+            &mut ns_pidfd,
+            &mut ns_pid,
+        );
+        match ffi::decode_errno(raw) {
+            ffi::Errno::Success => {
+                let mut status: Vec<u8> = vec![0; 8];
+                let raw = ffi_shim::yakuza_ffi_wait(ns_pidfd, &mut status);
+                cases.check(
+                    "start in a new PID namespace runs as PID 1",
+                    is_success(raw) && matches!(ffi::parse_exit(&status), ffi::ExitState::Exited(0)),
+                );
+                let _ = ffi_shim::yakuza_ffi_close(ns_pidfd);
+            }
+            ffi::Errno::Access | ffi::Errno::NoMemory | ffi::Errno::Unknown(_) => cases.note(
+                "start in a new PID namespace runs as PID 1",
+                "runner refuses the namespace clone, decoded losslessly",
+            ),
+            _other => cases.check("start in a new PID namespace runs as PID 1", false),
+        }
+    }
+
+    // Reap any: the exit structure length is checked; the started child
+    // is reaped with its pid and exit 0, without blocking.
+    {
+        let mut short = [0u8; 4];
+        let mut reaped: u32 = 0;
+        let mut reaped_pid: u32 = 0;
+        let raw = ffi_shim::yakuza_ffi_reap_any(&mut reaped, &mut reaped_pid, &mut short);
+        cases.check(
+            "reap_any with a short exit structure is EINVAL",
+            matches!(ffi::decode_errno(raw), ffi::Errno::Invalid),
+        );
+        let mut spawn_pidfd: i32 = -1;
+        let mut spawn_pid: u32 = 0;
+        let raw = ffi_shim::yakuza_ffi_start(
+            b"/bin/sleep\0",
+            b"0.2\0\0",
+            b"",
+            b"",
+            b"",
+            8,
+            -1,
+            &mut spawn_pidfd,
+            &mut spawn_pid,
+        );
+        let spawned = is_success(raw);
+        cases.check("start /bin/sleep for reap_any succeeds", spawned && spawn_pid > 0);
+        if spawned {
+            let mut seen = false;
+            let mut seen_ok = false;
+            let mut spins: u32 = 0;
+            while spins < 2000000 && !seen {
+                let mut r: u32 = 9;
+                let mut p: u32 = 0;
+                let mut status: Vec<u8> = vec![0; 8];
+                let raw = ffi_shim::yakuza_ffi_reap_any(&mut r, &mut p, &mut status);
+                if is_success(raw) && r == 1 && p == spawn_pid {
+                    seen = true;
+                    seen_ok = matches!(ffi::parse_exit(&status), ffi::ExitState::Exited(0));
+                } else if !is_success(raw) {
+                    break;
+                } else {
+                    spins += 1;
+                    std::thread::yield_now();
+                }
+            }
+            cases.check("reap_any reaps the started child with its pid and exit 0", seen && seen_ok);
+            let _ = ffi_shim::yakuza_ffi_close(spawn_pidfd);
+        }
+    }
+
+    // Subreaper: a grandchild orphaned by its shell parent is
+    // reparented to this process and reaped here (a pid other than the
+    // shell's).
+    {
+        let raw = ffi_shim::yakuza_ffi_set_subreaper();
+        cases.check("set_subreaper succeeds", is_success(raw));
+        if is_success(raw) {
+            let mut args: Vec<u8> = Vec::new();
+            args.extend_from_slice(b"-c\0");
+            args.extend_from_slice(b"/bin/true &");
+            args.push(0);
+            args.push(0);
+            let mut shell_pidfd: i32 = -1;
+            let mut shell_pid: u32 = 0;
+            let raw = ffi_shim::yakuza_ffi_start(
+                b"/bin/sh\0",
+                &args,
+                b"PATH=/usr/bin:/bin\0\0",
+                b"",
+                b"",
+                8,
+                -1,
+                &mut shell_pidfd,
+                &mut shell_pid,
+            );
+            let spawned = is_success(raw);
+            cases.check(
+                "start a shell whose background child becomes an orphan",
+                spawned && shell_pid > 0,
+            );
+            let mut reaped_shell = false;
+            let mut reaped_orphan = false;
+            let mut spins: u32 = 0;
+            while spins < 5000000 && !(reaped_shell && reaped_orphan) {
+                let mut r: u32 = 9;
+                let mut p: u32 = 0;
+                let mut status: Vec<u8> = vec![0; 8];
+                let raw = ffi_shim::yakuza_ffi_reap_any(&mut r, &mut p, &mut status);
+                if is_success(raw) {
+                    if r == 1 {
+                        if p == shell_pid {
+                            reaped_shell = true;
+                        } else if p > 0 {
+                            reaped_orphan = true;
+                        }
+                    } else {
+                        spins += 1;
+                        std::thread::yield_now();
+                    }
+                } else {
+                    break;
+                }
+            }
+            cases.check(
+                "the subreaper reaps the orphaned grandchild (a pid other than the shell)",
+                spawned && reaped_shell && reaped_orphan,
+            );
+            if spawned {
+                let _ = ffi_shim::yakuza_ffi_close(shell_pidfd);
+            }
+        }
+    }
+
+    // Block SIGCHLD (the C5 delta): the public signalfd4 receives a
+    // child exit, and the child can still be waited for through its
+    // pidfd.
+    {
+        let raw = ffi_shim::yakuza_ffi_block_sigchld();
+        cases.check("block_sigchld succeeds", is_success(raw));
+        let set: &[u8] = &[0, 0, 1, 0, 0, 0, 0, 0];
+        let fd = linux::signalfd4(0xffffffff, set, 8, 0x80000);
+        cases.check("signalfd4 for SIGCHLD opens after block_sigchld", fd >= 0);
+        if fd >= 0 {
+            let mut child_pidfd: i32 = -1;
+            let mut child_pid: u32 = 0;
+            let raw = ffi_shim::yakuza_ffi_start(
+                b"/bin/true\0", b"", b"", b"", b"", 8, -1, &mut child_pidfd, &mut child_pid,
+            );
+            let started = is_success(raw);
+            let mut got: isize = -1;
+            let mut signo: u32 = 0;
+            if started {
+                let mut info = [0u8; 128];
+                got = linux::read(fd as u32, &mut info);
+                if got >= 4 {
+                    signo = (info[0] as u32)
+                        | ((info[1] as u32) << 8)
+                        | ((info[2] as u32) << 16)
+                        | ((info[3] as u32) << 24);
+                }
+            }
+            cases.check(
+                "blocked SIGCHLD arrives on the public signalfd as signal 17",
+                started && got >= 4 && signo == 17,
+            );
+            if started {
+                let mut status: Vec<u8> = vec![0; 8];
+                let raw = ffi_shim::yakuza_ffi_wait(child_pidfd, &mut status);
+                cases.check(
+                    "the child can still be waited for while SIGCHLD is blocked",
+                    is_success(raw) && matches!(ffi::parse_exit(&status), ffi::ExitState::Exited(0)),
+                );
+                let _ = ffi_shim::yakuza_ffi_close(child_pidfd);
+            }
+            unsafe {
+                linux::close(fd as u32);
+            }
+        }
     }
 }
 
@@ -2266,6 +2643,8 @@ fn run() -> u32 {
             _other => cases.check("an unnamed errno crosses by number (ENOTTY=25)", false),
         }
     }
+
+    start_reap_signal_tests(&mut cases);
 
     println!("# ffi_selftest: {} case(s), {} failure(s)", cases.n, cases.failures);
     cases.failures

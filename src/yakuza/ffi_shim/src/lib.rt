@@ -71,6 +71,65 @@ unsafe extern "C" {
     pub safe fn yakuza_ffi_wait(pidfd: i32, out_status: &mut [u8]) -> u32
         ensures { result < 4096 };
 
+    /// Starts one program with a stated argv, exact environment,
+    /// directory, descriptor table, session and PID namespace (16-10,
+    /// inventory F1). `path` is the layer's NUL-terminated wire form
+    /// (at most 4096 bytes); `argv` is the wire form `spawn` takes
+    /// (argv[0] is the path, then NUL-terminated arguments, ended by an
+    /// empty string or the end); `env` is the same list form with no
+    /// argv[0] prefix — the empty buffer is the empty environment,
+    /// never the caller's (unlike spawn). `cwd` is a NUL-terminated
+    /// directory path, or the empty buffer for the caller's directory
+    /// (a lone NUL is EINVAL). `descriptors` is a span of little-endian
+    /// u32 pairs (source fd, target fd), at most 1024 pairs, no
+    /// duplicate target and no value above INT_MAX; every other
+    /// descriptor is closed in the child, and the listed sources are
+    /// duplicated to the listed targets. `flags` bits: 1 new session
+    /// (setsid), 2 new PID namespace, 4 new mount namespace, 8 restore
+    /// default signal handling (empty signal mask, SIG_DFL for every
+    /// catchable signal); any other bit is EINVAL. `pidns_fd >= 0`
+    /// joins that PID namespace through a short-lived intermediate
+    /// that calls setns(CLONE_NEWPID) and clones the child with
+    /// CLONE_PARENT, so the child remains the caller's child; -1 is
+    /// none, below -1 or given together with bit 2 is EINVAL. On
+    /// success returns 0 with a pidfd-style handle in `out_pidfd`
+    /// (never a bare pid) and the child's pid in `out_pid`; on any
+    /// error no child is left running and both output slots are
+    /// untouched. The child never runs Rattle code after the clone:
+    /// the shim's child only resets signals, sets the session,
+    /// arranges descriptors, changes directory and execs.
+    #[total]
+    pub safe fn yakuza_ffi_start(path: &[u8], argv: &[u8], env: &[u8], cwd: &[u8], descriptors: &[u8], flags: u32, pidns_fd: i32, out_pidfd: &mut i32, out_pid: &mut u32) -> u32
+        ensures { result < 4096 };
+
+    /// Reaps any finished child without blocking (16-10, inventory
+    /// F2): waitpid(-1, WNOHANG | __WALL), which also receives
+    /// reparented orphans when the caller is a subreaper. `out_status`
+    /// must have room for exactly 8 bytes (EINVAL otherwise). On
+    /// success (result 0) writes `out_reaped` (1 when a child was
+    /// reaped; 0 when none was ready or there are no children) and,
+    /// only when 1, `out_pid` and the same 8-byte exit structure
+    /// `ffi::parse_exit` decodes. On an errno no slot is written.
+    #[total]
+    pub safe fn yakuza_ffi_reap_any(out_reaped: &mut u32, out_pid: &mut u32, out_status: &mut [u8]) -> u32
+        ensures { result < 4096 };
+
+    /// Becomes a child subreaper in the calling process (16-10,
+    /// inventory F4; prctl(PR_SET_CHILD_SUBREAPER, 1)): orphaned
+    /// descendants are reparented to the caller instead of init.
+    #[total]
+    pub safe fn yakuza_ffi_set_subreaper() -> u32
+        ensures { result < 4096 };
+
+    /// Blocks SIGCHLD in the calling thread (16-10, the C5 delta
+    /// found by 18-02): threads started afterwards inherit the mask,
+    /// so the public `os::linux::signalfd4` can receive child exits.
+    /// The pinned Rattle std has no public way to block SIGCHLD
+    /// (`Signal` has no SIGCHLD; rt_sigprocmask_block is pub(crate)).
+    #[total]
+    pub safe fn yakuza_ffi_block_sigchld() -> u32
+        ensures { result < 4096 };
+
     /// Sends `signal` to the process a pidfd names, and to no other: a
     /// pid reused after that process ended can't be hit. Zero sends
     /// nothing and only says whether the process is still there.
