@@ -107,6 +107,12 @@ jobs:
         run: toolchain/test-ffi.sh
       - name: Require the deliberately false FFI contract to fail
         run: toolchain/test-ffi-false-contract.sh
+      # Phase 18 (unit 18-02): the guest agent's C1-C10 capability check —
+      # every capability the pinned Rattle library provides natively is
+      # used against the running kernel here, so "native" is a green leg
+      # and C5's missing SIGCHLD block (filed in 16-10) is named in output.
+      - name: Run the agent capability check
+        run: toolchain/test-agent-caps.sh
       # The server that a gated guest image installs (tools/osbuilder, YAKUZA_VERDICTD): the very
       # binary that was just built, proved and tested.
       - run: install -D -m0755 bazel-bin/verdictd/verdictd "$RUNNER_TEMP/dist/yakuza-verdictd"

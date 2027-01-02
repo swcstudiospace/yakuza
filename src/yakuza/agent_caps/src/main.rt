@@ -1,0 +1,536 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! AGENT-CAPS: the Phase 18 unit 18-02 capability check
+//! (`.planning/phase-18-plan.md` §5, `.planning/phase-18-inventory.md`
+//! §14.3).
+//!
+//! The inventory could not say which of C1 to C10 the pinned Rattle
+//! release provides, because `linux.rt` is fetched at build time. This
+//! program settles each one by using it: every capability that is
+//! native is called against the running kernel and checked here, so
+//! that "native" is a green CI leg rather than a reading. Where the
+//! pinned library has no public way to make the call (C5's blocking of
+//! SIGCHLD; its `signalfd4` half is native), the line names the gap
+//! and the unit files it as an FFI delta in Phase 16's unit 16-10.
+//!
+//! It is an unproved shell in the Rust dialect (the `ffi_selftest`
+//! shape): only its tests and this run say what it does. It prints
+//! one TAP line per case and exits 1 if any exercised case fails.
+//! `toolchain/test-agent-caps.sh` runs it in CI.
+
+#![dialect(Rust)]
+
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::path::Path;
+use std::process;
+use std::signal::{Signal, Signals};
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+/// `AT_FDCWD` (-100) as the kernel's u32.
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY`.
+const O_RDONLY: u32 = 0;
+/// `O_WRONLY`.
+const O_WRONLY: u32 = 1;
+/// `O_CREAT`.
+const O_CREAT: u32 = 0o100;
+/// `O_CLOEXEC`.
+const O_CLOEXEC: u32 = 0o2000000;
+/// `O_DIRECTORY`.
+const O_DIRECTORY: u32 = 0o200000;
+/// `O_NOFOLLOW`.
+const O_NOFOLLOW: u32 = 0o400000;
+/// `O_PATH`.
+const O_PATH: u32 = 0o10000000;
+/// `S_IFIFO` (`mkfifo`'s mode type).
+const S_IFIFO: u32 = 0o010000;
+/// `S_IFREG`.
+const S_IFREG: u32 = 0o100000;
+/// `F_SETPIPE_SZ`.
+const F_SETPIPE_SZ: u32 = 1031;
+/// `F_GETPIPE_SZ`.
+const F_GETPIPE_SZ: u32 = 1032;
+/// `SFD_CLOEXEC`.
+const SFD_CLOEXEC: u32 = 0x8_0000;
+/// `AF_UNIX`.
+const AF_UNIX: u32 = 1;
+/// `SOCK_DGRAM`.
+const SOCK_DGRAM: u32 = 2;
+/// `SOCK_CLOEXEC`.
+const SOCK_CLOEXEC: u32 = 0x8_0000;
+/// Linux `EINVAL`.
+const EINVAL: isize = 22;
+/// Linux `EOPNOTSUPP` (`ENOTSUP`).
+const EOPNOTSUPP: isize = 95;
+
+struct Cases {
+    n: u32,
+    failures: u32,
+}
+
+impl Cases {
+    fn check(&mut self, name: &str, ok: bool) {
+        self.n += 1;
+        if ok {
+            println!("ok {} - {}", self.n, name);
+        } else {
+            println!("not ok {} - {}", self.n, name);
+            self.failures += 1;
+        }
+    }
+
+    /// A passing case is always recorded as passing: SKIP may excuse
+    /// only a failure the environment makes (the ffi_selftest shape),
+    /// never mask a pass as an unexamined skip.
+    fn check_unless_skip(&mut self, name: &str, ok: bool, skip: bool) {
+        if skip && !ok {
+            self.n += 1;
+            println!(
+                "ok {} - {} # SKIP filesystem answered EOPNOTSUPP (the call crossed into the kernel and the errno decoded losslessly)",
+                self.n, name
+            );
+        } else {
+            self.check(name, ok);
+        }
+    }
+}
+
+/// A path as a NUL-terminated byte string, the shape the `os::linux`
+/// calls require.
+fn c_path(path: &Path) -> Vec<u8> {
+    let text = path.to_string_lossy().into_owned();
+    let mut bytes = text.into_bytes();
+    bytes.push(0);
+    bytes
+}
+
+/// The path's bytes without the terminating NUL.
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
+}
+
+fn le_u32(bytes: &[u8], offset: usize) -> u32 {
+    (bytes[offset] as u32)
+        | ((bytes[offset + 1] as u32) << 8)
+        | ((bytes[offset + 2] as u32) << 16)
+        | ((bytes[offset + 3] as u32) << 24)
+}
+
+/// The `Threads:` count from `/proc/self/status`.
+fn thread_count() -> Option<u32> {
+    let text = fs::read_to_string(Path::new("/proc/self/status")).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Threads:") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// C1: `mknod` and `mkfifo`. `mkfifo` is the `mknod` family with
+/// `S_IFIFO`: the check makes a FIFO with `mknod`, a regular file with
+/// `mknod`, and a second FIFO with `mknodat(AT_FDCWD, ...)`, then
+/// confirms the first really is a FIFO through `stat`'s mode word.
+fn c1_mknod(cases: &mut Cases, dir: &Path) {
+    let fifo = dir.join("c1-fifo");
+    let fifo_c = c_path(&fifo);
+    let made_fifo = linux::mknod(&fifo_c, S_IFIFO | 0o600, 0) == 0;
+    let mut status = [0u8; 144];
+    let stat_ok = linux::stat(&fifo_c, &mut status) == 0;
+    let mode = le_u32(&status, 24);
+    let mode_ok = stat_ok && (mode & 0xF000) == S_IFIFO;
+    let regular = dir.join("c1-reg");
+    let regular_ok = linux::mknod(&c_path(&regular), S_IFREG | 0o600, 0) == 0;
+    let fifo2 = dir.join("c1-fifo2");
+    let mknodat_ok = linux::mknodat(AT_FDCWD, &c_path(&fifo2), S_IFIFO | 0o600, 0) == 0;
+    cases.check(
+        "C1 mknod native: mknod (FIFO and regular file) and mknodat (the mkfifo path)",
+        made_fifo && mode_ok && regular_ok && mknodat_ok,
+    );
+}
+
+/// C2: the `chown` family and the extended-attribute setters. All
+/// calls use the caller's own uid and gid, so an unprivileged runner
+/// gets the kernel's answer, not a permission refusal. A filesystem
+/// without `user.*` xattrs (EOPNOTSUPP) is recorded as a skip on the
+/// xattr pair only; the chown half is still required.
+fn c2_ownership(cases: &mut Cases, dir: &Path) {
+    let file = dir.join("c2-file");
+    let file_c = c_path(&file);
+    let wrote = fs::write(&file, "x").is_ok();
+    let uid = linux::getuid() as u32;
+    let gid = linux::getgid() as u32;
+    let chown_ok = linux::chown(&file_c, uid, gid) == 0;
+    let lchown_ok = linux::lchown(&file_c, uid, gid) == 0;
+    let fchownat_ok = linux::fchownat(AT_FDCWD, &file_c, uid, gid, 0) == 0;
+    let value: &[u8] = &[49u8];
+    let name = b"user.yakuza_caps\0";
+    let opened = fs::File::open(&file);
+    let (fchown_ok, xattr_ok, xattr_unsupported) = match opened {
+        Ok(handle) => {
+            let fd = handle.as_raw_fd() as u32;
+            let fchown_ok = linux::fchown(fd, uid, gid) == 0;
+            let set = linux::setxattr(&file_c, name, Some(value), 1, 0);
+            let lset = linux::lsetxattr(&file_c, name, Some(value), 1, 0);
+            let fset = linux::fsetxattr(fd, name, Some(value), 1, 0);
+            let unsupported = set == -EOPNOTSUPP || lset == -EOPNOTSUPP || fset == -EOPNOTSUPP;
+            (
+                fchown_ok,
+                set == 0 && lset == 0 && fset == 0,
+                unsupported,
+            )
+        }
+        Err(_) => (false, false, false),
+    };
+    let chown_family = wrote && chown_ok && lchown_ok && fchownat_ok && fchown_ok;
+    cases.check_unless_skip(
+        "C2 ownership native: chown, lchown, fchownat, fchown and setxattr, lsetxattr, fsetxattr",
+        chown_family && xattr_ok,
+        chown_family && xattr_unsupported,
+    );
+}
+
+/// C3: `statfs` and `fstatfs`, each filling its 120-byte structure.
+fn c3_statfs(cases: &mut Cases, dir: &Path) {
+    let file = dir.join("c3-file");
+    let file_c = c_path(&file);
+    let wrote = fs::write(&file, "x").is_ok();
+    let mut by_path = [0u8; 120];
+    let path_ok = wrote && linux::statfs(&file_c, &mut by_path) == 0;
+    let by_fd = match fs::File::open(&file) {
+        Ok(handle) => {
+            let fd = handle.as_raw_fd() as u32;
+            let mut buffer = [0u8; 120];
+            linux::fstatfs(fd, &mut buffer) == 0
+        }
+        Err(_) => false,
+    };
+    cases.check(
+        "C3 statfs native: statfs and fstatfs answer over the filesystem",
+        path_ok && by_fd,
+    );
+}
+
+/// C4: `chdir`, `fchdir`, `getcwd` and `umask`. The original working
+/// directory and umask are restored before returning.
+fn c4_working_directory(cases: &mut Cases, dir: &Path) {
+    let mut original = [0u8; 4096];
+    let got_original = linux::getcwd(&mut original);
+    let original_ok = got_original > 0;
+    let original_c = if original_ok {
+        original[..got_original as usize].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let old_mask = linux::umask(0o022);
+    let umask_ok = old_mask >= 0 && linux::umask(old_mask as u32) == 0o022;
+    linux::umask(old_mask as u32);
+
+    let subdir = dir.join("c4-sub");
+    let made = fs::create_dir(&subdir).is_ok();
+    let canonical = fs::canonicalize(&subdir).ok();
+    let want = match &canonical {
+        Some(path) => path_bytes(path),
+        None => vec![0u8; 0],
+    };
+    let chdir_ok = made && linux::chdir(&c_path(&subdir)) == 0;
+    let mut here = [0u8; 4096];
+    let got_here = linux::getcwd(&mut here);
+    let named_ok = got_here > 0 && &here[..(got_here as usize - 1)] == &want[..];
+    let fchdir_ok = match fs::File::open(dir) {
+        Ok(handle) => {
+            let fd = handle.as_raw_fd() as u32;
+            let back = linux::fchdir(fd) == 0;
+            if back {
+                let mut at_dir = [0u8; 4096];
+                let got_dir = linux::getcwd(&mut at_dir);
+                let dir_name = dir.to_string_lossy().into_owned();
+                got_dir > 0
+                    && at_dir[..(got_dir as usize - 1)]
+                        == dir_name.as_bytes()[..]
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    let restored = if original_ok {
+        linux::chdir(&original_c) == 0
+    } else {
+        false
+    };
+    cases.check(
+        "C4 working directory and umask native: getcwd, chdir, fchdir, umask",
+        original_ok && umask_ok && chdir_ok && named_ok && fchdir_ok && restored,
+    );
+}
+
+/// C5: blocking SIGCHLD for `signalfd`. The pinned release exposes
+/// `signalfd4` and `std::signal::Signals` publicly, but its `Signal`
+/// enum has no SIGCHLD and `rt_sigprocmask_block` is `pub(crate)`, so
+/// there is no public way to block SIGCHLD; that half is a delta
+/// filed in Phase 16 unit 16-10. The native half is exercised here:
+/// a signalfd subscribed to SIGCHLD is created and closed through the
+/// public `signalfd4`, and `Signals::new` is exercised for the signals
+/// the public enum does name.
+fn c5_signals(cases: &mut Cases) {
+    // SIGCHLD is 17; the mask bit is (17 - 1) = 16, little-endian in
+    // the first 8 bytes: byte 2, bit 0.
+    let set: &[u8] = &[0, 0, 1, 0, 0, 0, 0, 0];
+    let fd = linux::signalfd4(0xffff_ffff, set, 8, SFD_CLOEXEC);
+    let signalfd_ok = fd >= 0;
+    if signalfd_ok {
+        unsafe {
+            linux::close(fd as u32);
+        }
+    }
+    let named = Signals::new(&[Signal::User1]);
+    let named_ok = match named {
+        Ok(subscription) => subscription.close().is_ok(),
+        Err(_) => false,
+    };
+    cases.check(
+        "C5 signalfd4 native: signalfd4 for SIGCHLD and Signals::new for the enum's signals",
+        signalfd_ok && named_ok,
+    );
+    println!(
+        "# C5 blocking SIGCHLD: ABSENT from the pinned Rattle std (Signal has no SIGCHLD; rt_sigprocmask_block is pub(crate)); filed as a delta in 16-10"
+    );
+}
+
+/// C6: `F_SETPIPE_SZ` and `F_GETPIPE_SZ`, through the public
+/// `fcntl_setpipe_sz` / `fcntl_getpipe_sz` wrappers on a pipe the
+/// check creates with `pipe`.
+fn c6_pipe_size(cases: &mut Cases) {
+    let mut fds = [0u8; 8];
+    let pipe_ok = linux::pipe(&mut fds) == 0;
+    let read_fd = le_u32(&fds, 0);
+    let write_fd = le_u32(&fds, 4);
+    let mut get_ok = false;
+    let mut set_ok = false;
+    if pipe_ok {
+        let before = linux::fcntl_getpipe_sz(write_fd, F_GETPIPE_SZ);
+        get_ok = before > 0;
+        let after = linux::fcntl_setpipe_sz(write_fd, F_SETPIPE_SZ, 4096);
+        set_ok = after >= 4096;
+        unsafe {
+            linux::close(read_fd);
+            linux::close(write_fd);
+        }
+    }
+    cases.check(
+        "C6 pipe size native: pipe, fcntl_getpipe_sz and fcntl_setpipe_sz",
+        pipe_ok && get_ok && set_ok,
+    );
+}
+
+/// C7: setting the clock. The check calls the public wrappers without
+/// changing the clock: `clock_settime` on the monotonic clock is
+/// refused with EINVAL, `settimeofday` with a timeval whose usec is
+/// out of range is refused with EINVAL before any privilege or clock
+/// check, and `clock_adjtime` with an invalid clock id is refused with
+/// EINVAL or EOPNOTSUPP.
+fn c7_clock(cases: &mut Cases) {
+    let unchanged: [u8; 16] = [0; 16];
+    let monotonic_refused = linux::clock_settime(1, Some(&unchanged)) == -EINVAL;
+    // tv_sec = 0, tv_usec = 1_000_000 (outside [0, 1_000_000)): the
+    // kernel refuses it before any clock is touched, root included.
+    let bad_timeval: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x42, 0x0f, 0, 0, 0, 0, 0];
+    let settimeofday_refused = linux::settimeofday(Some(&bad_timeval), None) == -EINVAL;
+    let mut kernel_timex = [0u8; 208];
+    let adjtime = linux::clock_adjtime(0xffff_ffff, Some(&mut kernel_timex));
+    let adjtime_refused = adjtime == -EINVAL || adjtime == -EOPNOTSUPP;
+    cases.check(
+        "C7 clock setting native: clock_settime, settimeofday and clock_adjtime (no clock changed)",
+        monotonic_refused && settimeofday_refused && adjtime_refused,
+    );
+}
+
+/// C8: binding a socket to raw address bytes. An abstract AF_UNIX
+/// datagram socket is bound to a `sockaddr_un` the check builds as
+/// bytes, which is the same shape netlink and vsock need.
+fn c8_socket_bind(cases: &mut Cases) {
+    let fd = linux::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    let mut bound = false;
+    if fd >= 0 {
+        let mut address: Vec<u8> = Vec::new();
+        address.push(1);
+        address.push(0);
+        address.push(0);
+        let name = format!("yakuza-agent-caps-{}", process::id());
+        address.extend_from_slice(name.as_bytes());
+        bound =
+            linux::bind(fd as u32, Some(address.as_slice()), address.len() as u32) == 0;
+        unsafe {
+            linux::close(fd as u32);
+        }
+    }
+    cases.check(
+        "C8 raw socket bind native: socket(AF_UNIX) and bind with sockaddr bytes",
+        fd >= 0 && bound,
+    );
+}
+
+/// C9: handle-relative create, link, rename, remove and `O_PATH`
+/// opens, all against a directory descriptor the check opened with
+/// `openat`.
+fn c9_handles(cases: &mut Cases, dir: &Path) {
+    let dir_c = c_path(dir);
+    let dir_fd = linux::openat(AT_FDCWD, &dir_c, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    let opened = dir_fd >= 0;
+    let fd = if opened { dir_fd as u32 } else { 0 };
+    let mut created = false;
+    let mut opath_ok = false;
+    let mut openat2_ok = false;
+    let mut linked = false;
+    let mut renamed = false;
+    let mut renamed2 = false;
+    let mut symlinked = false;
+    let mut chmodded = false;
+    let mut removed = false;
+
+    if opened {
+        let file_fd = linux::openat(fd, b"c9-file\0", O_CREAT | O_WRONLY | O_CLOEXEC, 0o600);
+        created = file_fd >= 0;
+        if created {
+            unsafe {
+                linux::close(file_fd as u32);
+            }
+        }
+        let opath_fd = linux::openat(fd, b"c9-file\0", O_PATH | O_CLOEXEC, 0);
+        let mut status = [0u8; 144];
+        opath_ok = opath_fd >= 0 && linux::fstat(opath_fd as u32, &mut status) == 0;
+        if opath_fd >= 0 {
+            unsafe {
+                linux::close(opath_fd as u32);
+            }
+        }
+        let how: &[u8] = &[
+            0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let open2 = linux::openat2(fd, b"c9-file\0", how, 24);
+        openat2_ok = open2 >= 0;
+        if openat2_ok {
+            unsafe {
+                linux::close(open2 as u32);
+            }
+        }
+        linked = linux::linkat(fd, b"c9-file\0", fd, b"c9-hard\0", 0) == 0;
+        chmodded = linux::fchmodat(fd, b"c9-file\0", 0o600) == 0;
+        renamed = linux::renameat(fd, b"c9-hard\0", fd, b"c9-moved\0") == 0;
+        renamed2 = linux::renameat2(fd, b"c9-moved\0", fd, b"c9-moved2\0", 0) == 0;
+        symlinked = linux::symlinkat(b"c9-file\0", fd, b"c9-link\0") == 0;
+        let undo = linux::unlinkat(fd, b"c9-link\0", 0) == 0;
+        let gone = linux::unlinkat(fd, b"c9-moved2\0", 0) == 0;
+        removed = undo && gone;
+        unsafe {
+            linux::close(fd);
+        }
+    }
+    cases.check(
+        "C9 handle-relative native: openat (incl. O_PATH), openat2, linkat, renameat, renameat2, fchmodat, symlinkat, unlinkat",
+        opened
+            && created
+            && opath_ok
+            && openat2_ok
+            && linked
+            && chmodded
+            && renamed
+            && renamed2
+            && symlinked
+            && removed,
+    );
+}
+
+/// C10: a Rattle program has one thread until it starts another. The
+/// check reads the `Threads:` count from `/proc/self/status` before
+/// starting a thread, while one runs (held at a barrier), and after
+/// it joins. The delta is what the program itself changes: a native
+/// run starts at 1 (the `qemu-x86_64` emulator used on a host without
+/// AVX2 adds its own host-visible thread, so the check compares
+/// against the baseline it measured, never an absolute 1).
+fn c10_single_thread(cases: &mut Cases) {
+    let baseline = thread_count();
+    let base = match baseline {
+        Some(count) => count,
+        None => 0,
+    };
+    println!("# C10 baseline Threads: {}", base);
+    let first = Arc::new(Barrier::new(2));
+    let second = Arc::new(Barrier::new(2));
+    let worker_first = first.clone();
+    let worker_second = second.clone();
+    let handle = thread::spawn(move || {
+        worker_first.wait();
+        worker_second.wait();
+    });
+    first.wait();
+    let during_count = thread_count();
+    let during = during_count == Some(base + 1);
+    second.wait();
+    let _ = handle.join();
+    // `join` returns once the thread's result is in hand; the kernel's
+    // task exit can be a moment later (and under the qemu-x86_64
+    // emulator the host thread teardown is visibly asynchronous), so
+    // wait a bounded number of yields for the count to settle back.
+    let mut spins = 0;
+    while spins < 1000000 && thread_count() != Some(base) {
+        thread::yield_now();
+        spins += 1;
+    }
+    let after_count = thread_count();
+    let after = after_count == Some(base);
+    println!(
+        "# C10 Threads: baseline {}, during {}, after {}",
+        base,
+        match during_count {
+            Some(count) => count,
+            None => 0,
+        },
+        match after_count {
+            Some(count) => count,
+            None => 0,
+        }
+    );
+    cases.check(
+        "C10 single thread native: baseline threads held before spawn, one more while a thread runs, baseline again after join",
+        baseline.is_some() && during && after,
+    );
+}
+
+fn main() {
+    let dir = std::env::temp_dir().join(format!("yakuza-agent-caps-{}", process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    if fs::create_dir(&dir).is_err() {
+        eprintln!("agent_caps: could not create {}", dir.display());
+        process::exit(2);
+    }
+    let dir = fs::canonicalize(&dir).unwrap_or(dir);
+
+    let mut cases = Cases { n: 0, failures: 0 };
+    c1_mknod(&mut cases, &dir);
+    c2_ownership(&mut cases, &dir);
+    c3_statfs(&mut cases, &dir);
+    c4_working_directory(&mut cases, &dir);
+    c5_signals(&mut cases);
+    c6_pipe_size(&mut cases);
+    c7_clock(&mut cases);
+    c8_socket_bind(&mut cases);
+    c9_handles(&mut cases, &dir);
+    c10_single_thread(&mut cases);
+
+    let _ = fs::remove_dir_all(&dir);
+    if cases.failures == 0 {
+        println!(
+            "agent-caps: {} cases passed; 10 capabilities exercised; C5 blocking SIGCHLD absent (delta filed in 16-10)",
+            cases.n
+        );
+    } else {
+        println!("agent-caps: {} of {} cases failed", cases.failures, cases.n);
+        process::exit(1);
+    }
+}

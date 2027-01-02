@@ -1,3 +1,4 @@
 /.rattle
 /bazel-*
 /local/
+/user.bazelrc

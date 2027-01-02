@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The Phase 18 unit 18-02 capability check: a small Rattle program
+# that uses each of the inventory's C1-C10 capabilities natively
+# through the pinned release's standard library, so that "native" is
+# a green check in CI rather than a reading of library.rt. It prints
+# one TAP line per case and exits 1 if any exercised case fails.
+rattle_binary(
+    name = "agent_caps",
+    cc_deps = [],
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+    ],
+)
+
+# No rattle_test here: this crate has no #[test] functions. It is run
+# directly as a program by toolchain/test-agent-caps.sh in CI (unit
+# 18-02, plan section 5).
