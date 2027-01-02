@@ -24,6 +24,7 @@ Rattle is a research preview that its authors say is not for production use; see
 | `ffi_probe/` | The proved program that carries the layer's axioms and runs its host-independent cases. |
 | `ffi_selftest/` | The unproved shell that runs the real foreign side end to end in CI. |
 | `ffi_false_contract/` | A deliberately false contract whose build must fail; CI builds it alone and requires the failure. |
+| `agent_caps/` | The Phase 18 guest-agent capability check: uses C1–C10 against the real kernel in CI, and names C5's missing SIGCHLD block. |
 
 The guest agent calls it when built with `YAKUZA_VERDICT=yes` (cargo feature `yakuza-verdict`); the
 default build is unchanged upstream Kata. CI runs the agent's tests with the gate compiled in

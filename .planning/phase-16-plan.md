@@ -61,6 +61,20 @@ raw syscalls exposed one by one:
   "confine-and-exec" operation per container start, so the ordering the
   Rust code gets right today cannot be reassembled wrongly by a caller.
 
+**Amendment (Phase 18 unit 18-02, 2027-01-02).** The third bullet — one
+"confine-and-exec" call per container start — is not the shape Phase 18
+uses. An OCI container start has hooks, a wait for StartContainer and a
+choice of seccomp point in the middle (`.planning/phase-18-plan.md`
+§2.2, inventory §4.2), which one call cannot express. The layer
+provides named operations instead: start a program with stated
+descriptors, environment, directory, session and PID namespace (F1),
+then the confinement steps as separate calls (F3, F5, F6, F7, F16),
+and the proved `jail` core orders the step list under a stated rule and
+proves the order (phase-18-plan §3.3). `yakuza_ffi_confine_and_exec`
+stays in v1 for its existing consumer and is not the agent's path. The
+contract sketches of F1–F16 and the C5 delta are filed as units 16-10
+to 16-14 below.
+
 **(b) Memory** — needed by Dragonball (Phase 20, `src/dragonball`, via
 `vm-memory` `backend-mmap`) and by the runtime's shared filesystems
 (Phase 17, `share_fs`). `mmap`, `munmap`, `mprotect` (and `madvise` where
@@ -368,6 +382,151 @@ baseline in the environment of §3.2.
   stays unticked until 16-05's record exists, as this bullet
   provides.
 
+### Units filed by Phase 18 unit 18-02 (2027-01-02)
+
+The capability check (`src/yakuza/agent_caps`, CI leg
+`toolchain/test-agent-caps.sh`; output in STATE.md's 18-02 section)
+settled inventory §14.3: C1–C4 and C6–C10 are native in the pinned
+release (C6's `fcntl_setpipe_sz` / `fcntl_getpipe_sz` exist, so the
+"ignore the option by name" fallback is not needed), and C5's
+block-SIGCHLD half is absent from the public library. The seventeen
+new calls — F1 to F16 and the C5 delta — make boundary v2 and obey §2.2
+and §2.4 like every listed call (raw errno in a `u32`, 0 success,
+output slots untouched unless the call succeeds; no callbacks; no
+decisions in the shim). Names are working names from inventory §14.2.
+Each unit lands all four §2.4 obligations and its `ffi_selftest`
+real-call cases; a case a runner's privileges cannot perform records
+the decoded refusal and names the gap (the 16-09 pattern).
+
+- **16-10 Start and reap** (needs 18-02; blocks 18-11 and all after it).
+  - `yakuza_ffi_start(path, argv, env, cwd, descriptors, flags,
+    out_pidfd, out_pid) -> u32` (F1). `path` is NUL-terminated;
+    `argv`/`env` are the wire form `yakuza_ffi_spawn` takes
+    (NUL-terminated strings, empty string terminates; empty buffer is
+    no arguments); `cwd` is a NUL-terminated directory path or empty for
+    the caller's; `descriptors` is a span of `(source fd, target fd)`
+    pairs; `flags` carries new session (`setsid`), new PID namespace,
+    new mount namespace and restore-default-signal-dispositions.
+    Starts exactly one program through the shim's posix_spawn: only the
+    listed descriptors are open in the child (sources duplicated to the
+    targets, everything else closed), the environment is exactly the
+    one given, and the child is in the given directory, session and
+    PID namespace. Returns the pidfd-style handle in `out_pidfd` and
+    the child's pid in `out_pid` (for opening `/proc/<pid>/ns/*`); on
+    error no child exists and both slots are untouched. Never forks
+    from Rattle code (gap G6).
+  - `yakuza_ffi_reap_any(out_reaped, out_pid, out_status) -> u32`
+    (F2). Non-blocking `waitpid(-1, WNOHANG | __WALL)`: result 0
+    writes `out_reaped` (0 nothing ready, 1 a child reaped), `out_pid`
+    and the raw wait status in `out_status` (decoded losslessly by the
+    proved side into exit code, signal and core-dump bit); on an errno
+    all three slots are untouched. Needed because v1 `wait` takes one
+    pidfd and cannot reap reparented orphans.
+  - `yakuza_ffi_set_subreaper() -> u32` (F4).
+    `prctl(PR_SET_CHILD_SUBREAPER, 1)` in the calling process; raw
+    errno; no output slots.
+  - `yakuza_ffi_block_sigchld() -> u32` (C5 delta, found by 18-02).
+    Blocks SIGCHLD in the calling thread (threads started afterwards
+    inherit the mask), so the public `os::linux::signalfd4` can deliver
+    exits; raw errno; no output slots. Called once before the daemon
+    starts any thread (18-11). Needed because `std::signal::Signal`
+    has no SIGCHLD and `rt_sigprocmask_block` is `pub(crate)`.
+  - Tests: `ffi_selftest` real-call cases — start a program with a pipe
+    descriptor pair and check the child's fd table, environment,
+    directory, session and PID namespace; reap it through
+    `reap_any`; a subreaper receives a grandchild reparented after its
+    parent exits; `block_sigchld` plus `signalfd4` observes a child's
+    exit.
+- **16-11 Confinement** (needs 18-02; blocks 18-12).
+  - `yakuza_ffi_unshare(namespaces: u32) -> u32` (F3). `unshare(2)`
+    for the named namespace bits (user, mount, uts, ipc, net, cgroup,
+    pid); raw errno.
+  - `yakuza_ffi_set_identity(identity: &[u8]) -> u32` (F5). Takes the
+    gid, supplementary groups, uid and the five capability sets
+    (bounding, effective, permitted, inheritable, ambient) in one
+    fixed-layout byte span; the shim applies them in the kernel's
+    order with no decisions; raw errno. `no_new_privs` and dumpability
+    stay native (`prctl` is in the pinned release's subset).
+  - `yakuza_ffi_seccomp_load(filter: &[u8]) -> u32` (F6). Loads a
+    seccomp-BPF program given as `struct sock_filter` bytes (8 bytes an
+    instruction): the shim fills `struct sock_fprog` and calls
+    `seccomp(SECCOMP_SET_MODE_FILTER, 0, &prog)`; raw errno. The bytes
+    come from the proved `jail` core (18-06).
+  - `yakuza_ffi_exec(path: &[u8], argv: &[u8], env: &[u8], dirfd: i32,
+    flags: u32) -> u32` (F7). Replaces the caller with the program by
+    path or by descriptor (`execveat` with an empty path and `dirfd`
+    when the flag selects by-descriptor; `execve` otherwise); returns
+    only on failure: raw errno.
+  - `yakuza_ffi_setrlimit(resource: u32, soft: u64, hard: u64) -> u32`
+    (F16). `prlimit64(0, resource, &{soft, hard}, NULL)` on the calling
+    process; raw errno.
+  - Tests: `ffi_selftest` real-call cases as root on a runner — a child
+    unshares a namespace and observes it; identity and capability sets
+    are read back inside a child; a seccomp filter refuses one named
+    syscall from inside a child; exec replaces a child; setrlimit
+    lowers and reads back. A runner that refuses a case records the
+    decoded refusal and names the gap.
+- **16-12 Mounts and root** (needs 18-02; blocks 18-12, 18-13).
+  - `yakuza_ffi_switch_root(mode: u32, new_root: &[u8], put_old:
+    &[u8]) -> u32` (F8). Mode 0: `pivot_root(new_root, put_old)`;
+    mode 1: `chroot(new_root)` for an initramfs (`put_old` ignored);
+    raw errno.
+  - `yakuza_ffi_set_hostname(name: &[u8]) -> u32` (F9).
+    `sethostname(name, len)`; raw errno.
+  - `yakuza_ffi_mount_overlay(target: &[u8], lower: &[u8], upper:
+    &[u8], work: &[u8]) -> u32` (F10). Mounts an overlay at target
+    with the long options (lowerdir list, upperdir, workdir) through
+    the newer mount API (fsopen/fsconfig/fsmount/move_mount), avoiding
+    the `mount(2)` option-page limit; raw errno.
+  - `yakuza_ffi_copy_mount_tree(source: &[u8], target: &[u8],
+    flags: u32) -> u32` (F11). Copies the mount tree at source out of
+    one namespace and attaches it at target in the caller's
+    (`open_tree` with `OPEN_TREE_CLONE`, then `move_mount` with
+    `MOVE_MOUNT_F_EMPTY_PATH`); flags carry recursion/ownership
+    options; raw errno.
+  - Tests: `ffi_selftest` real-call cases in an unshared mount
+    namespace (root on a runner): pivot_root/chroot switch the root; a
+    hostname change reads back; an overlay with long options mounts
+    and shows both layers; a copied mount tree appears at target;
+    every refusal decoded losslessly.
+- **16-13 Terminal and machine** (needs 18-02; blocks 18-12, 18-15,
+  18-16).
+  - `yakuza_ffi_terminal(op: u32, fd: u32, arg0: u32, arg1: u32,
+    out_a: &mut u32, out_b: &mut u32) -> u32` (F12). One operation
+    with three named op codes: 0 opens a pty pair (`openpty`; master
+    in `out_a`, slave in `out_b`), 1 sets the terminal size
+    (`TIOCSWINSZ`; cols/rows in `arg0`/`arg1`), 2 makes `fd` the
+    controlling terminal (`TIOCSCTTY`, steal flag in `arg0`); raw
+    errno; output slots untouched unless that op succeeds.
+  - `yakuza_ffi_reseed_entropy(bytes: &[u8]) -> u32` (F13). Credits
+    entropy and reseeds the kernel generator (the Rust agent's
+    `RNDADDENTROPY` ioctl, inventory §2.4); raw errno.
+  - `yakuza_ffi_swapon(path: &[u8], flags: u32) -> u32` (F14).
+    `swapon(path, flags)`; raw errno.
+  - `yakuza_ffi_power_off() -> u32` (F15). Flushes and powers off
+    (`sync` + `reboot(LINUX_REBOOT_CMD_POWER_OFF)`); returns only on
+    failure: raw errno. Its real-call test runs in an unprivileged
+    child (so it gets the decoded EPERM refusal and can never power
+    the runner off).
+  - Tests: `ffi_selftest` real-call cases: a pty pair opens, its size
+    is set and read back and a fresh session makes it controlling;
+    entropy credit succeeds as root or records the decoded refusal;
+    swapon on a throwaway swap file succeeds as root or records the
+    refusal; power-off's refusal path is exercised in an unprivileged
+    child.
+- **16-14 Boundary v2 frozen** (needs all of wave 4; blocks 18-18).
+  - Lands the §6 freeze record for boundary v2: FFI-LIST v2 with the
+    29 v1 calls unchanged plus F1–F16 and the C5 delta (46 calls),
+    each with the four §2.4 obligations (contract in
+    `ffi_shim/src/lib.rt` / specs, proved marshalling in `ffi`,
+    real-call cases in `ffi_selftest`, `.axioms` in the probe verdict),
+    and the v2 FFI-LIST SHA-256.
+  - Records the re-open: v2 re-opens parity for every consumer under
+    §6. Per default Q10 (phase-18-plan §10) 16-05 and 17-06 are not
+    held back for v2; a parity run recorded on v1 runs again on v2.
+  - Records the §14.3 results (C1–C4 and C6–C10 native; C5's
+    block-SIGCHLD delta filed in 16-10) in the freeze.
+
 ## 5. CI legs: what "all-green" means for this phase
 
 ### 5.1 The standing legs
@@ -385,7 +544,9 @@ workflows that apply to the touched paths (`cargo-deny`, OSV-Scanner
 (PR), CodeQL and the lint workflows) passing as branch protection
 requires. Per the owner's variation for this programme, pull requests
 skip Muse Code Actions: no review leg runs and no score is
-claimed; merge is on all-green CI as defined here.
+claimed; merge is on all-green CI as defined here. (Restored
+2027-01-02 by the owner's instruction: PRs run Muse Code Actions
+again, up to five rounds, and merge only on all-green CI.)
 
 ### 5.2 Legs this phase adds
 

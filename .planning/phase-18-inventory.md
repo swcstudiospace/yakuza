@@ -20,7 +20,7 @@ was not checked.
 |---|---|
 | **v1** | One of the 29 calls in `FFI-LIST.txt` does it as it stands |
 | **native** | Named in phase-16-plan §1.1 as part of the pinned `os::linux` / `std` surface |
-| **C1–C10** | Probably native, but §1.1 does not name the call. The pinned `linux.rt` is fetched at build time and is **not in this checkout**, so it could not be read here. Unit 18-02 settles each one (§14.3) |
+| **C1–C10** | Settled by 18-02 against the pinned release (§14.3): C1–C4 and C6–C10 are native; C5 is partial — `signalfd4` is native, blocking SIGCHLD is not public, filed as an FFI delta in 16-10 |
 | **F1–F16** | A new foreign call: a delta against boundary v1 (§14.2) |
 
 ## 1. Size and shape
@@ -598,22 +598,33 @@ ioctls), or the `prctl` subset in §1.1 (name, dumpable, no-new-privs).
 Sixteen deltas: seven confirmed, nine presumed. Left out on purpose:
 the device-mapper ioctls (§5.3), because the feature is off by default.
 phase-16-plan §6 says any added call raises the boundary version and
-re-opens parity for every consumer, so these make **boundary v2**.
+re-opens parity for every consumer, so these make **boundary v2**. The
+18-02 capability check found one more delta — C5's block-SIGCHLD,
+filed with 16-10 in phase-16-plan §4 — so boundary v2 is the 29 v1
+calls plus 17 new ones (F1–F16 and `yakuza_ffi_block_sigchld`, 46 in
+total).
 
-### 14.3 To check against the pinned library
+### 14.3 To check against the pinned library — settled by 18-02 (2027-01-02)
 
-| Id | Calls | If missing |
-|---|---|---|
-| C1 | `mknod`, `mkfifo` | a delta |
-| C2 | `chown` family, `setxattr` | a delta |
-| C3 | `statfs` | a delta |
-| C4 | `chdir`, `fchdir`, `getcwd`, `umask` | fold into F1, F7, F8 |
-| C5 | Blocking SIGCHLD for `signalfd` | a delta; reaping depends on it |
-| C6 | `F_SETPIPE_SZ` | ignore the option by name |
-| C7 | Setting the clock (§1.1 says only "clocks") | a delta |
-| C8 | Binding a socket to raw address bytes (netlink, vsock) | a delta |
-| C9 | Handle-relative create, link, rename, remove and `O_PATH` opens | a delta; the link rule depends on it |
-| C10 | That a Rattle program has one thread until it starts another | the container child needs a different shape: `setns` into a user namespace needs a single thread |
+The check is the Rattle program `src/yakuza/agent_caps`
+(`toolchain/test-agent-caps.sh`, wired into the `rattle` job of the
+Yakuza CI gate). It calls each capability that the pinned release
+exposes against the running kernel and prints one TAP line per
+capability; the run's output is recorded in STATE.md. Nine capabilities
+are fully native; C5 is partial.
+
+| Id | Calls | If missing | Result (18-02) |
+|---|---|---|---|
+| C1 | `mknod`, `mkfifo` | a delta | **native**: `mknod`, `mknodat`; `mkfifo` is `mknod` with `S_IFIFO` (the check creates both FIFO and regular file and reads the mode back) |
+| C2 | `chown` family, `setxattr` | a delta | **native**: `chown`, `lchown`, `fchown`, `fchownat`; `setxattr`, `lsetxattr`, `fsetxattr` (xattr test skips only on a filesystem's EOPNOTSUPP) |
+| C3 | `statfs` | a delta | **native**: `statfs`, `fstatfs` |
+| C4 | `chdir`, `fchdir`, `getcwd`, `umask` | fold into F1, F7, F8 | **native**: all four |
+| C5 | Blocking SIGCHLD for `signalfd` | a delta; reaping depends on it | **partial**: `signalfd4` is public and handled in the check; blocking SIGCHLD is not public (`std::signal::Signal` has no SIGCHLD; `rt_sigprocmask_block` is `pub(crate)`) → **delta `yakuza_ffi_block_sigchld` filed in 16-10** |
+| C6 | `F_SETPIPE_SZ` | ignore the option by name | **native**: `fcntl_setpipe_sz` and `fcntl_getpipe_sz` exist; the fallback is not needed |
+| C7 | Setting the clock (§1.1 says only "clocks") | a delta | **native**: `clock_settime`, `settimeofday`, `clock_adjtime` (checked with refusable arguments so no clock is changed) |
+| C8 | Binding a socket to raw address bytes (netlink, vsock) | a delta | **native**: `socket` and `bind` with `sockaddr` bytes |
+| C9 | Handle-relative create, link, rename, remove and `O_PATH` opens | a delta; the link rule depends on it | **native**: `openat` (including `O_PATH`), `openat2`, `linkat`, `renameat`, `renameat2`, `fchmodat`, `symlinkat`, `unlinkat` |
+| C10 | That a Rattle program has one thread until it starts another | the container child needs a different shape: `setns` into a user namespace needs a single thread | **native**: `/proc/self/status` holds the baseline before spawn, reads exactly one more while a spawned thread is held at a barrier, and returns to the baseline after join (on a native runner the baseline is 1; the log records it) |
 
 ## 15. Who else uses these crates
 

@@ -182,7 +182,7 @@ these, and they are listed here because this phase waits on them:
 
 | Unit | Calls | Blocks |
 |---|---|---|
-| **16-10** Start and reap | F1 start with descriptors, F2 reap any, F4 subreaper | 18-11 and all after it |
+| **16-10** Start and reap | F1 start with descriptors, F2 reap any, F4 subreaper, the C5 delta `yakuza_ffi_block_sigchld` (found by 18-02) | 18-11 and all after it |
 | **16-11** Confinement | F3 unshare, F5 identity, F6 seccomp, F7 exec, F16 limits | 18-12 |
 | **16-12** Mounts and root | F8 root switch, F9 hostname, F10 long overlay, F11 copy a mount tree | 18-12, 18-13 |
 | **16-13** Terminal and machine | F12 terminal, F13 entropy, F14 swap, F15 power-off | 18-12, 18-15, 18-16 |
@@ -209,6 +209,17 @@ evidence before 18-18 is parity, and no record may call it that.
   rather than a reading. Files units 16-10 to 16-14 in
   `phase-16-plan.md` with a contract sketch for each call, and amends
   its §1.2(a) as in §2.2 above. *Evidence:* the check's output.
+  **Landed 2027-01-02** (this unit's pull request): `src/yakuza/agent_caps`
+  uses C1–C10 against the running kernel in CI (`toolchain/test-agent-caps.sh`,
+  a step in the `rattle` job); C1–C4 and C6–C10 are native, C5 is
+  partial (`signalfd4` native; blocking SIGCHLD absent from the public
+  library, filed as the delta `yakuza_ffi_block_sigchld` in 16-10);
+  C6 turned out native (`fcntl_setpipe_sz` / `fcntl_getpipe_sz` exist),
+  so the "ignore the option by name" fallback is not used. Units 16-10
+  to 16-14 are filed in `phase-16-plan.md` §4 with contract sketches for
+  F1–F16 and the C5 delta (46 calls in boundary v2), and §1.2(a) is
+  amended. Inventory §14.3 carries the result table; the check's output
+  is in STATE.md.
 - **18-03 Wire core** (`agentwire`). Framing and protobuf shared with
   the shim; the 108 messages; the method table; error codes. *Evidence:*
   proofs; decoder fuzz; bytes round-tripped against the Rust
@@ -385,7 +396,7 @@ from its host (threat model, "Without TEE hardware").
 | R3 | **A hole in container start.** A wrong order or a missed step gives a workload more of the guest, and the suite would not notice | §3.3's theorem, tests from inside the container, comparison with the Rust agent. The VM boundary stays |
 | R4 | **Rattle becomes the only thing enforcing policy in the guest**, and PROJECT.md says it must never be the only control on a boundary while unaudited | `policyd` stays Rust and the VM stays. That covers the host's safety, not the workload's. Put to the owner as Q12 |
 | R5 | **Foreign code grows** from 29 calls to at least 45, and the new ones run as root on hostile input | No decisions in C; each call listed, contracted and tested; 16-14 reviews the whole list |
-| R6 | **"Native" calls that are not.** §14.3 of the inventory could not be checked here | 18-02 comes first. C5, C9 and C10 would change a design, not just a list |
+| R6 | **"Native" calls that are not.** §14.3 of the inventory could not be checked here | 18-02 comes first. C5, C9 and C10 would change a design, not just a list. **Settled 18-02:** C9 and C10 are native; C5 is partial and its block-SIGCHLD delta is filed in 16-10 |
 | R7 | **Proof cost.** Phase 17 merged with 28 unproved obligations and repaid them later | No unit merges with open obligations. One that cannot be closed is split, or its claim is dropped in writing |
 | R8 | **Seccomp filters that differ from libseccomp's** | Compared in 18-06. If they cannot be made to agree, fall back to libseccomp behind F6 (Q2) |
 | R9 | **Upstream keeps changing the Rust agent** while this is built | The inventory names its commit. An upstream sync that touches `src/agent` lists what the port has to take |
@@ -394,7 +405,13 @@ from its host (threat model, "Without TEE hardware").
 ## 10. Open questions and their defaults
 
 **No one has confirmed any of these.** Work goes ahead on the default.
-The last column is the last point at which changing it is cheap.
+The last column is the last point at which changing it is cheap. On
+2027-01-02 the owner instructed this run to answer blocking questions
+with default answers and HITL cards for decisions, so the work proceeds
+on these stated defaults as its working answers; that instruction is
+not owner confirmation of the design. Q11 (the parity host) and Q12
+(removing the Rust agent while Rattle is unaudited) still need the
+owner's action before 18-18's gate. STATE.md records the decision.
 
 | # | Question | Default | Decide by |
 |---|---|---|---|
