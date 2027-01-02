@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shamir's scheme over GF(256), one polynomial for each byte of a secret.
+//!
+//! The field is the one AES uses, x^8 + x^4 + x^3 + x + 1. A share is an index byte `x`, from 1 to
+//! 255, followed by each polynomial's value at `x`. Any `threshold` shares give the secret back,
+//! and one fewer says nothing about it.
+//!
+//! Nothing here panics. Nothing here is proved to compute the scheme either: that is for the tests
+//! in `//threshold_verify`, which hold it against the scheme's defining properties. It is not
+//! constant time, and it is meant for an offline tool on the machine of whoever holds the shares.
+
+/// A share: its index, then one byte for each byte of the secret.
+pub type Share = Vec<u8>;
+
+/// The product of two elements of the field.
+pub fn multiply(left: u8, right: u8) -> u8 {
+    let mut a = left;
+    let mut b = right;
+    let mut product = 0u8;
+    for _ in 0..8u32 {
+        if b & 1 != 0 {
+            product ^= a;
+        }
+        let carry = a & 0x80;
+        a <<= 1;
+        if carry != 0 {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    product
+}
+
+/// The element that multiplies with `value` to one: `value` to the power 254. Zero, which has no
+/// inverse, gives zero.
+pub fn inverse(value: u8) -> u8 {
+    let mut result = 1u8;
+    for _ in 0..254u32 {
+        result = multiply(result, value);
+    }
+    result
+}
+
+/// A share's index, or zero, which no share may have, if it is empty.
+fn index(share: &[u8]) -> u8 {
+    match share.first() {
+        Some(&x) => x,
+        None => 0,
+    }
+}
+
+fn byte(share: &[u8], position: usize) -> u8 {
+    match share.get(position) {
+        Some(&value) => value,
+        None => 0,
+    }
+}
+
+/// Splits a secret into `n` shares, any `threshold` of which give it back.
+///
+/// `coefficients` are the polynomials' coefficients above the constant term, which is the secret's
+/// byte: `threshold - 1` of them for each byte of the secret, lowest degree first. They are the
+/// only entropy, so they have to be uniformly random, used once and then destroyed. Refused: a
+/// threshold of zero or above `n`, more than 255 shares, or any other number of coefficients.
+pub fn split(secret: &[u8], coefficients: &[u8], threshold: usize, n: usize) -> Option<Vec<Share>> {
+    if threshold == 0 || threshold > n || n > 255 {
+        return None;
+    }
+    let degree = threshold - 1;
+    if degree.checked_mul(secret.len()) != Some(coefficients.len()) {
+        return None;
+    }
+    let mut shares = Vec::new();
+    for position in 0..n {
+        if position >= 255 {
+            return None;
+        }
+        let x = (position + 1) as u8;
+        let mut share = Vec::new();
+        share.push(x);
+        let mut unused = coefficients.iter();
+        for &constant in secret {
+            let mut value = constant;
+            let mut power = x;
+            for _ in 0..degree {
+                if let Some(&coefficient) = unused.next() {
+                    value ^= multiply(coefficient, power);
+                }
+                power = multiply(power, x);
+            }
+            share.push(value);
+        }
+        shares.push(share);
+    }
+    Some(shares)
+}
+
+/// The value at `at`, for the byte at `position`, of the polynomial through `basis`.
+fn interpolate(basis: &[Share], at: u8, position: usize) -> u8 {
+    let mut sum = 0u8;
+    for share in basis {
+        let x = index(share);
+        let mut numerator = 1u8;
+        let mut denominator = 1u8;
+        for other in basis {
+            let other_x = index(other);
+            if other_x != x {
+                numerator = multiply(numerator, at ^ other_x);
+                denominator = multiply(denominator, x ^ other_x);
+            }
+        }
+        let weight = multiply(numerator, inverse(denominator));
+        sum ^= multiply(byte(share, position), weight);
+    }
+    sum
+}
+
+/// Whether every share has an index of its own, none of them zero, and they are all one length.
+fn well_formed(shares: &[Share]) -> bool {
+    let length = match shares.first() {
+        Some(first) => first.len(),
+        None => return false,
+    };
+    let mut seen = [false; 256];
+    let mut formed = length > 0;
+    for share in shares {
+        let slot = index(share) as usize;
+        if slot == 0 || seen[slot] || share.len() != length {
+            formed = false;
+        }
+        seen[slot] = true;
+    }
+    formed
+}
+
+/// Gives back the secret from at least `threshold` shares.
+///
+/// The first `threshold` shares define the polynomials. Every further share has to lie on them, so
+/// that a forged or damaged one is refused whenever an honest share beyond the threshold is there
+/// too. With exactly `threshold` shares nothing can tell, and a wrong share gives a wrong secret.
+/// Refused: a threshold of zero, too few shares, an index of zero, two shares with one index, or
+/// shares of different lengths.
+pub fn combine(shares: &[Share], threshold: usize) -> Option<Vec<u8>> {
+    if threshold == 0 || shares.len() < threshold || !well_formed(shares) {
+        return None;
+    }
+    let (basis, rest) = shares.split_at(threshold);
+    let length = match basis.first() {
+        Some(first) => first.len(),
+        None => return None,
+    };
+    let mut consistent = true;
+    for share in rest {
+        let x = index(share);
+        for position in 1..length {
+            if interpolate(basis, x, position) != byte(share, position) {
+                consistent = false;
+            }
+        }
+    }
+    if !consistent {
+        return None;
+    }
+    let mut secret = Vec::new();
+    for position in 1..length {
+        secret.push(interpolate(basis, 0, position));
+    }
+    Some(secret)
+}
