@@ -400,28 +400,41 @@ the decoded refusal and names the gap (the 16-09 pattern).
 
 - **16-10 Start and reap** (needs 18-02; blocks 18-11 and all after it).
   - `yakuza_ffi_start(path, argv, env, cwd, descriptors, flags,
-    out_pidfd, out_pid) -> u32` (F1). `path` is NUL-terminated;
-    `argv`/`env` are the wire form `yakuza_ffi_spawn` takes
-    (NUL-terminated strings, empty string terminates; empty buffer is
-    no arguments); `cwd` is a NUL-terminated directory path or empty for
-    the caller's; `descriptors` is a span of `(source fd, target fd)`
-    pairs; `flags` carries new session (`setsid`), new PID namespace,
-    new mount namespace and restore-default-signal-dispositions.
-    Starts exactly one program through the shim's posix_spawn: only the
-    listed descriptors are open in the child (sources duplicated to the
-    targets, everything else closed), the environment is exactly the
-    one given, and the child is in the given directory, session and
-    PID namespace. Returns the pidfd-style handle in `out_pidfd` and
-    the child's pid in `out_pid` (for opening `/proc/<pid>/ns/*`); on
-    error no child exists and both slots are untouched. Never forks
-    from Rattle code (gap G6).
+    pidns_fd, out_pidfd, out_pid) -> u32` (F1). `path` is the layer's
+    NUL-terminated wire form (at most 4096 bytes); `argv` is the wire
+    form `spawn` takes (argv[0] is the path, then NUL-terminated
+    arguments, ended by an empty string or the end); `env` is the same
+    list form with no argv[0] prefix — the empty buffer is the empty
+    environment, never the caller's (unlike spawn). `cwd` is a
+    NUL-terminated directory path, or the empty buffer for the caller's
+    directory (a lone NUL is EINVAL). `descriptors` is a span of
+    little-endian u32 pairs (source fd, target fd), at most 1024 pairs,
+    no duplicate target and no value above INT_MAX. `flags` bits: 1
+    new session (`setsid`), 2 new PID namespace, 4 new mount
+    namespace, 8 restore default signal handling (empty mask, SIG_DFL
+    for every catchable signal); any other bit is EINVAL. `pidns_fd
+    >= 0` joins that PID namespace through a short-lived intermediate
+    that calls `setns(CLONE_NEWPID)` and clones the child with
+    `CLONE_PARENT`, passing the child's pidfd back over SCM_RIGHTS, so
+    the child remains the caller's own child; -1 is none, below -1 or
+    together with bit 2 is EINVAL. The shim's child (never Rattle code
+    after the clone, gap G6) resets signals with raw syscalls, sets the
+    session, duplicates the listed sources to their targets through
+    high temporaries, closes every unlisted descriptor with
+    `close_range(2)`, changes directory and execs; the environment is
+    exactly the one given. Returns the pidfd-style handle in
+    `out_pidfd` and the child's pid in `out_pid` (for opening
+    `/proc/<pid>/ns/*`); on error no child is left running and both
+    slots are untouched.
   - `yakuza_ffi_reap_any(out_reaped, out_pid, out_status) -> u32`
     (F2). Non-blocking `waitpid(-1, WNOHANG | __WALL)`: result 0
-    writes `out_reaped` (0 nothing ready, 1 a child reaped), `out_pid`
-    and the raw wait status in `out_status` (decoded losslessly by the
-    proved side into exit code, signal and core-dump bit); on an errno
-    all three slots are untouched. Needed because v1 `wait` takes one
-    pidfd and cannot reap reparented orphans.
+    writes `out_reaped` (1 a child was reaped, 0 when nothing was ready
+    or there are no children), and, only when 1, `out_pid` and the same
+    8-byte exit structure `ffi::parse_exit` decodes (`WCOREDUMP` maps
+    to the core bit); on an errno no slot is written. `out_status`
+    must have room for exactly 8 bytes (EINVAL otherwise). Needed
+    because v1 `wait` takes one pidfd and cannot reap reparented
+    orphans.
   - `yakuza_ffi_set_subreaper() -> u32` (F4).
     `prctl(PR_SET_CHILD_SUBREAPER, 1)` in the calling process; raw
     errno; no output slots.
@@ -437,6 +450,22 @@ the decoded refusal and names the gap (the 16-09 pattern).
     `reap_any`; a subreaper receives a grandchild reparented after its
     parent exits; `block_sigchld` plus `signalfd4` observes a child's
     exit.
+  - **Landed (this unit's pull request, 2027-01-02):** all four calls
+    are in `ffi_shim.c`, declared with contracts in `lib.rt`,
+    `FFI-LIST.txt` now lists 33 calls (the 29 of v1 plus these four;
+    v2 stays open until 16-11 to 16-13 add the remaining F calls and
+    16-14 freezes it). `ffi_selftest` real-call cases cover invalid
+    flags/spans/duplicates/outputs-untouched, the full start
+    (descriptors, exact env, cwd, new session), given and new PID
+    namespaces (the runner's decoded refusal when unprivileged), reap
+    any, subreaper reparenting and blocked SIGCHLD on the public
+    signalfd4. Verified locally with `bazel build
+    //ffi_selftest:ffi_selftest` and the selftest under qemu-x86_64:
+    every new case passes except the new-PID-namespace case, which the
+    emulator refuses with EINVAL (native unprivileged returns EPERM;
+    the case records the decoded refusal as a SKIP). CI on the
+    GitHub-hosted runner is the native execution surface. Structural
+    evidence, never parity.
 - **16-11 Confinement** (needs 18-02; blocks 18-12).
   - `yakuza_ffi_unshare(namespaces: u32) -> u32` (F3). `unshare(2)`
     for the named namespace bits (user, mount, uts, ipc, net, cgroup,

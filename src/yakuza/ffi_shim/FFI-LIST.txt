@@ -19,6 +19,10 @@ yakuza_ffi_setsid               lib.rt:yakuza_ffi_setsid         ffi_selftest fr
 yakuza_ffi_netns_persist        lib.rt:yakuza_ffi_netns_persist  ffi_selftest netns persist
 yakuza_ffi_close                lib.rt:yakuza_ffi_close          ffi_selftest, ffi_probe
 yakuza_ffi_pidfd_signal         lib.rt:yakuza_ffi_pidfd_signal   ffi_selftest signal by pidfd
+yakuza_ffi_start                lib.rt:yakuza_ffi_start          ffi_selftest start (descriptors, env, cwd, session, PID ns)
+yakuza_ffi_reap_any             lib.rt:yakuza_ffi_reap_any       ffi_selftest reap any
+yakuza_ffi_set_subreaper        lib.rt:yakuza_ffi_set_subreaper  ffi_selftest subreaper
+yakuza_ffi_block_sigchld        lib.rt:yakuza_ffi_block_sigchld  ffi_selftest block SIGCHLD with signalfd
 yakuza_ffi_mmap_anon            lib.rt:yakuza_ffi_mmap_anon      ffi_selftest mmap, ffi_probe
 yakuza_ffi_mmap_file            lib.rt:yakuza_ffi_mmap_file      ffi_selftest mmap_file
 yakuza_ffi_munmap               lib.rt:yakuza_ffi_munmap         ffi_selftest mmap, ffi_probe

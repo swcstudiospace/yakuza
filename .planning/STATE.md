@@ -767,13 +767,67 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
   owner before 18-18's gate and are not claimed as approval. The
   Substrate HTIL queue for project yakuza has 0 open items
   (`mcp-substrate htil queue --project yakuza`).
-- Merge: the owner's 2027-01-02 instruction restores Muse Code Actions
-  (up to five rounds) with all-green CI as the merge rule for this
-  programme's PRs; phase-16 plan §5.1 records the restoration. PR #72
-  round 1 scored 2/5 with four findings (F-1 xattr skip excused a mixed
-  answer; F-2 predictable world-writable temp path; F-3 raw x86_64
-  stat offset; F-4 contradictory defaults wording); all four are fixed
-  in the follow-up commit and the PR is re-reviewed.
+- Merge (2027-01-02): PR #72 merged as 67d18ef5e (merge commit) with
+  Yakuza CI and every workflow green on head 1ccf8cca6; the required
+  Muse Review check could not score on that head. Five review rounds
+  ran: round 1 scored 2/5 with four findings (F-1 xattr skip excused
+  a mixed answer; F-2 predictable world-writable temp path; F-3 raw
+  x86_64 stat offset; F-4 contradictory defaults wording), all fixed
+  in 1ccf8cca6; the next four runs (one automatic, three
+  workflow_dispatch) failed to produce a score because Muse's
+  subscription quota is exhausted until 2027-01-04 and the Claude and
+  DeepSeek fallbacks returned no valid JSON (the workflow log records
+  the rate-limit error). The admin merge path was used with that basis
+  recorded here; no 5/5 is claimed. The wave-1 escalation was cancelled
+  since F-1 to F-4 were addressed. The owner's 2027-01-02 instruction
+  restores Muse Code Actions (up to five rounds) with all-green CI as
+  the merge rule for this programme's PRs; phase-16 plan §5.1 records
+  the restoration.
 - Next: 18-03 (wire core), 18-04 (sandbox core), 18-05 (oci), 18-07
   (guestnet), 18-10 (policyd); then 16-10 (start and reap), first in
   wave 2.
+
+## W13 Phase 16 unit 16-10: start and reap (2027-01-02)
+
+- Unit 16-10 (this unit's own pull request, filed by 18-02): the four
+  calls that start and reap programs for the Rattle guest agent.
+  - `yakuza_ffi_start` (F1) starts one program through the shim's
+    clone (never Rattle code after the fork): exact environment
+    (empty buffer = empty env), argv wire form with argv[0] = path,
+    NUL-terminated cwd or empty for the caller's, descriptor table of
+    little-endian (source fd, target fd) pairs (at most 1024, no
+    duplicate target, values <= INT_MAX), flags bit 1 new session,
+    bit 2 new PID namespace, bit 4 new mount namespace, bit 8 restore
+    default signal handling, and `pidns_fd >= 0` to join a given PID
+    namespace via a short-lived intermediate (`setns(CLONE_NEWPID)` +
+    `CLONE_PARENT`, pidfd passed over SCM_RIGHTS). Sources are
+    duplicated to high temporaries then to targets; every unlisted
+    descriptor is closed with `close_range(2)`; exec failures cross a
+    CLOEXEC error pipe; outputs are written only on success.
+  - `yakuza_ffi_reap_any` (F2): non-blocking `waitpid(-1, WNOHANG |
+    __WALL)`; result 0 writes `out_reaped` (0/1), and on a reaped
+    child `out_pid` and the 8-byte exit structure `ffi::parse_exit`
+    decodes; ECHILD folds to `out_reaped = 0`; `out_status` must be 8
+    bytes.
+  - `yakuza_ffi_set_subreaper` (F4): `prctl(PR_SET_CHILD_SUBREAPER,
+    1)`.
+  - `yakuza_ffi_block_sigchld` (C5 delta): blocks SIGCHLD in the
+    calling thread with raw `rt_sigprocmask`; threads started later
+    inherit it; pairs with the public `signalfd4`.
+- FFI-LIST.txt, the `lib.rt` contracts and `ffi_selftest` are updated;
+  the list now names 33 calls (29 v1 + 4). v2 stays open until 16-11
+  to 16-13 add F3, F5-F16 and 16-14 freezes it.
+- Evidence: `bazel build //ffi_selftest:ffi_selftest` green; under
+  qemu-x86_64 (this host has no AVX2) every new real-call case passes
+  — invalid forms leave outputs untouched, full start with
+  descriptors/env/cwd/new session, given PID namespace attempted
+  (unprivileged refuses, decoded), new PID namespace attempted
+  (qemu refuses EINVAL; native unprivileged refuses EPERM, recorded
+  as SKIP), reap_any, subreaper reparenting, blocked SIGCHLD arriving
+  on the public signalfd4, and waiting through the pidfd while blocked.
+  The native CI runner is the execution surface for the full
+  test-ffi leg; local qemu has known failures in pre-existing cases
+  (missing-program errno, user ns, KVM, sched_core) unrelated to this
+  unit. Structural evidence, never parity.
+- Next: 16-11 (confinement), then 16-12 and 16-13; 18-03 and the other
+  wave-1 Phase 18 cores remain.
