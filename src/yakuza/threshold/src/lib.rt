@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whether a deploy's secrets may be released: t of n independent verifiers have to agree.
+//!
+//! Each enrolled verifier says for itself whether a release is approved. A release needs all of
+//! these, and everything else is a refusal:
+//!
+//! - the deploy is admitted (`admission::admitted`), so a deploy its owner revoked gets nothing;
+//! - the enrolled list names no verifier twice, so that a count of names is a count of verifiers;
+//! - the threshold is at least one and at most the number enrolled;
+//! - no enrolled verifier has revoked the release. One revocation is final, whatever else it said;
+//! - at least the threshold's number of enrolled verifiers approve it.
+//!
+//! `specs/Lib.antt` states the rule and the contracts below prove that this code computes it and
+//! never panics. The sharing of a secret into the verifiers' shares is in [`shares`].
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod shares;
+
+use admission::{Id, Says};
+
+/// What a statement does.
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Approve,
+    Revoke,
+}
+
+/// What a verifier said about a release.
+#[derive(Clone, Copy)]
+pub struct Statement {
+    pub verifier: Id,
+    pub release: Id,
+    pub kind: Kind,
+}
+
+fn same(left: &Id, right: &Id) -> bool
+    ensures { result ≡ specs.same left.now right.now }
+{
+    left.high == right.high && left.low == right.low
+}
+
+/// Whether a statement is this verifier's, about this release.
+fn about(statement: &Statement, verifier: &Id, release: &Id) -> bool
+    ensures { result ≡ specs.about statement.now verifier.now release.now }
+{
+    same(&statement.verifier, verifier) && same(&statement.release, release)
+}
+
+fn approves(kind: Kind) -> bool
+    ensures { result ≡ specs.is-approve kind }
+{
+    match kind {
+        Kind::Approve => true,
+        Kind::Revoke => false,
+    }
+}
+
+/// Whether a verifier approved a release.
+///
+/// Which statements are a verifier's is the caller's to say: only those signed by the verifier's
+/// own key may be given, and all of them, because one left out can hide a revocation.
+pub fn has_approval(statements: &[Statement], verifier: &Id, release: &Id) -> bool
+    ensures { result ≡ specs.has-approval statements.now verifier.now release.now }
+{
+    let mut found = false;
+    for statement in statements {
+        let ours = about(statement, verifier, release);
+        let approve = approves(statement.kind);
+        found = found || (ours && approve);
+    }
+    found
+}
+
+/// Whether a verifier revoked a release.
+pub fn has_revoke(statements: &[Statement], verifier: &Id, release: &Id) -> bool
+    ensures { result ≡ specs.has-revoke statements.now verifier.now release.now }
+{
+    let mut found = false;
+    for statement in statements {
+        let ours = about(statement, verifier, release);
+        let approve = approves(statement.kind);
+        found = found || (ours && !approve);
+    }
+    found
+}
+
+fn member(verifiers: &[Id], verifier: &Id) -> bool
+    ensures { result ≡ specs.member verifiers.now verifier.now }
+{
+    let mut found = false;
+    for other in verifiers {
+        let equal = same(other, verifier);
+        found = found || equal;
+    }
+    found
+}
+
+/// Whether no verifier is enrolled twice.
+pub fn distinct(verifiers: &[Id]) -> bool
+    ensures { result ≡ specs.distinct verifiers.now }
+{
+    let mut rest = verifiers;
+    let mut unique = true;
+    while let [first, others @ ..] = rest {
+        let repeated = member(others, first);
+        unique = unique && !repeated;
+        rest = others;
+    }
+    unique
+}
+
+/// Whether some enrolled verifier revoked a release.
+pub fn vetoed(statements: &[Statement], verifiers: &[Id], release: &Id) -> bool
+    ensures { result ≡ specs.vetoed statements.now verifiers.now release.now }
+{
+    let mut found = false;
+    for verifier in verifiers {
+        let revoked = has_revoke(statements, verifier, release);
+        found = found || revoked;
+    }
+    found
+}
+
+/// How many more approvals a release needs to reach a threshold.
+fn missing(statements: &[Statement], verifiers: &[Id], release: &Id, threshold: usize) -> usize
+    ensures { result ≡ threshold - specs.count statements.now verifiers.now release.now }
+{
+    let mut needed = threshold;
+    for verifier in verifiers {
+        let approved = has_approval(statements, verifier, release);
+        if approved && needed > 0 {
+            needed -= 1;
+        }
+    }
+    needed
+}
+
+/// Whether the secrets of a deploy may be released to it.
+///
+/// `release` names the deploy's secrets, `verifiers` is the enrolled list and the last four
+/// arguments are what each chain says about the deploy.
+#[allow(clippy::too_many_arguments)]
+pub fn released(
+    statements: &[Statement],
+    verifiers: &[Id],
+    release: &Id,
+    threshold: usize,
+    solana: Says,
+    icp: Says,
+    expchain: Says,
+    bridge: Says,
+) -> bool
+    ensures {
+        result ≡ specs.released statements.now verifiers.now release.now threshold solana icp expchain bridge
+    }
+{
+    let admitted = admission::admitted(solana, icp, expchain, bridge);
+    let unique = distinct(verifiers);
+    let refused = vetoed(statements, verifiers, release);
+    let needed = missing(statements, verifiers, release, threshold);
+    admitted && unique && threshold >= 1 && threshold <= verifiers.len() && !refused && needed == 0
+}

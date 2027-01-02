@@ -415,6 +415,28 @@ yakuza-kata-rattle-2026-12-29-w5plan (window closed, mode advisory).
   inside the proved rule, with Phase 10's revocation finality applied twice
   (a deploy Phase 10 does not admit, and any enrolled verifier's revocation
   of the release, both refuse it). Units 11-02 to 11-05 follow in order.
+## Phase 11 build: units 11-02 to 11-05 landed (2027-01-03)
+
+- `//threshold` holds the proved release rule (`released`, equal to
+  `specs/Lib.antt`) and the GF(256) sharing arithmetic (`shares`, total,
+  tested, not proved). `//threshold_verify` is the offline tool: `line`,
+  `split`, `combine` and `release`. `//admission_files` now holds the
+  statement-file reading that `admission_verify` and `threshold_verify`
+  share.
+- Criterion evidence: CI run 53304859399, job "Rattle build and proofs"
+  (`bazel build //...` checked every proof and `bazel test //...` passed 14
+  of 14 test targets, `//threshold_verify:threshold_verify_test` among
+  them). t-1 approvals or t-1 shares release nothing, and t-1 shares are
+  completed by one further share to any other secret of the same length.
+- Choices made against the plan: a release is named by the deploy's own
+  digest, so an approval cannot be carried over to another deploy's
+  admission; the GF(256) tests live in `threshold_verify`, as the repo
+  tests a proved crate from its `_verify` program.
+- Limits, not claimed: statements carry no signature (whoever writes the
+  files decides the answer, as in Phase 10); the rule does not bind a
+  holder of t shares, who can combine them without it; a forged share among
+  exactly t is not detected; the arithmetic is not constant time.
+
 ## W11 plan-first: Phase 12 phase plan (2026-12-31, Kata-in-Rattle continuation)
 
 - Phase 12's phase plan is authored at `.planning/phase-12-plan.md` and

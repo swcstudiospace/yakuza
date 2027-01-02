@@ -1,0 +1,54 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.threshold.crate.given use distinct-given, has_approval-given, has_revoke-given, member-given, missing-given, vetoed-given
+-- The spec's names that a function's answer below also has are brought in as other names.
+from Rattle.threshold.specs use count, distinct as all-distinct, has-approval, has-revoke, member as listed,
+    vetoed as any-revoked
+from RattleGenerated.Prelude use length, ◌&&◌, ◌-◌, ◌||◌, ◌≡◌
+
+-- What has been seen, or what is left to see, holds an approval exactly when the whole list does.
+abbrev pub has_approval {𝓁} : has_approval-given {𝓁, _}
+has_approval = record {
+  loop-statement = λ now.
+    (now.found || has-approval now.statement-iterator now.verifier.now now.release.now)
+      ≡ has-approval now.statements.now now.verifier.now now.release.now;
+}
+
+abbrev pub has_revoke {𝓁} : has_revoke-given {𝓁, _}
+has_revoke = record {
+  loop-statement = λ now.
+    (now.found || has-revoke now.statement-iterator now.verifier.now now.release.now)
+      ≡ has-revoke now.statements.now now.verifier.now now.release.now;
+}
+
+abbrev pub member {𝓁} : member-given {𝓁, _}
+member = record {
+  loop-other = λ now.
+    (now.found || listed now.other-iterator now.verifier.now)
+      ≡ listed now.verifiers.now now.verifier.now;
+}
+
+-- What is left is distinct, and nothing passed over repeats, exactly when the whole list is.
+abbrev pub distinct {𝓁} : distinct-given {𝓁, _}
+distinct = record {
+  loop-rest = λ now. (now.unique && all-distinct now.rest.now) ≡ all-distinct now.verifiers.now;
+  loop-rest-measure = λ now. length now.rest;
+}
+
+abbrev pub vetoed {𝓁} : vetoed-given {𝓁, _}
+vetoed = record {
+  loop-verifier = λ now.
+    (now.found || any-revoked now.statements.now now.verifier-iterator now.release.now)
+      ≡ any-revoked now.statements.now now.verifiers.now now.release.now;
+}
+
+-- What is still needed beyond what the rest can give is what the whole list leaves missing.
+abbrev pub missing {𝓁} : missing-given {𝓁, _}
+missing = record {
+  loop-verifier = λ now.
+    (now.needed - count now.statements.now now.verifier-iterator now.release.now)
+      ≡ (now.threshold - count now.statements.now now.verifiers.now now.release.now);
+}

@@ -1,0 +1,11 @@
+# The tests are in //threshold_verify: a test of a proved crate has to be proved too.
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "threshold",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//admission",
+        "@rattle//library/std",
+    ],
+)

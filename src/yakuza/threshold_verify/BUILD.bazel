@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+
+rattle_binary(
+    name = "threshold_verify",
+    const_eval = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "//admission",
+        "//admission_files",
+        "//chainfile",
+        "//threshold",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "threshold_verify_test",
+    crate = ":threshold_verify",
+    proved = False,
+)

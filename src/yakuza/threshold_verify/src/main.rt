@@ -1,0 +1,638 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Splits a secret into verifiers' shares, and releases it only when enough of them agree, offline.
+//!
+//! ```text
+//! threshold_verify line    approve|revoke <verifier> <deploy>
+//! threshold_verify split   <threshold> <n> <secret-file> <coefficients-file> <directory>
+//! threshold_verify combine <threshold> <out-file> <share-file>...
+//! threshold_verify release <authority> <deploy> <threshold> --verifiers <file>
+//!                          --statements <file> --share <file>... --out <file>
+//!                          --solana <file> --icp <file> [--expchain <file>] [--bridge <file>]
+//!                          [--max-age <seconds>]
+//! ```
+//!
+//! `release` writes the secret to `--out` and exits 0 only if `threshold::released` holds for what
+//! the files say. It exits 1 if the release is refused and 2 if it could not check, so **only 0
+//! releases**. The chains' files are read exactly as `admission_verify check` reads them.
+//!
+//! **The release is named by the deploy's own digest.** An approval therefore cannot be carried
+//! over to another deploy, whose admission was never part of what the verifier approved.
+//!
+//! A statement line is `yakuza-approve-v1 <verifier> <deploy>` or
+//! `yakuza-revoke-v1 <verifier> <deploy>`, and the verifiers' file holds one verifier a line, each
+//! 64 lowercase hexadecimal digits. Any other line is an error. A statement carries no signature:
+//! whoever fills the file has to put in every line a verifier's own key signed, and only those.
+//!
+//! `split` takes its entropy from a file: `threshold - 1` uniformly random bytes for each byte of
+//! the secret, used once and then destroyed. It writes `share-001` and so on, and never over a
+//! file that is there. `combine` is the scheme alone, with no rule: it is for the holder of the
+//! shares. The rule stops a release only while fewer than `threshold` verifiers hand theirs over.
+//!
+//! This file is the I/O around the rule. It is in the Rust dialect, which is checked for memory
+//! safety but has no contract, so only its tests say what it does. The rule is
+//! `threshold::released`, proved in `//threshold`.
+
+#![dialect(Rust)]
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::{env, process};
+
+use admission::Id;
+use admission_files::{Chains, NAMES, check, id, word};
+use chainfile::{Input, invalid};
+use threshold::shares::{Share, combine, split};
+use threshold::{Kind, Statement};
+
+/// The first words of the two statement lines, with the format's version.
+const APPROVE: &str = "yakuza-approve-v1";
+const REVOKE: &str = "yakuza-revoke-v1";
+
+/// The longest file of statements or verifiers read.
+const MAX_LINES: u64 = 16 << 20;
+/// The longest secret split or released.
+const MAX_SECRET: u64 = 64 << 10;
+/// The longest coefficients file: 254 bytes for each byte of the longest secret.
+const MAX_COEFFICIENTS: u64 = 254 * MAX_SECRET;
+
+const USAGE: &str = "usage:
+  threshold_verify line    approve|revoke <verifier> <deploy>
+  threshold_verify split   <threshold> <n> <secret-file> <coefficients-file> <directory>
+  threshold_verify combine <threshold> <out-file> <share-file>...
+  threshold_verify release <authority> <deploy> <threshold> --verifiers <file> --statements <file>
+                           --share <file>... --out <file> --solana <file> --icp <file>
+                           [--expchain <file>] [--bridge <file>] [--max-age <seconds>]";
+
+/// A whole regular file of at most `limit` bytes.
+fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    Input::open(path)?.read(limit)
+}
+
+/// Writes a new file that only its owner can read, and never over one that is there.
+fn write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// A count written in decimal digits.
+fn count(text: &str) -> Option<usize> {
+    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| text.parse().ok()).flatten()
+}
+
+/// The statement of one line.
+fn statement(line: &str) -> Option<Statement> {
+    let words: Vec<&str> = line.split(' ').collect();
+    let &[tag, verifier, release] = words.as_slice() else {
+        return None;
+    };
+    let kind = match tag {
+        APPROVE => Kind::Approve,
+        REVOKE => Kind::Revoke,
+        _ => return None,
+    };
+    Some(Statement {
+        verifier: id(verifier)?,
+        release: id(release)?,
+        kind,
+    })
+}
+
+/// Each line of a file as `parse` takes it. A line it refuses is an error that names it.
+fn lines<T>(path: &Path, what: &str, parse: fn(&str) -> Option<T>) -> io::Result<Vec<T>> {
+    let text = read(path, MAX_LINES)?;
+    let text = text.strip_suffix(b"\n").unwrap_or(&text);
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    text.split(|&byte| byte == b'\n')
+        .enumerate()
+        .map(|(index, raw)| {
+            std::str::from_utf8(raw).ok().and_then(parse).ok_or_else(|| {
+                invalid(format!(
+                    "{}: line {} is not {what}",
+                    path.display(),
+                    index + 1
+                ))
+            })
+        })
+        .collect()
+}
+
+fn shares<'a>(paths: impl IntoIterator<Item = &'a Path>) -> io::Result<Vec<Share>> {
+    paths
+        .into_iter()
+        .map(|path| read(path, MAX_SECRET + 1))
+        .collect()
+}
+
+/// What `release` was given.
+#[derive(Default)]
+struct Request<'a> {
+    verifiers: Option<&'a Path>,
+    statements: Option<&'a Path>,
+    out: Option<&'a Path>,
+    shares: Vec<&'a Path>,
+    /// The chain arguments, left for `admission_files::chains` to read.
+    chains: Vec<OsString>,
+}
+
+/// Reads `release`'s flags. Each but `--share` is given at most once.
+fn request(arguments: &[OsString]) -> Option<Request<'_>> {
+    let mut request = Request::default();
+    for pair in arguments.chunks(2) {
+        let [flag, value] = pair else {
+            return None;
+        };
+        let slot = match flag.to_str()? {
+            "--verifiers" => &mut request.verifiers,
+            "--statements" => &mut request.statements,
+            "--out" => &mut request.out,
+            "--share" => {
+                request.shares.push(Path::new(value));
+                continue;
+            }
+            _ => {
+                request.chains.extend([flag.clone(), value.clone()]);
+                continue;
+            }
+        };
+        if slot.replace(Path::new(value)).is_some() {
+            return None;
+        }
+    }
+    Some(request)
+}
+
+/// The `release` command: 0 released, 1 refused.
+fn release(authority: &Id, deploy: &Id, threshold: usize, arguments: &[OsString]) -> io::Result<u8> {
+    let usage = || invalid(USAGE);
+    let request = request(arguments).ok_or_else(usage)?;
+    let files: Chains = admission_files::chains(&request.chains).ok_or_else(usage)?;
+    let (Some(verifiers), Some(statements), Some(out)) =
+        (request.verifiers, request.statements, request.out)
+    else {
+        return Err(usage());
+    };
+    let verifiers = lines(verifiers, "a verifier", id)?;
+    let statements = lines(statements, "a statement line", statement)?;
+    let found = check(authority, deploy, &files)?;
+    for (name, says) in NAMES.iter().zip(found) {
+        println!("{name}: {}", word(says));
+    }
+    let [solana, icp, expchain, bridge] = found;
+    let released = threshold::released(
+        &statements,
+        &verifiers,
+        deploy,
+        threshold,
+        solana,
+        icp,
+        expchain,
+        bridge,
+    );
+    if !released {
+        println!("refused");
+        return Ok(1);
+    }
+    let shares = shares(request.shares)?;
+    let secret = combine(&shares, threshold).ok_or_else(|| {
+        invalid("the shares are too few, malformed or do not lie on one polynomial")
+    })?;
+    write_secret(out, &secret)?;
+    println!("released by these files (no chain was read)");
+    Ok(0)
+}
+
+/// Runs a command and returns the status to exit with.
+fn run(arguments: &[OsString]) -> io::Result<u8> {
+    let usage = || invalid(USAGE);
+    let words: Vec<Option<&str>> = arguments.iter().map(|word| word.to_str()).collect();
+    match words.as_slice() {
+        [Some("line"), Some(kind @ ("approve" | "revoke")), Some(verifier), Some(deploy)] => {
+            let (Some(_), Some(_)) = (id(verifier), id(deploy)) else {
+                return Err(invalid(
+                    "a verifier and a deploy are 64 lowercase hexadecimal digits",
+                ));
+            };
+            let tag = if *kind == "approve" { APPROVE } else { REVOKE };
+            println!("{tag} {verifier} {deploy}");
+            Ok(0)
+        }
+        [Some("split"), Some(threshold), Some(n), Some(secret), Some(coefficients), Some(directory)] =>
+        {
+            let (Some(threshold), Some(n)) = (count(threshold), count(n)) else {
+                return Err(usage());
+            };
+            let secret = read(Path::new(secret), MAX_SECRET)?;
+            let coefficients = read(Path::new(coefficients), MAX_COEFFICIENTS)?;
+            let shares = split(&secret, &coefficients, threshold, n).ok_or_else(|| {
+                invalid(
+                    "the threshold is 1 to n, n is at most 255, and the coefficients are \
+                     (threshold - 1) bytes for each byte of the secret",
+                )
+            })?;
+            for (number, share) in shares.iter().enumerate() {
+                let path = Path::new(directory).join(format!("share-{:03}", number + 1));
+                write_secret(&path, share)?;
+            }
+            Ok(0)
+        }
+        [Some("combine"), Some(threshold), Some(out), _, ..] => {
+            let threshold = count(threshold).ok_or_else(usage)?;
+            let shares = shares(arguments[3..].iter().map(Path::new))?;
+            match combine(&shares, threshold) {
+                Some(secret) => {
+                    write_secret(Path::new(out), &secret)?;
+                    Ok(0)
+                }
+                None => {
+                    println!("refused");
+                    Ok(1)
+                }
+            }
+        }
+        [Some("release"), Some(authority), Some(deploy), Some(threshold), ..] => {
+            let (Some(authority), Some(deploy), Some(threshold)) =
+                (id(authority), id(deploy), count(threshold))
+            else {
+                return Err(usage());
+            };
+            release(&authority, &deploy, threshold, &arguments[4..])
+        }
+        _ => Err(usage()),
+    }
+}
+
+fn main() {
+    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    match run(&arguments) {
+        Ok(status) => process::exit(i32::from(status)),
+        Err(error) => {
+            eprintln!("threshold_verify: {error}");
+            process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use threshold::shares::{inverse, multiply};
+
+    use super::*;
+
+    const OWNER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const DEPLOY: &str = "00000000000000000000000000000000000000000000000000000000000000ab";
+    const OTHER: &str = "000000000000000000000000000000ab00000000000000000000000000000000";
+    const GRANT: &str = "yakuza-grant-v1";
+    const CHAIN_REVOKE: &str = "yakuza-revoke-v1";
+
+    /// A verifier's name: the digit, repeated.
+    fn verifier(number: usize) -> String {
+        format!("{:064x}", 0xa000 + number)
+    }
+
+    /// Fixture bytes, not entropy: an xorshift, so a failure can be run again.
+    fn bytes(seed: u64, length: usize) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..length)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[3]
+            })
+            .collect()
+    }
+
+    fn fixture(secret: &[u8], threshold: usize, n: usize, seed: u64) -> Vec<Share> {
+        let coefficients = bytes(seed, (threshold - 1) * secret.len());
+        split(secret, &coefficients, threshold, n).unwrap()
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let directory = env::temp_dir().join(format!("threshold-{}-{name}", process::id()));
+            let _ = fs::remove_dir_all(&directory);
+            fs::create_dir(&directory).unwrap();
+            Scratch(directory)
+        }
+
+        fn file(&self, name: &str, contents: &[u8]) -> OsString {
+            let path = self.0.join(name);
+            fs::write(&path, contents).unwrap();
+            path.into_os_string()
+        }
+
+        fn path(&self, name: &str) -> OsString {
+            self.0.join(name).into_os_string()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A release of a 3-of-5 secret, with everything a test can change.
+    struct Case {
+        statements: String,
+        verifiers: String,
+        chains: [String; 2],
+        shares: Vec<Share>,
+        threshold: usize,
+    }
+
+    const SECRET: &[u8] = b"the key of one workload";
+
+    impl Case {
+        fn new(approvals: usize) -> Case {
+            let grant = format!("{GRANT} {OWNER} {DEPLOY}\n");
+            Case {
+                statements: (0..approvals)
+                    .map(|number| format!("{APPROVE} {} {DEPLOY}\n", verifier(number)))
+                    .collect(),
+                verifiers: (0..5).map(|number| verifier(number) + "\n").collect(),
+                chains: [grant.clone(), grant],
+                shares: fixture(SECRET, 3, 5, 1).into_iter().take(3).collect(),
+                threshold: 3,
+            }
+        }
+
+        /// The status of `release`, and the secret it wrote.
+        fn release(&self, name: &str) -> (io::Result<u8>, Option<Vec<u8>>) {
+            let scratch = Scratch::new(name);
+            let mut arguments: Vec<OsString> = vec![
+                "release".into(),
+                OWNER.into(),
+                DEPLOY.into(),
+                self.threshold.to_string().into(),
+                "--verifiers".into(),
+                scratch.file("verifiers", self.verifiers.as_bytes()),
+                "--statements".into(),
+                scratch.file("statements", self.statements.as_bytes()),
+                "--solana".into(),
+                scratch.file("solana", self.chains[0].as_bytes()),
+                "--icp".into(),
+                scratch.file("icp", self.chains[1].as_bytes()),
+                "--out".into(),
+                scratch.path("secret"),
+            ];
+            for (number, share) in self.shares.iter().enumerate() {
+                arguments.push("--share".into());
+                arguments.push(scratch.file(&format!("share-{number}"), share));
+            }
+            let status = run(&arguments);
+            (status, fs::read(scratch.path("secret")).ok())
+        }
+
+        fn assert_released(&self, name: &str) {
+            let (status, secret) = self.release(name);
+            assert_eq!(status.unwrap(), 0);
+            assert_eq!(secret.as_deref(), Some(SECRET));
+        }
+
+        fn assert_refused(&self, name: &str) {
+            let (status, secret) = self.release(name);
+            assert_eq!(status.unwrap(), 1);
+            assert_eq!(secret, None);
+        }
+    }
+
+    #[test]
+    fn exactly_the_threshold_releases_the_secret_that_was_split() {
+        Case::new(3).assert_released("exact");
+    }
+
+    #[test]
+    fn one_approval_or_one_share_short_is_not_enough() {
+        Case::new(2).assert_refused("two-approvals");
+        let mut case = Case::new(3);
+        case.shares.pop();
+        let (status, secret) = case.release("two-shares");
+        assert!(status.is_err());
+        assert_eq!(secret, None);
+    }
+
+    #[test]
+    fn only_enrolled_verifiers_count_and_each_once() {
+        let mut case = Case::new(2);
+        case.statements
+            .push_str(&format!("{APPROVE} {} {DEPLOY}\n", verifier(1)));
+        case.statements
+            .push_str(&format!("{APPROVE} {OTHER} {DEPLOY}\n"));
+        case.statements
+            .push_str(&format!("{APPROVE} {} {OTHER}\n", verifier(2)));
+        case.assert_refused("repeats-and-strangers");
+        let mut case = Case::new(3);
+        case.verifiers.push_str(&(verifier(0) + "\n"));
+        case.assert_refused("enrolled-twice");
+        let mut case = Case::new(3);
+        case.threshold = 0;
+        case.assert_refused("threshold-zero");
+        let mut case = Case::new(5);
+        case.threshold = 6;
+        case.assert_refused("threshold-above-n");
+    }
+
+    /// t - 1 shares of a secret are completed by one further share to any other secret of the same
+    /// length, so they determine nothing about it.
+    #[test]
+    fn one_share_short_says_nothing_about_the_secret() {
+        let held: Vec<Share> = fixture(SECRET, 3, 5, 2).into_iter().take(2).collect();
+        let x = 77u8;
+        for alternate in [bytes(3, SECRET.len()), bytes(4, SECRET.len()), vec![0; SECRET.len()]] {
+            // The further share is the value at x of the polynomial through (0, alternate) and the
+            // two held shares, by Lagrange's formula.
+            let mut completing = vec![x];
+            for position in 0..SECRET.len() {
+                let points = [
+                    (0, alternate[position]),
+                    (held[0][0], held[0][position + 1]),
+                    (held[1][0], held[1][position + 1]),
+                ];
+                let value = points.iter().fold(0, |sum, &(point, y)| {
+                    let weight = points
+                        .iter()
+                        .filter(|&&(other, _)| other != point)
+                        .fold(1, |weight, &(other, _)| {
+                            multiply(weight, multiply(x ^ other, inverse(point ^ other)))
+                        });
+                    sum ^ multiply(y, weight)
+                });
+                completing.push(value);
+            }
+            let mut shares = held.clone();
+            shares.push(completing);
+            assert_eq!(combine(&shares, 3), Some(alternate));
+        }
+    }
+
+    #[test]
+    fn a_damaged_share_beside_an_honest_spare_refuses_the_combine() {
+        let mut shares = fixture(SECRET, 3, 5, 5);
+        shares.truncate(4);
+        assert_eq!(combine(&shares, 3).as_deref(), Some(SECRET));
+        for damaged in 0..4 {
+            let mut bad = shares.clone();
+            bad[damaged][1] ^= 1;
+            assert_eq!(combine(&bad, 3), None);
+        }
+        let mut twice = shares.clone();
+        twice[1][0] = twice[0][0];
+        assert_eq!(combine(&twice, 3), None);
+        let mut zero = shares.clone();
+        zero[2][0] = 0;
+        assert_eq!(combine(&zero, 3), None);
+        let mut short = shares.clone();
+        short[3].pop();
+        assert_eq!(combine(&short, 3), None);
+        assert_eq!(combine(&shares, 0), None);
+        assert_eq!(combine(&[], 1), None);
+    }
+
+    #[test]
+    fn one_revocation_by_an_enrolled_verifier_is_final() {
+        // Verifier 4 approved nothing, and verifier 0 takes back what it approved.
+        for revoker in [4, 0] {
+            let line = format!("{REVOKE} {} {DEPLOY}\n", verifier(revoker));
+            let mut after = Case::new(4);
+            after.statements.push_str(&line);
+            after.assert_refused("revoked-after");
+            let mut before = Case::new(4);
+            before.statements.insert_str(0, &line);
+            before.assert_refused("revoked-before");
+        }
+        // A stranger's revocation, and one of another release, change nothing.
+        let mut case = Case::new(3);
+        case.statements
+            .push_str(&format!("{REVOKE} {OTHER} {DEPLOY}\n"));
+        case.statements
+            .push_str(&format!("{REVOKE} {} {OTHER}\n", verifier(0)));
+        case.assert_released("revoked-elsewhere");
+    }
+
+    #[test]
+    fn a_deploy_that_is_not_admitted_gets_nothing() {
+        for chain in 0..2 {
+            let mut silent = Case::new(5);
+            silent.chains[chain] = String::new();
+            silent.assert_refused("chain-silent");
+            let mut revoked = Case::new(5);
+            revoked.chains[chain].push_str(&format!("{CHAIN_REVOKE} {OWNER} {DEPLOY}\n"));
+            revoked.assert_refused("chain-revoked");
+        }
+    }
+
+    #[test]
+    fn every_threshold_of_every_subset_gives_the_secret_back() {
+        for length in [0, 1, 32, 257] {
+            let secret = bytes(6 + length as u64, length);
+            for n in 1..=5 {
+                for threshold in 1..=n {
+                    let shares = fixture(&secret, threshold, n, 7);
+                    for chosen in 0u32..(1 << n) {
+                        if chosen.count_ones() as usize != threshold {
+                            continue;
+                        }
+                        let subset: Vec<Share> = (0..n)
+                            .filter(|&number| chosen & (1 << number) != 0)
+                            .map(|number| shares[number].clone())
+                            .collect();
+                        assert_eq!(combine(&subset, threshold).as_ref(), Some(&secret));
+                    }
+                }
+            }
+        }
+        let shares = fixture(SECRET, 2, 255, 8);
+        assert_eq!(shares[254][0], 255);
+        assert_eq!(combine(&shares, 2).as_deref(), Some(SECRET));
+    }
+
+    /// FIPS 197, section 4.2: {57} times {83} is {c1}, and {57} times {13} is {fe}.
+    #[test]
+    fn the_field_is_the_one_aes_uses() {
+        assert_eq!(multiply(0x57, 0x83), 0xc1);
+        assert_eq!(multiply(0x57, 0x13), 0xfe);
+        for value in 1..=255u8 {
+            assert_eq!(multiply(value, inverse(value)), 1);
+            assert_eq!(multiply(value, 1), value);
+            assert_eq!(multiply(value, 0), 0);
+        }
+        assert_eq!(inverse(0), 0);
+    }
+
+    #[test]
+    fn split_refuses_what_it_cannot_share() {
+        assert_eq!(split(b"k", &[], 0, 1), None);
+        assert_eq!(split(b"k", &[1], 2, 1), None);
+        assert_eq!(split(b"k", &[], 2, 3), None);
+        assert_eq!(split(b"k", &[1, 2], 2, 3), None);
+        assert_eq!(split(b"k", &[], 1, 256), None);
+        assert_eq!(split(b"k", &[], 1, 0), None);
+    }
+
+    #[test]
+    fn the_commands_split_and_combine_and_never_overwrite() {
+        let scratch = Scratch::new("commands");
+        let secret = scratch.file("secret", SECRET);
+        let coefficients = scratch.file("coefficients", &bytes(9, 2 * SECRET.len()));
+        let directory = scratch.path("");
+        let split_command: Vec<OsString> = vec![
+            "split".into(),
+            "3".into(),
+            "4".into(),
+            secret,
+            coefficients,
+            directory,
+        ];
+        assert_eq!(run(&split_command).unwrap(), 0);
+        assert!(run(&split_command).is_err());
+        let out = scratch.path("out");
+        let combine_command: Vec<OsString> = vec![
+            "combine".into(),
+            "3".into(),
+            out.clone(),
+            scratch.path("share-002"),
+            scratch.path("share-004"),
+            scratch.path("share-001"),
+        ];
+        assert_eq!(run(&combine_command).unwrap(), 0);
+        assert_eq!(fs::read(&out).unwrap(), SECRET);
+        assert!(run(&combine_command).is_err());
+    }
+
+    #[test]
+    fn a_line_it_does_not_understand_is_an_error() {
+        let name = verifier(0);
+        for bad in [
+            format!("{APPROVE} {name}"),
+            format!("{APPROVE} {name} {DEPLOY} "),
+            format!("yakuza-approve-v2 {name} {DEPLOY}"),
+            format!("{GRANT} {name} {DEPLOY}"),
+        ] {
+            assert!(statement(&bad).is_none());
+        }
+        let mut case = Case::new(3);
+        case.statements.push('\n');
+        case.statements.push('\n');
+        assert!(case.release("blank-line").0.is_err());
+        let mut case = Case::new(3);
+        case.verifiers.push_str("nobody\n");
+        assert!(case.release("bad-verifier").0.is_err());
+    }
+}

@@ -1,0 +1,68 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the release rule promises. This file and the contracts in src/ are the claim; proofs/ only
+-- shows that the code meets it.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from native.Bool use eqb
+from std.Bool use Bool, false, true, cond, ◌||◌, ◌&&◌, not
+from RattleGenerated.Prelude use List, [], leb, length, ◌∷◌
+from Rattle.admission.types use Id, Says
+from Rattle.admission.specs use admitted
+from Rattle.threshold.types use Approve, Kind, Revoke, Statement
+
+abbrev pub same : Id → Id → Bool
+same left right = eqb left.high right.high && eqb left.low right.low
+
+abbrev pub about : Statement → Id → Id → Bool
+about statement verifier release =
+  same statement.verifier verifier && same statement.release release
+
+abbrev pub is-approve : Kind → Bool
+is-approve Approve = true
+is-approve Revoke = false
+
+abbrev pub has-approval : List Statement → Id → Id → Bool
+has-approval [] _ _ = false
+has-approval (statement ∷ rest) verifier release =
+  (about statement verifier release && is-approve statement.kind)
+    || has-approval rest verifier release
+
+abbrev pub has-revoke : List Statement → Id → Id → Bool
+has-revoke [] _ _ = false
+has-revoke (statement ∷ rest) verifier release =
+  (about statement verifier release && not (is-approve statement.kind))
+    || has-revoke rest verifier release
+
+abbrev pub member : List Id → Id → Bool
+member [] _ = false
+member (other ∷ rest) verifier = same other verifier || member rest verifier
+
+-- No verifier is enrolled twice.
+abbrev pub distinct : List Id → Bool
+distinct [] = true
+distinct (first ∷ others) = not (member others first) && distinct others
+
+-- Some enrolled verifier revoked the release.
+abbrev pub vetoed : List Statement → List Id → Id → Bool
+vetoed _ [] _ = false
+vetoed statements (verifier ∷ rest) release =
+  has-revoke statements verifier release || vetoed statements rest release
+
+-- The enrolled verifiers that approved it, each counted once however often it said so. A verifier
+-- that is not enrolled is not in the list, so it counts for nothing.
+abbrev pub count : List Statement → List Id → Id → ℕ
+count _ [] _ = zero
+count statements (verifier ∷ rest) release =
+  cond (has-approval statements verifier release)
+    (suc (count statements rest release))
+    (count statements rest release)
+
+abbrev pub released : List Statement → List Id → Id → ℕ → Says → Says → Says → Says → Bool
+released statements verifiers release threshold solana icp expchain bridge =
+  admitted solana icp expchain bridge
+    && distinct verifiers
+    && leb 1 threshold
+    && leb threshold (length verifiers)
+    && not (vetoed statements verifiers release)
+    && leb threshold (count statements verifiers release)

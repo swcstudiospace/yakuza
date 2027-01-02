@@ -16,6 +16,9 @@ Rattle is a research preview that its authors say is not for production use; see
 | `anchor_icp/` | A canister that keeps anchors on the Internet Computer, and the script that writes and reads them. |
 | `admission/` | Decides whether the owner's grants and revocations admit a deploy. |
 | `admission_verify/` | Checks a deploy against files of those statements, offline. |
+| `admission_files/` | Reads the owner's statement files, for both offline tools below and above. |
+| `threshold/` | Decides whether t of n verifiers allow a deploy's secrets to be released, and splits a secret into their shares. |
+| `threshold_verify/` | Splits a secret, and releases it only when the statements allow it, offline. |
 | `chainfile/` | Reads the one file per chain that the two offline checkers take. |
 | `solana_memo/` | Parses a Solana transaction and gives the memos a key signed, for both checkers. |
 | `policy/` | The method list and the rules that a gated guest image ships. |
@@ -512,6 +515,26 @@ metadata:
 - All of this holds only where the guest that boots is the gated image. Nothing yet proves that to
   the owner: that needs attestation on TEE hardware.
 
+## Releasing a secret
+
+No single verifier holds a secret. It is split into `n` shares, one for each verifier, and any `t`
+of them give it back (Shamir's scheme over GF(256)). Each verifier keeps its share on its own
+machine, never on a host that runs workloads.
+
+```sh
+head -c $(( (t - 1) * $(stat -c %s secret) )) /dev/urandom > coefficients
+threshold_verify split t n secret coefficients shares/    # then destroy coefficients and secret
+threshold_verify line approve <verifier> <deploy>         # what a verifier states
+threshold_verify release <authority> <deploy> t --verifiers verifiers --statements statements \
+    --solana solana --icp icp --share share-001 --share share-002 --out secret
+```
+
+`release` writes the secret and exits 0 only if the deploy is admitted, at least `t` enrolled
+verifiers approve it and none of them revokes it; 1 is a refusal and 2 means it could not check. A
+release is named by the deploy's digest, so an approval cannot be carried over to another deploy.
+Statements carry no signature: whoever writes the files decides the answer, as for
+`admission_verify`. The rule does not bind a holder of `t` shares, who can combine them without it.
+
 ## What is proved
 
 `verdict/specs/Lib.antt` and the contracts in `verdict/src/lib.rt` are the claim: `decide` returns
@@ -537,6 +560,12 @@ script with tests only, as is `anchor_icp/`, whose canister is ordinary Rust wit
 rules in `admission/specs/Lib.antt`: any revocation wins, both required chains have to grant, and a
 witness can only refuse. `admission_verify/` and `chainfile/` are I/O in the Rust dialect, with
 tests only.
+
+`threshold/` is proved never to panic and to terminate, and `released` to compute the rule in
+`threshold/specs/Lib.antt`: the deploy is admitted, no verifier is enrolled twice, no enrolled
+verifier revoked, and at least `t` of them approve. That `threshold::shares` computes Shamir's
+scheme over GF(256) is what the tests in `threshold_verify/` say, not what a proof says, and
+`threshold_verify/` itself is I/O in the Rust dialect, with tests only.
 
 This is a library proof. It becomes a claim about an executable only when a binary that uses it gets
 a verdict, and it does not cover how a caller reads the frame or acts on the answer.
