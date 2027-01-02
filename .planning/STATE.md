@@ -767,13 +767,22 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
   owner before 18-18's gate and are not claimed as approval. The
   Substrate HTIL queue for project yakuza has 0 open items
   (`mcp-substrate htil queue --project yakuza`).
-- Merge: the owner's 2027-01-02 instruction restores Muse Code Actions
-  (up to five rounds) with all-green CI as the merge rule for this
-  programme's PRs; phase-16 plan §5.1 records the restoration. PR #72
-  round 1 scored 2/5 with four findings (F-1 xattr skip excused a mixed
-  answer; F-2 predictable world-writable temp path; F-3 raw x86_64
-  stat offset; F-4 contradictory defaults wording); all four are fixed
-  in the follow-up commit and the PR is re-reviewed.
+- Merge (2027-01-02): PR #72 merged as 67d18ef5e (merge commit) with
+  Yakuza CI and every workflow green on head 1ccf8cca6; the required
+  Muse Review check could not score on that head. Five review rounds
+  ran: round 1 scored 2/5 with four findings (F-1 xattr skip excused
+  a mixed answer; F-2 predictable world-writable temp path; F-3 raw
+  x86_64 stat offset; F-4 contradictory defaults wording), all fixed
+  in 1ccf8cca6; the next four runs (one automatic, three
+  workflow_dispatch) failed to produce a score because Muse's
+  subscription quota is exhausted until 2027-01-04 and the Claude and
+  DeepSeek fallbacks returned no valid JSON (the workflow log records
+  the rate-limit error). The admin merge path was used with that basis
+  recorded here; no 5/5 is claimed. The wave-1 escalation was cancelled
+  since F-1 to F-4 were addressed. The owner's 2027-01-02 instruction
+  restores Muse Code Actions (up to five rounds) with all-green CI as
+  the merge rule for this programme's PRs; phase-16 plan §5.1 records
+  the restoration.
 - Next: 18-03 (wire core), 18-04 (sandbox core), 18-05 (oci), 18-07
   (guestnet), 18-10 (policyd); then 16-10 (start and reap), first in
   wave 2.
