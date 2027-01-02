@@ -38,6 +38,16 @@ debug_console_effective parsed gated = parsed && not gated
 abbrev pub tracing_effective : Bool → Bool → Bool
 tracing_effective parsed gated = parsed && not gated
 
+-- Byte-list sizes; they do not call the recursive JSON size, so they are
+-- declared before the mutual block the compiler requires.
+abbrev pub json_bytes_size : List ℕ → ℕ
+json_bytes_size [] = 0
+json_bytes_size (_ ∷ rest) = json_bytes_size rest + 1
+
+abbrev pub json_bytes_list_size : List (List ℕ) → ℕ
+json_bytes_list_size [] = 0
+json_bytes_list_size (item ∷ rest) = json_bytes_size item + json_bytes_list_size rest + 1
+
 -- A structural size of a JSON value, for the derived drop of the
 -- recursive type (each child is smaller than its parent).
 abbrev mutual
@@ -52,14 +62,6 @@ abbrev mutual
   pub json_list_size : JsonValue-list → ℕ
   json_list_size JsonValue-list-nil = 0
   json_list_size (JsonValue-list-cons item rest) = json_value_size item + json_list_size rest + 1
-
-  pub json_bytes_size : List ℕ → ℕ
-  json_bytes_size [] = 0
-  json_bytes_size (_ ∷ rest) = json_bytes_size rest + 1
-
-  pub json_bytes_list_size : List (List ℕ) → ℕ
-  json_bytes_list_size [] = 0
-  json_bytes_list_size (item ∷ rest) = json_bytes_size item + json_bytes_list_size rest + 1
 
 -- The Linux mount(2) flag bits, by the flag's name.
 abbrev pub mount_flag_bit : MountFlag → ℕ
