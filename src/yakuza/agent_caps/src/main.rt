@@ -23,7 +23,8 @@
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::linux;
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::signal::{Signal, Signals};
 use std::sync::{Arc, Barrier};
@@ -98,6 +99,46 @@ impl Cases {
     }
 }
 
+/// Creates a fresh private directory under the platform temp directory
+/// and returns its canonical path. The name carries 64 random bits from
+/// `getrandom` and is created with `mkdirat(..., 0o700)` (mode 0700
+/// cannot be widened by umask), so a shared /tmp cannot pre-create or
+/// symlink it; an existing path is refused by the kernel and retried
+/// with a new nonce, never removed or reused.
+fn make_private_dir() -> Option<PathBuf> {
+    let uid = linux::getuid() as u32;
+    for _ in 0..16 {
+        let mut random = [0u8; 8];
+        if linux::getrandom(&mut random, 0) != 8 {
+            return None;
+        }
+        let mut nonce: u64 = 0;
+        let mut index = 0;
+        while index < 8 {
+            nonce |= (random[index] as u64) << (index * 8);
+            index += 1;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "yakuza-agent-caps-{}-{:016x}",
+            process::id(),
+            nonce
+        ));
+        if linux::mkdirat(AT_FDCWD, &c_path(&dir), 0o700) != 0 {
+            continue;
+        }
+        let ours = match fs::metadata(&dir) {
+            Ok(metadata) => metadata.is_dir() && metadata.uid() == uid,
+            Err(_) => false,
+        };
+        if ours {
+            return Some(fs::canonicalize(&dir).unwrap_or(dir));
+        }
+        let _ = fs::remove_dir(&dir);
+        return None;
+    }
+    None
+}
+
 /// A path as a NUL-terminated byte string, the shape the `os::linux`
 /// calls require.
 fn c_path(path: &Path) -> Vec<u8> {
@@ -133,15 +174,17 @@ fn thread_count() -> Option<u32> {
 /// C1: `mknod` and `mkfifo`. `mkfifo` is the `mknod` family with
 /// `S_IFIFO`: the check makes a FIFO with `mknod`, a regular file with
 /// `mknod`, and a second FIFO with `mknodat(AT_FDCWD, ...)`, then
-/// confirms the first really is a FIFO through `stat`'s mode word.
+/// confirms the first really is a FIFO through the standard
+/// `Metadata::file_type().is_fifo()` (architecture-independent, not a
+/// raw `struct stat` offset).
 fn c1_mknod(cases: &mut Cases, dir: &Path) {
     let fifo = dir.join("c1-fifo");
     let fifo_c = c_path(&fifo);
     let made_fifo = linux::mknod(&fifo_c, S_IFIFO | 0o600, 0) == 0;
-    let mut status = [0u8; 144];
-    let stat_ok = linux::stat(&fifo_c, &mut status) == 0;
-    let mode = le_u32(&status, 24);
-    let mode_ok = stat_ok && (mode & 0xF000) == S_IFIFO;
+    let mode_ok = match fs::metadata(&fifo) {
+        Ok(metadata) => metadata.file_type().is_fifo(),
+        Err(_) => false,
+    };
     let regular = dir.join("c1-reg");
     let regular_ok = linux::mknod(&c_path(&regular), S_IFREG | 0o600, 0) == 0;
     let fifo2 = dir.join("c1-fifo2");
@@ -176,12 +219,14 @@ fn c2_ownership(cases: &mut Cases, dir: &Path) {
             let set = linux::setxattr(&file_c, name, Some(value), 1, 0);
             let lset = linux::lsetxattr(&file_c, name, Some(value), 1, 0);
             let fset = linux::fsetxattr(fd, name, Some(value), 1, 0);
-            let unsupported = set == -EOPNOTSUPP || lset == -EOPNOTSUPP || fset == -EOPNOTSUPP;
-            (
-                fchown_ok,
-                set == 0 && lset == 0 && fset == 0,
-                unsupported,
-            )
+            // A filesystem without user.* xattrs refuses all three with
+            // EOPNOTSUPP; a mixed answer (one succeeds, another fails)
+            // is a real failure, never a skip.
+            let all_ok = set == 0 && lset == 0 && fset == 0;
+            let all_unsupported = set == -EOPNOTSUPP
+                && lset == -EOPNOTSUPP
+                && fset == -EOPNOTSUPP;
+            (fchown_ok, all_ok, all_unsupported)
         }
         Err(_) => (false, false, false),
     };
@@ -503,13 +548,13 @@ fn c10_single_thread(cases: &mut Cases) {
 }
 
 fn main() {
-    let dir = std::env::temp_dir().join(format!("yakuza-agent-caps-{}", process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    if fs::create_dir(&dir).is_err() {
-        eprintln!("agent_caps: could not create {}", dir.display());
-        process::exit(2);
-    }
-    let dir = fs::canonicalize(&dir).unwrap_or(dir);
+    let dir = match make_private_dir() {
+        Some(dir) => dir,
+        None => {
+            eprintln!("agent_caps: could not create a private temporary directory");
+            process::exit(2);
+        }
+    };
 
     let mut cases = Cases { n: 0, failures: 0 };
     c1_mknod(&mut cases, &dir);

@@ -760,14 +760,20 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
   `src/yakuza/.gitignore` now ignores the generated `user.bazelrc`.
 - Decisions (2027-01-02): under the owner's instruction to answer
   blocking questions with default answers and HITL cards, Phase 18's
-  Q1–Q13 are taken at their defaults in `.planning/phase-18-plan.md`
-  §10. Q11 (the AVX2 parity host) and Q12 (removing the Rust agent
-  while Rattle is unaudited) still need the owner before 18-18's gate
-  and are not claimed as approval. The Substrate HTIL queue for project
-  yakuza has 0 open items (`mcp-substrate htil queue --project yakuza`).
+  Q1–Q13 are taken as the working answers of this run at their
+  defaults in `.planning/phase-18-plan.md` §10; this is not owner
+  confirmation of the design. Q11 (the AVX2 parity host) and Q12
+  (removing the Rust agent while Rattle is unaudited) still need the
+  owner before 18-18's gate and are not claimed as approval. The
+  Substrate HTIL queue for project yakuza has 0 open items
+  (`mcp-substrate htil queue --project yakuza`).
 - Merge: the owner's 2027-01-02 instruction restores Muse Code Actions
   (up to five rounds) with all-green CI as the merge rule for this
-  programme's PRs; phase-16 plan §5.1 records the restoration.
+  programme's PRs; phase-16 plan §5.1 records the restoration. PR #72
+  round 1 scored 2/5 with four findings (F-1 xattr skip excused a mixed
+  answer; F-2 predictable world-writable temp path; F-3 raw x86_64
+  stat offset; F-4 contradictory defaults wording); all four are fixed
+  in the follow-up commit and the PR is re-reviewed.
 - Next: 18-03 (wire core), 18-04 (sandbox core), 18-05 (oci), 18-07
   (guestnet), 18-10 (policyd); then 16-10 (start and reap), first in
   wave 2.

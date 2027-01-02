@@ -405,14 +405,13 @@ from its host (threat model, "Without TEE hardware").
 ## 10. Open questions and their defaults
 
 **No one has confirmed any of these.** Work goes ahead on the default.
-The last column is the last point at which changing it is cheap.
-
-**2027-01-02: the defaults are the answers.** Under the owner's
-instruction for this run ("answer our blocking questions using Default
-answers and HITL cards for decisions"), Q1–Q13 below are taken at their
-stated defaults; Q11 and Q12 still need the owner's action before
-18-18's gate, and this line is not that approval. STATE.md records the
-decision.
+The last column is the last point at which changing it is cheap. On
+2027-01-02 the owner instructed this run to answer blocking questions
+with default answers and HITL cards for decisions, so the work proceeds
+on these stated defaults as its working answers; that instruction is
+not owner confirmation of the design. Q11 (the parity host) and Q12
+(removing the Rust agent while Rattle is unaudited) still need the
+owner's action before 18-18's gate. STATE.md records the decision.
 
 | # | Question | Default | Decide by |
 |---|---|---|---|
