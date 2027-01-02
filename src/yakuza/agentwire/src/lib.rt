@@ -2105,7 +2105,7 @@ pub fn field_count(message: u16) -> u16 {
     let mut count: u16 = 0;
     for number in 1..64u32 {
         if field_spec(message, number).is_some() {
-            count += 1;
+            count = count.saturating_add(1);
         }
     }
     count
@@ -2159,7 +2159,7 @@ fn read_packed_varint(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
             Some((next, true)) => return Some((next, index)),
             Some((next, false)) => {
                 value = next;
-                count += 1;
+                count = count.saturating_add(1);
             }
             None => return None,
         }
@@ -2245,19 +2245,26 @@ pub fn bool_field(fields: &[WireField], number: u32) -> bool {
     varint_field(fields, number) != 0
 }
 
+/// The low 32 bits of a uint64, without a numeric cast.
+fn low_u32(value: u64) -> u32 {
+    let bytes = value.to_le_bytes();
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
 /// The uint32 value of a field.
 pub fn u32_field(fields: &[WireField], number: u32) -> u32 {
-    varint_field(fields, number) as u32
+    low_u32(varint_field(fields, number))
 }
 
 /// The int32 value of a field.
 pub fn int32_field(fields: &[WireField], number: u32) -> i32 {
-    varint_field(fields, number) as i32
+    let bytes = varint_field(fields, number).to_le_bytes();
+    i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 /// The int64 value of a field.
 pub fn int64_field(fields: &[WireField], number: u32) -> i64 {
-    varint_field(fields, number) as i64
+    i64::from_le_bytes(varint_field(fields, number).to_le_bytes())
 }
 
 /// All length-delimited values of a repeated field, in wire order.
@@ -2304,7 +2311,7 @@ pub fn repeated_u32_field(fields: &[WireField], number: u32) -> Option<Vec<u32>>
     };
     let mut out = Vec::new();
     for i in 0..values.len() {
-        out.push(values[i] as u32);
+        out.push(low_u32(values[i]));
     }
     Some(out)
 }
@@ -2399,10 +2406,14 @@ pub fn put_field_u32(out: Vec<u8>, number: u32, value: u32) -> Vec<u8> {
     }
 }
 
-/// Appends an int32 varint field when nonzero.
+/// Appends an int32 varint field when nonzero. Negative values are
+/// sign-extended to 64 bits before the varint, as protobuf requires.
 pub fn put_field_i32(out: Vec<u8>, number: u32, value: i32) -> Vec<u8> {
     if value != 0 {
-        put_varint_field(out, number, value as u64)
+        let low = value.to_le_bytes();
+        let sign: u8 = if value < 0 { 255 } else { 0 };
+        let bytes = [low[0], low[1], low[2], low[3], sign, sign, sign, sign];
+        put_varint_field(out, number, u64::from_le_bytes(bytes))
     } else {
         out
     }
@@ -2411,7 +2422,7 @@ pub fn put_field_i32(out: Vec<u8>, number: u32, value: i32) -> Vec<u8> {
 /// Appends an int64 varint field when nonzero.
 pub fn put_field_i64(out: Vec<u8>, number: u32, value: i64) -> Vec<u8> {
     if value != 0 {
-        put_varint_field(out, number, value as u64)
+        put_varint_field(out, number, u64::from_le_bytes(value.to_le_bytes()))
     } else {
         out
     }
@@ -2718,7 +2729,7 @@ fn message_table_is_complete()
         let _ = field_spec(id, 1);
         let _ = field_spec(id, 65535);
         let _ = field_count(id);
-        named += 1;
+        named = named.saturating_add(1);
     }
     assert!(named == MESSAGE_COUNT);
     assert!(message_name(MESSAGE_COUNT).is_none());
