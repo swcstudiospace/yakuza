@@ -381,7 +381,7 @@ pub fn read_u8_at(bytes: &[u8], at: usize) -> Option<u8>
 /// The little-endian u16 at `at`, or `None` when fewer than two bytes
 /// remain. The contract states the bound every caller relies on.
 pub fn read_u16_le_at(bytes: &[u8], at: usize) -> Option<u16>
-    ensures { elim result [ Some _ ↦ at < length bytes.now && 2 <= length bytes.now - at | None ↦ ⊤ ] }
+    ensures { elim result [ Some _ ↦ at < length bytes.now && 2 ≤ length bytes.now - at | None ↦ ⊤ ] }
 {
     if at < bytes.len() && 2 <= bytes.len() - at {
         Some((bytes[at] as u16) + ((bytes[at + 1] as u16) * 256))
@@ -393,7 +393,7 @@ pub fn read_u16_le_at(bytes: &[u8], at: usize) -> Option<u16>
 /// The little-endian u32 at `at`, or `None` when fewer than four bytes
 /// remain.
 pub fn read_u32_le_at(bytes: &[u8], at: usize) -> Option<u32>
-    ensures { elim result [ Some _ ↦ at < length bytes.now && 4 <= length bytes.now - at | None ↦ ⊤ ] }
+    ensures { elim result [ Some _ ↦ at < length bytes.now && 4 ≤ length bytes.now - at | None ↦ ⊤ ] }
 {
     if at < bytes.len() && 4 <= bytes.len() - at {
         Some(
