@@ -1020,14 +1020,18 @@ pub fn stop_container(state: &mut Sandbox, container_id: u64) -> Outcome {
         None => return Outcome::Refused(Error::MissingContainer),
     };
     state.containers[index].state = ContainerState::ContainerStopped;
+    let mut next_processes: Vec<Process> = Vec::new();
     for i in 0..state.processes.len() {
-        if state.processes[i].container_id == container_id {
-            if !matches!(state.processes[i].state, ProcessState::ProcessStopped) {
-                state.processes[i].state = ProcessState::ProcessStopped;
-                state.processes[i].exit_code = 137;
+        let mut process = state.processes[i].clone();
+        if process.container_id == container_id {
+            if !matches!(process.state, ProcessState::ProcessStopped) {
+                process.state = ProcessState::ProcessStopped;
+                process.exit_code = 137;
             }
         }
+        next_processes.push(process);
     }
+    state.processes = next_processes;
     Outcome::Done
 }
 
@@ -1213,16 +1217,24 @@ pub fn pop_oom(state: &mut Sandbox) -> OomPoll {
 /// daemon to exit — in that order (plan §3.2, inventory §2.4).
 pub fn destroy_sandbox(state: &mut Sandbox) -> Shutdown {
     let mut containers: Vec<u64> = Vec::new();
+    let mut next_containers: Vec<Container> = Vec::new();
     for i in 0..state.containers.len() {
-        state.containers[i].state = ContainerState::ContainerStopped;
-        containers.push(state.containers[i].id);
+        let mut container = state.containers[i].clone();
+        container.state = ContainerState::ContainerStopped;
+        containers.push(container.id);
+        next_containers.push(container);
     }
+    state.containers = next_containers;
+    let mut next_processes: Vec<Process> = Vec::new();
     for i in 0..state.processes.len() {
-        if !matches!(state.processes[i].state, ProcessState::ProcessStopped) {
-            state.processes[i].state = ProcessState::ProcessStopped;
-            state.processes[i].exit_code = 137;
+        let mut process = state.processes[i].clone();
+        if !matches!(process.state, ProcessState::ProcessStopped) {
+            process.state = ProcessState::ProcessStopped;
+            process.exit_code = 137;
         }
+        next_processes.push(process);
     }
+    state.processes = next_processes;
     state.running = false;
     state.pause_keeper_running = false;
     state.oom_events = Vec::new();
