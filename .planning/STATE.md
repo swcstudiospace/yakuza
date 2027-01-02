@@ -715,3 +715,59 @@ fa513b5af, 2afdbdc3b; no proof was weakened to pass):
 - The daemon follow-up of Phase 17 (YAKUZA-30) is split: concurrent
   connections and journal logging are pull request #69; the process
   reaper waits for the runtime core to be wired into the daemon.
+
+## W12 Phase 18 unit 18-02: capability check and boundary v2 filed (2027-01-02)
+
+- PR #72 (this unit's own pull request): `src/yakuza/agent_caps` is a
+  Rattle program (`#![dialect(Rust)]`, unproved shell) that exercises
+  each of the guest agent's C1–C10 needs against the running kernel and
+  prints one TAP line per capability. `toolchain/test-agent-caps.sh`
+  runs it in the `rattle` job of the Yakuza CI gate; it is structural
+  evidence, never parity.
+- The check's output (10/10 cases; local run under qemu-x86_64 because
+  the build host has no AVX2, where the emulator adds its own host
+  thread and the C10 baseline reads 2 — on the native CI runner it
+  records 1):
+  - **C1 native**: `mknod` (FIFO and regular file) and `mknodat` (the
+    `mkfifo` path); the mode word is read back through `stat`.
+  - **C2 native**: `chown`, `lchown`, `fchown`, `fchownat`;
+    `setxattr`, `lsetxattr`, `fsetxattr` (xattrs skip only on a
+    filesystem's EOPNOTSUPP).
+  - **C3 native**: `statfs`, `fstatfs`.
+  - **C4 native**: `chdir`, `fchdir`, `getcwd`, `umask`.
+  - **C5 partial**: `signalfd4` is public and handled; blocking SIGCHLD
+    is not public (`std::signal::Signal` has no SIGCHLD;
+    `rt_sigprocmask_block` is `pub(crate)`) → delta
+    `yakuza_ffi_block_sigchld` filed in 16-10.
+  - **C6 native**: `fcntl_setpipe_sz` and `fcntl_getpipe_sz` exist; the
+    inventory's "ignore the option by name" fallback is not needed.
+  - **C7 native**: `clock_settime`, `settimeofday`, `clock_adjtime`
+    (checked with refusable arguments so no clock is changed).
+  - **C8 native**: `socket` and `bind` with raw `sockaddr` bytes.
+  - **C9 native**: `openat` (including `O_PATH`), `openat2`, `linkat`,
+    `renameat`, `renameat2`, `fchmodat`, `symlinkat`, `unlinkat`.
+  - **C10 native**: the `/proc/self/status` thread count holds its
+    baseline before spawn, reads exactly one more while a spawned
+    thread is held at a barrier, and returns to the baseline after
+    join.
+- Filing: `.planning/phase-16-plan.md` §4 now carries units 16-10 to
+  16-14 with contract sketches for F1–F16 and the C5 delta (boundary v2:
+  the 29 v1 calls plus 17 new ones = 46 calls). §1.2(a) is amended to
+  the named-operation start shape: F1 starts the program, the proved
+  `jail` core orders the confinement steps and proves the order, and
+  `confine_and_exec` stays v1 for its existing consumer only. Inventory
+  §14.3 has the result table; phase-18 plan §5 marks 18-02 landed.
+  `src/yakuza/.gitignore` now ignores the generated `user.bazelrc`.
+- Decisions (2027-01-02): under the owner's instruction to answer
+  blocking questions with default answers and HITL cards, Phase 18's
+  Q1–Q13 are taken at their defaults in `.planning/phase-18-plan.md`
+  §10. Q11 (the AVX2 parity host) and Q12 (removing the Rust agent
+  while Rattle is unaudited) still need the owner before 18-18's gate
+  and are not claimed as approval. The Substrate HTIL queue for project
+  yakuza has 0 open items (`mcp-substrate htil queue --project yakuza`).
+- Merge: the owner's 2027-01-02 instruction restores Muse Code Actions
+  (up to five rounds) with all-green CI as the merge rule for this
+  programme's PRs; phase-16 plan §5.1 records the restoration.
+- Next: 18-03 (wire core), 18-04 (sandbox core), 18-05 (oci), 18-07
+  (guestnet), 18-10 (policyd); then 16-10 (start and reap), first in
+  wave 2.
