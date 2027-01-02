@@ -331,7 +331,8 @@ pub fn bytes_of(bytes: &[u8]) -> Vec<u8> {
 pub fn align4(n: usize) -> usize
     ensures { result ≡ specs.align4 n }
 {
-    ((n + 3) / 4) * 4
+    let rounded = n.saturating_add(3);
+    (rounded / 4) * 4
 }
 
 /// The `nlmsg_len` of a message whose payload is `payload_len` bytes:
@@ -339,14 +340,16 @@ pub fn align4(n: usize) -> usize
 pub fn nlmsg_total(payload_len: usize) -> usize
     ensures { result ≡ specs.nlmsg_total payload_len }
 {
-    16 + payload_len
+    payload_len.saturating_add(16)
 }
 
 /// The total bytes one attribute takes, header, payload and padding.
 pub fn attr_total_len(payload_len: usize) -> usize
     ensures { result ≡ specs.attr_total payload_len }
 {
-    ((4 + payload_len + 3) / 4) * 4
+    let header = payload_len.saturating_add(4);
+    let padded = header.saturating_add(3);
+    (padded / 4) * 4
 }
 
 /// Appends a little-endian u16.
@@ -549,8 +552,7 @@ pub fn push_hex_u32(out: Vec<u8>, value: u32, digits: usize, upper: bool) -> Vec
     }
     for i in 0..digits {
         let shift = (digits - 1 - i) * 4;
-        let divisor: u32 = 1u32 << (shift as u32);
-        let nibble = ((value / divisor) % 16) as u8;
+        let nibble = ((value >> (shift as u32)) % 16) as u8;
         if upper {
             out.push(hex_digit_upper(nibble));
         } else {
@@ -607,7 +609,7 @@ pub struct NlAttr {
 pub fn put_attr_data(out: Vec<u8>, kind: u16, data: &[u8]) -> Vec<u8> {
     let mut out = out;
     let body = 4 + data.len();
-    out = push_u16_le(out, body as u16);
+    out = push_u16_le(out, (body % 65536) as u16);
     out = push_u16_le(out, kind & NLA_TYPE_MASK);
     for i in 0..data.len() {
         out.push(data[i]);
@@ -636,7 +638,7 @@ pub fn put_attr_empty(out: Vec<u8>, kind: u16) -> Vec<u8> {
 pub fn put_attr_cstr(out: Vec<u8>, kind: u16, text: &[u8]) -> Vec<u8> {
     let mut out = out;
     let body = 4 + text.len() + 1;
-    out = push_u16_le(out, body as u16);
+    out = push_u16_le(out, (body % 65536) as u16);
     out = push_u16_le(out, kind & NLA_TYPE_MASK);
     for i in 0..text.len() {
         out.push(text[i]);
@@ -896,7 +898,7 @@ pub fn parse_nlmsghdr(bytes: &[u8]) -> Option<NlHeader> {
 pub fn build_message(msg_type: u16, flags: u16, seq: u32, pid: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let total = nlmsg_total(payload.len());
-    out = push_u32_le(out, total as u32);
+    out = push_u32_le(out, (total % 4294967296) as u32);
     out = push_u16_le(out, msg_type);
     out = push_u16_le(out, flags);
     out = push_u32_le(out, seq);
@@ -922,7 +924,7 @@ pub fn nl_error_is_ack(error: i32) -> bool {
 /// The positive errno magnitude of an nlmsgerr error word. The kernel
 /// writes a negative errno; a non-negative word is returned unchanged.
 pub fn nl_error_errno(error: i32) -> u32 {
-    let raw = error as u32;
+    let raw = u32::from_le_bytes(error.to_le_bytes());
     if raw >= 2147483648 {
         (4294967295 - raw) + 1
     } else {
@@ -940,7 +942,7 @@ pub fn decode_nlmsgerr(payload: &[u8]) -> Option<NlError> {
         Some(value) => value,
         None => return None,
     };
-    let error = raw as i32;
+    let error = i32::from_le_bytes(raw.to_le_bytes());
     let header = match parse_nlmsghdr(&payload[4..20]) {
         Some(header) => header,
         None => return None,
@@ -977,7 +979,7 @@ pub fn decode_done(payload: &[u8]) -> Option<NlDone> {
         extra.push(payload[i]);
     }
     Some(NlDone {
-        error: raw as i32,
+        error: i32::from_le_bytes(raw.to_le_bytes()),
         extra: extra,
     })
 }
@@ -1890,7 +1892,7 @@ pub fn put_multipath_hop(out: Vec<u8>, hop: &MultipathNextHop, family: u8) -> Op
     }
     let hop_len = 8 + attrs.len();
     let mut out = out;
-    out = push_u16_le(out, hop_len as u16);
+    out = push_u16_le(out, (hop_len % 65536) as u16);
     out.push(hop.flags);
     out.push(hop.hops);
     out = push_u32_le(out, hop.ifindex);
@@ -2621,7 +2623,7 @@ pub fn format_ipv6(ip: &[u8]) -> Option<Vec<u8>> {
             if cur_len == 0 {
                 cur_start = i;
             }
-            cur_len += 1;
+            cur_len = cur_len.saturating_add(1);
             if cur_len > best_len {
                 best_start = cur_start;
                 best_len = cur_len;
@@ -2631,7 +2633,7 @@ pub fn format_ipv6(ip: &[u8]) -> Option<Vec<u8>> {
         }
     }
     let compress = best_len >= 2;
-    let compress_end = best_start + best_len;
+    let compress_end = best_start.saturating_add(best_len);
     let mut out = Vec::new();
     let mut first = true;
     for i in 0..8 {
@@ -2794,7 +2796,7 @@ fn parse_ipv6_side(side: &[u8], allow_ipv4: bool) -> Option<Vec<u16>> {
                 Some(value) => value,
                 None => return None,
             };
-            groups.push(value as u16);
+            groups.push((value % 65536) as u16);
         }
     }
     Some(groups)
@@ -2901,7 +2903,7 @@ pub fn parse_mac_address(text: &[u8]) -> Option<Vec<u8>> {
             Some(value) => value,
             None => return None,
         };
-        out.push(value as u8);
+        out.push((value % 256) as u8);
     }
     Some(out)
 }
@@ -2991,6 +2993,9 @@ pub fn parse_slotfn(text: &[u8]) -> Option<SlotFn> {
     let mut func_text: &[u8] = b"0";
     match dot {
         Some(at) => {
+            if at >= text.len() {
+                return None;
+            }
             slot_text = &text[0..at];
             func_text = &text[(at + 1)..];
         }
@@ -3008,8 +3013,8 @@ pub fn parse_slotfn(text: &[u8]) -> Option<SlotFn> {
         None => return None,
     };
     Some(SlotFn {
-        slot: slot as u8,
-        function: function as u8,
+        slot: (slot % 256) as u8,
+        function: (function % 256) as u8,
     })
 }
 
@@ -3048,11 +3053,11 @@ pub fn parse_pci_address(text: &[u8]) -> Option<PciAddress> {
         return None;
     }
     let domain = match parse_hex_u32(&tokens[0], 65535) {
-        Some(value) => value as u16,
+        Some(value) => (value % 65536) as u16,
         None => return None,
     };
     let bus = match parse_hex_u32(&tokens[1], 255) {
-        Some(value) => value as u8,
+        Some(value) => (value % 256) as u8,
         None => return None,
     };
     let slotfn = match parse_slotfn(&tokens[2]) {
@@ -3226,13 +3231,16 @@ pub fn pci_net_sysfs_dir(
 pub fn pci_addr_from_sysfs_path(path: &[u8]) -> Option<PciAddress> {
     let mut end = path.len();
     for _ in 0..path.len() {
-        if end > 0 && path[end - 1] == b'/' {
+        if end > 0 && end <= path.len() && path[end - 1] == b'/' {
             end -= 1;
         } else {
             break;
         }
     }
     if end == 0 {
+        return None;
+    }
+    if end > path.len() {
         return None;
     }
     let mut start: usize = 0;
@@ -3337,21 +3345,21 @@ pub fn parse_pci_modalias(text: &[u8]) -> Option<PciModalias> {
         return None;
     }
     let base = match parse_hex_u32(&text[(at + 2)..(at + 4)], 255) {
-        Some(value) => value as u8,
+        Some(value) => (value % 256) as u8,
         None => return None,
     };
     if text[at + 4] != b's' || text[at + 5] != b'c' {
         return None;
     }
     let sub = match parse_hex_u32(&text[(at + 6)..(at + 8)], 255) {
-        Some(value) => value as u8,
+        Some(value) => (value % 256) as u8,
         None => return None,
     };
     if text[at + 8] != b'i' {
         return None;
     }
     let iface = match parse_hex_u32(&text[(at + 9)..(at + 11)], 255) {
-        Some(value) => value as u8,
+        Some(value) => (value % 256) as u8,
         None => return None,
     };
     Some(PciModalias {
@@ -3506,7 +3514,7 @@ pub fn scsi_path_suffix(addr: &ScsiAddress) -> Vec<u8> {
     let mut seen = 0usize;
     for i in 0..core.len() {
         if core[i] == b':' {
-            seen += 1;
+            seen = seen.saturating_add(1);
             if seen == 2 {
                 first = i + 1;
                 break;
@@ -3677,7 +3685,7 @@ pub fn valid_utf8(bytes: &[u8]) -> bool {
             if byte < 128 || byte > 191 {
                 return false;
             }
-            code = (code * 64) + ((byte - 128) as u32);
+            code = code.saturating_mul(64).saturating_add((byte - 128) as u32);
             need -= 1;
             if need == 0 {
                 if code < min || code > 1114111 {
@@ -3948,13 +3956,14 @@ pub fn devpath_matches_virtio_blk_prefix(devpath: &[u8], prefix: &[u8]) -> bool 
         return false;
     }
     let mut at = prefix.len();
-    if at + 7 > devpath.len() {
+    let virtio_end = at.saturating_add(7);
+    if virtio_end > devpath.len() {
         return false;
     }
-    if !bytes_eq(&devpath[at..(at + 7)], b"/virtio") {
+    if !bytes_eq(&devpath[at..virtio_end], b"/virtio") {
         return false;
     }
-    at += 7;
+    at = virtio_end;
     let digits_start = at;
     for i in at..devpath.len() {
         if devpath[i] >= 48 && devpath[i] <= 57 {
@@ -3966,13 +3975,14 @@ pub fn devpath_matches_virtio_blk_prefix(devpath: &[u8], prefix: &[u8]) -> bool 
     if at == digits_start {
         return false;
     }
-    if at + 7 > devpath.len() {
+    let block_end = at.saturating_add(7);
+    if block_end > devpath.len() {
         return false;
     }
-    if !bytes_eq(&devpath[at..(at + 7)], b"/block/") {
+    if !bytes_eq(&devpath[at..block_end], b"/block/") {
         return false;
     }
-    at += 7;
+    at = block_end;
     if at >= devpath.len() {
         return false;
     }
@@ -4511,6 +4521,7 @@ fn link_messages_match_expected_bytes()
     ];
     assert!(bytes_eq(&bytes, &expected[0..52]));
     let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Data(payload) => {
             let info = decode_link(payload).unwrap();
@@ -4534,6 +4545,7 @@ fn link_messages_match_expected_bytes()
 
     let bytes = link_create_veth(b"veth0", b"veth1", 0, 0);
     let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages.len() > 0);
     assert!(messages[0].header.msg_type == RTM_NEWLINK);
     assert!(messages[0].header.flags == FLAGS_CREATE);
     match &messages[0].body {
@@ -4571,6 +4583,7 @@ fn address_route_neighbour_bytes_and_roundtrip()
     ];
     assert!(bytes_eq(&bytes, &expected[0..40]));
     let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Data(payload) => {
             let info = decode_address(payload).unwrap();
@@ -4605,6 +4618,7 @@ fn address_route_neighbour_bytes_and_roundtrip()
     };
     let bytes = address_add(&v4_flags, 0, 0).unwrap();
     let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages.len() > 0);
     assert!(messages[0].header.flags == FLAGS_CREATE);
     match &messages[0].body {
         NlBody::Data(payload) => {
@@ -4645,6 +4659,7 @@ fn address_route_neighbour_bytes_and_roundtrip()
     };
     let bytes = address_replace(&v6_spec, 0, 0).unwrap();
     let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Data(payload) => {
             let info = decode_address(payload).unwrap();
@@ -4680,6 +4695,7 @@ fn address_route_neighbour_bytes_and_roundtrip()
     ];
     assert!(bytes_eq(&bytes, &expected[0..64]));
     let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Data(payload) => {
             let info = decode_route(payload).unwrap();
@@ -4702,6 +4718,7 @@ fn address_route_neighbour_bytes_and_roundtrip()
     let route6 = route_spec_basic(AF_INET6, &parse_ipv6(b"2001:db8:1::").unwrap(), 48, &parse_ipv6(b"2001:db8::1").unwrap(), 2, RT_SCOPE_UNIVERSE, 0);
     let bytes = route_replace(&route6, 0, 0).unwrap();
     let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Data(payload) => {
             let info = decode_route(payload).unwrap();
@@ -4750,6 +4767,7 @@ fn address_route_neighbour_bytes_and_roundtrip()
     ];
     assert!(bytes_eq(&bytes, &expected[0..56]));
     let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Data(payload) => {
             let info = decode_route(payload).unwrap();
@@ -4792,6 +4810,7 @@ fn address_route_neighbour_bytes_and_roundtrip()
     ];
     assert!(bytes_eq(&bytes, &expected[0..48]));
     let messages = parse_netlink_messages(&bytes).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Data(payload) => {
             let info = decode_neighbour(payload).unwrap();
@@ -4824,11 +4843,14 @@ fn netlink_ack_error_done_and_attributes()
     let mut payload = Vec::new();
     payload = push_u32_le(payload, 0);
     for i in 0..16 {
-        payload.push(request[i]);
+        if i < request.len() {
+            payload.push(request[i]);
+        }
     }
     let ack = build_message(NLMSG_ERROR, 0, 7, 0, &payload);
     assert!(bytes_eq(&ack, &expected[0..36]));
     let messages = parse_netlink_messages(&ack).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Error(error) => {
             assert!(error.error == 0);
@@ -4845,12 +4867,15 @@ fn netlink_ack_error_done_and_attributes()
     let mut err_payload = Vec::new();
     err_payload = push_u32_le(err_payload, 4294967279);
     for i in 0..16 {
-        err_payload.push(request[i]);
+        if i < request.len() {
+            err_payload.push(request[i]);
+        }
     }
     err_payload.push(1);
     err_payload.push(2);
     let err_bytes = build_message(NLMSG_ERROR, 0, 7, 0, &err_payload);
     let messages = parse_netlink_messages(&err_bytes).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Error(error) => {
             assert!(error.error == -17);
@@ -4869,6 +4894,7 @@ fn netlink_ack_error_done_and_attributes()
     ];
     assert!(bytes_eq(&done, &expected_done[0..16]));
     let messages = parse_netlink_messages(&done).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Done(done_body) => assert!(done_body.error == 0),
         _ => panic!(),
@@ -4876,6 +4902,7 @@ fn netlink_ack_error_done_and_attributes()
     let done_word = build_message(NLMSG_DONE, NLM_F_MULTI, 7, 0, &[0, 0, 0, 0]);
     assert!(done_word.len() == 20);
     let messages = parse_netlink_messages(&done_word).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Done(done_body) => assert!(done_body.error == 0),
         _ => panic!(),
@@ -5115,12 +5142,14 @@ fn decoder_truncation_bad_length_and_unknown_types()
     // preserved, never refused.
     let unknown_low = build_message(9, 0, 0, 0, &[1, 2, 3, 4]);
     let messages = parse_netlink_messages(&unknown_low).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Unknown(data) => assert!(bytes_eq(data, &[1, 2, 3, 4])),
         _ => panic!(),
     }
     let unknown_high = build_message(0x1234, 0, 0, 0, &[5, 6]);
     let messages = parse_netlink_messages(&unknown_high).unwrap();
+    assert!(messages.len() > 0);
     match &messages[0].body {
         NlBody::Data(data) => assert!(bytes_eq(data, &[5, 6])),
         _ => panic!(),
@@ -5238,10 +5267,12 @@ fn deterministic_fuzz_every_decoder_is_total()
         }
         if round % 4 == 1 {
             let mut valid = link_set_name(3, b"eth0", round, 0);
-            let (next3, place) = splitmix(state);
-            state = next3;
-            let at = (place % (valid.len() as u64)) as usize;
-            valid[at] = (place % 256) as u8;
+            if !valid.is_empty() {
+                let (next3, place) = splitmix(state);
+                state = next3;
+                let at = (place % (valid.len() as u64)) as usize;
+                valid[at] = (place % 256) as u8;
+            }
             let _ = parse_netlink_messages(&valid);
         }
     }

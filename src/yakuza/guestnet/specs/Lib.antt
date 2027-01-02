@@ -8,24 +8,32 @@
 -- formatting rules are pinned by the crate's deterministic corpus and fuzz tests, in the shape
 -- the shim and runtime cores set: a proved crate need not contract every function.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌^◌, min
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, false, true, cond, ◌&&◌
 from RattleGenerated.Prelude use Option, Some, None
 
+-- The largest `usize` on the 64-bit target this crate is proved for.
+abbrev pub max_usize : ℕ
+max_usize = (2 ^ 64) - 1
+
+-- Addition that saturates at `max_usize` instead of overflowing.
+abbrev pub add_sat : ℕ → ℕ → ℕ
+add_sat a b = min (a + b) max_usize
+
 -- Netlink aligns every header, attribute and message to four bytes: the smallest multiple of
 -- four at or above `n`.
 abbrev pub align4 : ℕ → ℕ
-align4 n = ((n + 3) / 4) * 4
+align4 n = ((add_sat n 3) / 4) * 4
 
 -- One netlink message's `nlmsg_len`: the sixteen-byte header plus the payload.
 abbrev pub nlmsg_total : ℕ → ℕ
-nlmsg_total payload = 16 + payload
+nlmsg_total payload = add_sat payload 16
 
 -- One netlink attribute occupies its four-byte header, its payload and the padding to the next
 -- four-byte boundary.
 abbrev pub attr_total : ℕ → ℕ
-attr_total payload = ((4 + payload + 3) / 4) * 4
+attr_total payload = ((add_sat (add_sat payload 4) 3) / 4) * 4
 
 -- A lowercase hexadecimal digit, or `?` (63) for a value that is not a digit.
 abbrev pub hex_digit : ℕ → ℕ
