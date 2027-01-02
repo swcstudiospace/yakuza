@@ -4,7 +4,7 @@
 -- claim; proofs/ only shows that the code meets it. The moved wire helpers keep the
 -- shim core's contracts unchanged, so the shim fixtures must stay byte-identical.
 
-from Prim.Native.Nat use ℕ, suc, ◌*◌, ◌+◌, ◌/◌, ◌%◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌*◌, ◌+◌, ◌/◌, ◌%◌
 from native.Bool use eqb, ltb
 from std.Bool use Bool, false, true, cond, ◌&&◌
 from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌
