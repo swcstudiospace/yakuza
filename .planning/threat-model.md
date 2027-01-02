@@ -63,7 +63,7 @@ Each claim becomes true only when its test passes in CI. None passes yet.
 | An edited, dropped or reordered anchored record is detected | A2, A3 | Ledger mutation tests (7, 9) |
 | Only the measured guest image starts, on an honest host | A3, A6 | One-byte image change is refused (8) |
 | A sandbox runs only with a valid on-chain authorisation and stops when it is revoked, on an honest host | A3 | Admission and revocation tests (10) |
-| Fewer than t verifiers cannot release a secret | A5 | Threshold release tests (11, 15) |
+| Fewer than t verifiers cannot release a secret | A5 | Threshold release tests (11, 15); Phase 11's are `//threshold_verify:threshold_verify_test` |
 | Dependencies are screened for known vulnerabilities and licences | A6 | `cargo-deny` and OSV-Scanner on every pull request (1) |
 | The host administrator cannot read guest memory | A2 | Needs TDX or SEV-SNP hardware (14) |
 | A remote party can prove what code is running | A2, A4 | Needs TDX or SEV-SNP hardware (13, 15) |
